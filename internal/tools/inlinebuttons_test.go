@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"tgagent/internal/inlinebot"
 	"tgagent/internal/secrets"
 	"tgagent/internal/store"
+	"tgagent/internal/telegram"
 )
 
 type btnFakeAPI struct {
@@ -26,6 +28,10 @@ func (f *btnFakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var body map[string]any
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	w.Header().Set("Content-Type", "application/json")
+	if strings.HasSuffix(r.URL.Path, "/getMe") {
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"id": 1, "is_bot": true, "username": "helper_bot"}})
+		return
+	}
 	if strings.HasSuffix(r.URL.Path, "/sendMessage") {
 		f.mu.Lock()
 		f.sends = append(f.sends, body)
@@ -125,5 +131,91 @@ func TestSendButtonsToolTokenSetVsUnset(t *testing.T) {
 	_ = st.DB().QueryRow(`SELECT COUNT(*) FROM inline_button_callbacks`).Scan(&leftover)
 	if leftover != 3 {
 		t.Fatalf("failed send should clean up its callback rows, total=%d (want 3)", leftover)
+	}
+}
+
+type fakeInlineBridge struct {
+	fakeBridge
+	mu      sync.Mutex
+	queries []string
+	chats   []int64
+	err     error
+}
+
+func (b *fakeInlineBridge) SendInlineBot(ctx context.Context, chatID int64, botUsername string, query string, replyToMsgID int) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.queries = append(b.queries, botUsername+" "+query)
+	b.chats = append(b.chats, chatID)
+	return b.err
+}
+
+func TestSendButtonsToolInlineModePath(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	sec, _ := secrets.NewBox([]byte("test-master-key-material-0123456789"))
+	fake := &btnFakeAPI{}
+	srv := httptest.NewServer(fake)
+	t.Cleanup(srv.Close)
+	svc := inlinebot.New(st, sec, nil)
+	svc.BaseURL = srv.URL
+	enc, _ := sec.EncryptString("111:AAA")
+	_ = st.SetSetting(inlinebot.SettingKey, enc)
+
+	var spec Spec
+	for _, s := range Catalog() {
+		if s.Name == "send_buttons" {
+			spec = s
+		}
+	}
+	if !strings.Contains(spec.Desc, "does NOT need to be added to the group") {
+		t.Fatalf("description should explain inline mode works without adding bot: %q", spec.Desc)
+	}
+	args := json.RawMessage(`{"text":"要哪個？","buttons":[[{"label":"甲"},{"label":"乙"}]]}`)
+	tc := core.ToolContext{AccountID: "a1", ChatID: -100777, Initiator: "operator", FullAccess: true}
+
+	br := &fakeInlineBridge{}
+	d := &Deps{Store: st, InlineButtons: svc, Bridge: br, ToolThreshold: 1000}
+	out, err := Execute(context.Background(), d, tc, spec, args)
+	if err != nil || !strings.Contains(out, "inline mode") {
+		t.Fatalf("inline path: %q %v", out, err)
+	}
+	if len(br.queries) != 1 || !strings.HasPrefix(br.queries[0], "helper_bot q:") || br.chats[0] != -100777 {
+		t.Fatalf("bridge calls %v %v", br.queries, br.chats)
+	}
+	if fake.count() != 0 {
+		t.Fatal("direct sendMessage used on inline success")
+	}
+	var n int
+	_ = st.DB().QueryRow(`SELECT COUNT(*) FROM inline_button_callbacks WHERE account_id='a1' AND chat_id=-100777`).Scan(&n)
+	if n != 2 {
+		t.Fatalf("callback rows %d", n)
+	}
+
+	// BOT_INLINE_DISABLED -> clear admin instruction, no direct fallback.
+	br.err = telegram.ErrBotInlineDisabled
+	out, err = Execute(context.Background(), d, tc, spec, args)
+	if err != nil || !strings.Contains(out, "/setinline") {
+		t.Fatalf("disabled inline: %q %v", out, err)
+	}
+	if fake.count() != 0 {
+		t.Fatal("direct fallback attempted although bot cannot be in chat")
+	}
+	_ = st.DB().QueryRow(`SELECT COUNT(*) FROM inline_button_callbacks WHERE chat_id=-100777`).Scan(&n)
+	if n != 2 {
+		t.Fatalf("failed inline send should cancel its rows, total=%d", n)
+	}
+
+	// Other inline failure -> falls back to direct Bot API send.
+	br.err = errors.New("telegram: inline bot returned no results")
+	out, err = Execute(context.Background(), d, tc, spec, args)
+	if err != nil || !strings.HasPrefix(out, "sent inline buttons (msg_id=4242)") {
+		t.Fatalf("fallback: %q %v", out, err)
+	}
+	if fake.count() != 1 {
+		t.Fatal("direct fallback not used")
 	}
 }

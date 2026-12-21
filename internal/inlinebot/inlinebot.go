@@ -61,6 +61,9 @@ type Service struct {
 	done     chan struct{}
 	username string
 	botID    int64
+
+	pendMu  sync.Mutex
+	pending map[string]*pendingInline
 }
 
 func New(st *store.Store, sec *secrets.Box, onClick func(core.IncomingMessage)) *Service {
@@ -203,19 +206,9 @@ func ValidateButtons(rows [][]Button) error {
 	return nil
 }
 
-// SendButtons sends text with an inline keyboard to chatID via the helper
-// bot and returns the Bot API message id.
-func (s *Service) SendButtons(ctx context.Context, accountID string, chatID int64, text string, rows [][]Button) (int, error) {
-	token := s.Token()
-	if token == "" {
-		return 0, errors.New("helper_bot_token is not configured")
-	}
-	if err := ValidateButtons(rows); err != nil {
-		return 0, err
-	}
-	if strings.TrimSpace(text) == "" {
-		text = "請選擇："
-	}
+// buildKeyboard stores callback mappings for rows and returns the keyboard.
+// cleanup removes the stored rows (used when sending fails).
+func (s *Service) buildKeyboard(accountID string, chatID int64, rows [][]Button) (string, [][]inlineKeyboardButton, func(), error) {
 	batch := newID()
 	var ids []string
 	keyboard := make([][]inlineKeyboardButton, 0, len(rows))
@@ -240,17 +233,37 @@ func (s *Service) SendButtons(ctx context.Context, accountID string, chatID int6
 			if _, err := s.Store.DB().Exec(`INSERT INTO inline_button_callbacks(id,account_id,chat_id,label,value,created_at,batch)
 				VALUES(?,?,?,?,?,?,?)`, id, accountID, chatID, label, value, store.Now(), batch); err != nil {
 				cleanup()
-				return 0, fmt.Errorf("store inline button: %w", err)
+				return "", nil, nil, fmt.Errorf("store inline button: %w", err)
 			}
 			ids = append(ids, id)
 			kbRow = append(kbRow, inlineKeyboardButton{Text: label, CallbackData: callbackPrefix + id})
 		}
 		keyboard = append(keyboard, kbRow)
 	}
+	return batch, keyboard, cleanup, nil
+}
+
+// SendButtons sends text with an inline keyboard to chatID via the helper
+// bot and returns the Bot API message id.
+func (s *Service) SendButtons(ctx context.Context, accountID string, chatID int64, text string, rows [][]Button) (int, error) {
+	token := s.Token()
+	if token == "" {
+		return 0, errors.New("helper_bot_token is not configured")
+	}
+	if err := ValidateButtons(rows); err != nil {
+		return 0, err
+	}
+	if strings.TrimSpace(text) == "" {
+		text = "請選擇："
+	}
+	batch, keyboard, cleanup, err := s.buildKeyboard(accountID, chatID, rows)
+	if err != nil {
+		return 0, err
+	}
 	var sent struct {
 		MessageID int `json:"message_id"`
 	}
-	err := s.call(ctx, token, "sendMessage", map[string]any{
+	err = s.call(ctx, token, "sendMessage", map[string]any{
 		"chat_id":      chatID,
 		"text":         text,
 		"reply_markup": map[string]any{"inline_keyboard": keyboard},
@@ -347,8 +360,10 @@ type update struct {
 			MessageID int    `json:"message_id"`
 			Chat      tgChat `json:"chat"`
 		} `json:"message"`
-		Data string `json:"data"`
+		InlineMessageID string `json:"inline_message_id"`
+		Data            string `json:"data"`
 	} `json:"callback_query"`
+	InlineQuery *inlineQuery `json:"inline_query"`
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) bool {
@@ -395,7 +410,7 @@ func (s *Service) pollLoop(ctx context.Context, done chan struct{}, token string
 	for ctx.Err() == nil {
 		var updates []update
 		err := s.call(ctx, token, "getUpdates", map[string]any{
-			"offset": offset, "timeout": timeout, "allowed_updates": []string{"callback_query"},
+			"offset": offset, "timeout": timeout, "allowed_updates": []string{"callback_query", "inline_query"},
 		}, &updates)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -421,6 +436,9 @@ func (s *Service) pollLoop(ctx context.Context, done chan struct{}, token string
 			}
 			if u.CallbackQuery != nil {
 				s.handleCallback(ctx, token, u)
+			}
+			if u.InlineQuery != nil {
+				s.handleInlineQuery(ctx, token, u.InlineQuery)
 			}
 		}
 	}
@@ -456,10 +474,9 @@ func (s *Service) handleCallback(ctx context.Context, token string, u update) {
 	var (
 		accountID, label, value, clickedAt, batch string
 		chatID                                    int64
-		messageID                                 int
 	)
 	err := s.Store.DB().QueryRow(`SELECT account_id,chat_id,label,value,clicked_at,message_id,batch
-		FROM inline_button_callbacks WHERE id=?`, id).Scan(&accountID, &chatID, &label, &value, &clickedAt, &messageID, &batch)
+		FROM inline_button_callbacks WHERE id=?`, id).Scan(&accountID, &chatID, &label, &value, &clickedAt, new(int), &batch)
 	if err == sql.ErrNoRows {
 		s.answer(ctx, token, cq.ID, "這個按鈕已失效")
 		return
@@ -490,17 +507,18 @@ func (s *Service) handleCallback(ctx context.Context, token string, u update) {
 	}
 	s.answer(ctx, token, cq.ID, "已選擇："+label)
 
-	if cq.Message != nil {
-		msgID := cq.Message.MessageID
-		if messageID == 0 {
-			messageID = msgID
-		}
+	if cq.InlineMessageID != "" || cq.Message != nil {
 		ectx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		edit := map[string]any{"reply_markup": map[string]any{"inline_keyboard": [][]inlineKeyboardButton{}}}
+		if cq.InlineMessageID != "" {
+			// Inline-mode messages have no chat/message id.
+			edit["inline_message_id"] = cq.InlineMessageID
+		} else {
+			edit["chat_id"] = chatID
+			edit["message_id"] = cq.Message.MessageID
+		}
 		// Remove buttons and append the choice so it cannot be pressed twice.
-		if err := s.call(ectx, token, "editMessageReplyMarkup", map[string]any{
-			"chat_id": chatID, "message_id": msgID,
-			"reply_markup": map[string]any{"inline_keyboard": [][]inlineKeyboardButton{}},
-		}, nil); err != nil {
+		if err := s.call(ectx, token, "editMessageReplyMarkup", edit, nil); err != nil {
 			s.log("warn", accountID, chatID, "editMessageReplyMarkup: "+err.Error())
 		}
 		cancel()

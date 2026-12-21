@@ -3,6 +3,7 @@ package inlinebot
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -71,6 +72,8 @@ func (f *fakeBotAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"message_id": 4242}})
+	case "answerInlineQuery":
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": true})
 	case "getUpdates":
 		f.mu.Lock()
 		ups := f.updates
@@ -275,4 +278,168 @@ func TestCallbackQueryAnswerEditRouteAndDoubleClick(t *testing.T) {
 		t.Fatal("poller still running after token cleared")
 	}
 	cancel()
+}
+
+func TestInlineQueryAnswersPreparedPayload(t *testing.T) {
+	svc, st, sec, fake, _ := newEnv(t)
+	setToken(t, st, sec, "111:AAA")
+	_, _ = st.DB().Exec(`INSERT INTO accounts(id,name,tg_user_id,created_at,updated_at) VALUES('a1','bot',4242,?,?)`, store.Now(), store.Now())
+
+	qtoken, err := svc.PrepareInline("a1", -100555, "要哪個？", [][]Button{{{Label: "甲", Value: "選甲"}, {Label: "乙"}}, {{Label: "說明", URL: "https://example.com"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(qtoken, "q:") || len(qtoken) > 64 {
+		t.Fatalf("bad query token %q", qtoken)
+	}
+	var n int
+	_ = st.DB().QueryRow(`SELECT COUNT(*) FROM inline_button_callbacks WHERE account_id='a1' AND chat_id=-100555`).Scan(&n)
+	if n != 2 {
+		t.Fatalf("callback rows stored with chat_id: %d", n)
+	}
+
+	iq := func(id, query string, from int64) *inlineQuery {
+		return &inlineQuery{ID: id, Query: query, From: tgUser{ID: from}}
+	}
+	svc.handleInlineQuery(context.Background(), "111:AAA", iq("iq1", qtoken, 4242))
+	ans := fake.callsOf("answerInlineQuery")
+	if len(ans) != 1 {
+		t.Fatalf("answerInlineQuery calls %d", len(ans))
+	}
+	a := ans[0]
+	if a["inline_query_id"] != "iq1" || a["cache_time"].(float64) != 0 || a["is_personal"] != true {
+		t.Fatalf("answer payload %v", a)
+	}
+	results := a["results"].([]any)
+	if len(results) != 1 {
+		t.Fatalf("results %v", results)
+	}
+	r := results[0].(map[string]any)
+	if r["type"] != "article" || r["input_message_content"].(map[string]any)["message_text"] != "要哪個？" {
+		t.Fatalf("result %v", r)
+	}
+	kb := r["reply_markup"].(map[string]any)["inline_keyboard"].([]any)
+	cd := kb[0].([]any)[0].(map[string]any)["callback_data"].(string)
+	if !strings.HasPrefix(cd, "btn:") || kb[1].([]any)[0].(map[string]any)["url"] != "https://example.com" {
+		t.Fatalf("keyboard %v", kb)
+	}
+
+	// Unknown query -> empty results.
+	svc.handleInlineQuery(context.Background(), "111:AAA", iq("iq2", "q:deadbeef", 4242))
+	svc.handleInlineQuery(context.Background(), "111:AAA", iq("iq3", "hello", 4242))
+	// Foreign sender -> empty results.
+	svc.handleInlineQuery(context.Background(), "111:AAA", iq("iq4", qtoken, 9999))
+	ans = fake.callsOf("answerInlineQuery")
+	for _, x := range ans[1:] {
+		if rs := x["results"].([]any); len(rs) != 0 {
+			t.Fatalf("expected empty results for %v, got %v", x["inline_query_id"], rs)
+		}
+	}
+	if len(ans) != 4 {
+		t.Fatalf("answers %d", len(ans))
+	}
+
+	// Expired payload -> empty results.
+	svc.pendMu.Lock()
+	svc.pending[qtoken].Expires = time.Now().Add(-time.Second)
+	svc.pendMu.Unlock()
+	svc.handleInlineQuery(context.Background(), "111:AAA", iq("iq5", qtoken, 4242))
+	if rs := fake.callsOf("answerInlineQuery")[4]["results"].([]any); len(rs) != 0 {
+		t.Fatalf("expired payload answered: %v", rs)
+	}
+
+	// Cancel removes the callback rows.
+	q2, _ := svc.PrepareInline("a1", 777, "x", [][]Button{{{Label: "a"}}})
+	svc.CancelInline(q2)
+	_ = st.DB().QueryRow(`SELECT COUNT(*) FROM inline_button_callbacks WHERE chat_id=777`).Scan(&n)
+	if n != 0 {
+		t.Fatalf("cancel left %d rows", n)
+	}
+	if u, err := svc.EnsureUsername(context.Background()); err != nil || u != "helper_bot" {
+		t.Fatalf("EnsureUsername %q %v", u, err)
+	}
+}
+
+func TestInlineMessageCallbackRoutesToStoredChat(t *testing.T) {
+	svc, st, sec, fake, _ := newEnv(t)
+	setToken(t, st, sec, "111:AAA")
+	var mu sync.Mutex
+	var clicks []core.IncomingMessage
+	svc.OnClick = func(m core.IncomingMessage) {
+		mu.Lock()
+		clicks = append(clicks, m)
+		mu.Unlock()
+	}
+	if _, err := svc.PrepareInline("a1", -1001234567, "選", [][]Button{{{Label: "A", Value: "選A"}, {Label: "B", Value: "選B"}}}); err != nil {
+		t.Fatal(err)
+	}
+	var idA, idB string
+	rows, _ := st.DB().Query(`SELECT id,label FROM inline_button_callbacks WHERE chat_id=-1001234567`)
+	for rows.Next() {
+		var id, label string
+		_ = rows.Scan(&id, &label)
+		if label == "A" {
+			idA = id
+		} else {
+			idB = id
+		}
+	}
+	rows.Close()
+
+	cb := func(cqid, id string) update {
+		var u update
+		raw := fmt.Sprintf(`{"update_id":1,"callback_query":{"id":%q,"data":"btn:%s","inline_message_id":"AgAAInlineXYZ","from":{"id":42,"first_name":"Alice","username":"alice"}}}`, cqid, id)
+		if err := json.Unmarshal([]byte(raw), &u); err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+	svc.handleCallback(context.Background(), "111:AAA", cb("cq1", idA))
+	mu.Lock()
+	got := append([]core.IncomingMessage(nil), clicks...)
+	mu.Unlock()
+	if len(got) != 1 {
+		t.Fatalf("clicks %d", len(got))
+	}
+	c := got[0]
+	if c.AccountID != "a1" || c.ChatID != -1001234567 || c.SenderID != 42 || c.Text != "[按鈕選擇] 選A" || c.ChatType != "supergroup" && c.ChatType != "group" {
+		t.Fatalf("routed %+v", c)
+	}
+	if fake.count("answerCallbackQuery") != 1 {
+		t.Fatal("callback not answered")
+	}
+	edits := fake.callsOf("editMessageReplyMarkup")
+	if len(edits) != 1 || edits[0]["inline_message_id"] != "AgAAInlineXYZ" || edits[0]["chat_id"] != nil {
+		t.Fatalf("edit payload %v", edits)
+	}
+	if kb := edits[0]["reply_markup"].(map[string]any)["inline_keyboard"].([]any); len(kb) != 0 {
+		t.Fatalf("keyboard not cleared %v", edits)
+	}
+
+	// Double click on the other button of the same keyboard: not routed.
+	svc.handleCallback(context.Background(), "111:AAA", cb("cq2", idB))
+	mu.Lock()
+	n := len(clicks)
+	mu.Unlock()
+	if n != 1 || fake.count("answerCallbackQuery") != 2 {
+		t.Fatalf("double click: clicks=%d answers=%d", n, fake.count("answerCallbackQuery"))
+	}
+	if txt, _ := fake.callsOf("answerCallbackQuery")[1]["text"].(string); txt != "已經選擇過了" {
+		t.Fatalf("second answer %q", txt)
+	}
+}
+
+func TestPollerRequestsInlineQueryUpdates(t *testing.T) {
+	svc, st, sec, fake, _ := newEnv(t)
+	setToken(t, st, sec, "111:AAA")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	svc.Start(ctx)
+	if !waitFor(t, 3*time.Second, func() bool { return fake.count("getUpdates") > 0 }) {
+		t.Fatal("no getUpdates")
+	}
+	allowed := fmt.Sprint(fake.callsOf("getUpdates")[0]["allowed_updates"])
+	if !strings.Contains(allowed, "inline_query") || !strings.Contains(allowed, "callback_query") {
+		t.Fatalf("allowed_updates %s", allowed)
+	}
 }

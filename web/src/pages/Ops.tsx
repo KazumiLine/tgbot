@@ -776,7 +776,7 @@ export function SettingsPage() {
           </div>
           <Field
             label={`Telegram Inline 按鈕 Helper Bot Token ${data.helper_bot_token_set ? `（已設定${data.helper_bot_username ? `：@${data.helper_bot_username}` : ''}）` : '（未設定）'}`}
-            hint="讓助理能送出可點擊的 Inline 按鈕：到 @BotFather 建立一個 Bot 並複製 Token 貼在這裡。要在群組使用，請把這個 Bot 加進該群組；私訊使用時，請先用你的帳號對這個 Bot 按 /start。只寫不回顯，留空表示不變更。"
+            hint="讓助理能送出可點擊的 Inline 按鈕：到 @BotFather 建立一個 Bot 並複製 Token 貼在這裡，再到 @BotFather 用 /setinline 對這個 Bot 開啟 Inline Mode。開啟後助理會以「via @Bot」的方式送出按鈕，不需要把 Bot 拉進群組，私訊也不需要先 /start。只寫不回顯，留空表示不變更。"
           >
             <div style={{ display: 'flex', gap: 8 }}>
               <input
