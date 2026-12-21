@@ -32,7 +32,16 @@ const KIND_LABEL: Record<Routine['kind'], string> = {
   routine: '例行任務',
   proactive: '主動訊息',
   heartbeat: 'Heartbeat 巡檢',
+  goal: '目標型任務',
 };
+
+function fmtSchedule(r: Routine): string {
+  if (r.trigger_type === 'event') return `事件：${r.trigger_condition || '自訂'}`;
+  if (r.trigger_type === 'webhook') return 'Webhook 觸發';
+  if (r.cron_expr) return `Cron ${r.cron_expr} (${r.timezone || 'Asia/Taipei'})`;
+  if (r.run_at) return `一次性 ${fmtTime(r.run_at)}`;
+  return `每 ${r.interval_minutes} 分鐘`;
+}
 
 // 後台只設定：排程的新增/編輯/刪除走 TG 工具/指令，後台僅唯讀檢視。
 export function RoutinesPage({ account }: ScopedProps) {
@@ -87,7 +96,7 @@ export function RoutinesPage({ account }: ScopedProps) {
                   <td>
                     <Badge tone="info">{KIND_LABEL[r.kind] ?? r.kind}</Badge>
                   </td>
-                  <td style={{ whiteSpace: 'nowrap' }}>{r.interval_minutes} 分鐘</td>
+                  <td style={{ whiteSpace: 'nowrap' }}>{fmtSchedule(r)}</td>
                   <td className="mono">{r.chat_id || '—'}</td>
                   <td style={{ whiteSpace: 'nowrap' }}>{fmtTime(r.next_run_at)}</td>
                   <td>
@@ -492,6 +501,7 @@ export function SettingsPage() {
   const [globalInstructions, setGlobalInstructions] = useState<string | null>(null);
   const [webSearchUrl, setWebSearchUrl] = useState<string | null>(null);
   const [energyProvider, setEnergyProvider] = useState<string | null>(null);
+  const [wcProjectId, setWcProjectId] = useState<string | null>(null);
   const [tronKey, setTronKey] = useState('');
   const [cursorKey, setCursorKey] = useState('');
   const [saving, setSaving] = useState(false);
@@ -514,6 +524,7 @@ export function SettingsPage() {
       global_instructions: globalInstructions ?? data.global_instructions ?? '',
       web_search_url: webSearchUrl ?? data.web_search_url ?? '',
       energy_provider: energyProvider ?? data.energy_provider ?? '',
+      walletconnect_project_id: wcProjectId ?? data.walletconnect_project_id ?? '',
     };
     if (tronKey.trim()) body.tron_grid_api_key = tronKey.trim();
     if (cursorKey.trim()) body.cursor_api_key = cursorKey.trim();
@@ -621,6 +632,17 @@ export function SettingsPage() {
               />
             </Field>
           </div>
+          <Field
+            label="WalletConnect Project ID"
+            hint="用於 WalletConnect v2 付款請求（免本機熱私鑰）。可至 https://cloud.reown.com 免費建立 Project ID，或由環境變數 TGAGENT_WC_PROJECT_ID 提供。"
+          >
+            <input
+              type="text"
+              value={wcProjectId ?? data.walletconnect_project_id ?? ''}
+              onChange={(e) => setWcProjectId(e.target.value)}
+              placeholder="填入 Reown / WalletConnect Project ID"
+            />
+          </Field>
           <button className="btn btn-primary" disabled={saving} onClick={() => void save()}>
             {saving ? '儲存中…' : '儲存設定'}
           </button>

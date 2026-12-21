@@ -48,6 +48,20 @@ type ScheduleIface interface {
 	DeleteRoutineJSON(accountID, id string) (string, error)
 }
 
+type ScheduleExtIface interface {
+	CreateRoutineFullJSON(accountID, inputJSON string) (string, error)
+	UpdateRoutineJSON(accountID, id, inputJSON string) (string, error)
+	SetEnabledJSON(accountID, id string, enabled bool) (string, error)
+	TriggerRoutineJSON(ctx context.Context, accountID, id string) (string, error)
+}
+
+type WalletConnectIface interface {
+	WCRequestPaymentJSON(ctx context.Context, accountID string, chatID int64, inputJSON string) (string, error)
+	WCStatusJSON(id string) (string, error)
+	WCListJSON(limit int) (string, error)
+	WCCancelJSON(id string) (string, error)
+}
+
 type Deps struct {
 	Store        *store.Store
 	Bridge       core.Bridge // may be nil when account offline

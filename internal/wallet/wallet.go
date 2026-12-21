@@ -17,6 +17,7 @@ import (
 	"math/big"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"tgagent/internal/secrets"
@@ -106,11 +107,18 @@ type Service struct {
 	// spawning the child. Test-only fallback; never enable in production.
 	signerInProcess bool
 	signerTimeout   time.Duration
+
+	// WalletConnect v2 fields
+	DataDir    string
+	WCRelayURL string
+	WCOnUpdate func(req *WCPaymentRequest)
+	wcMu       sync.Mutex
+	wcCancels  map[string]context.CancelFunc
 }
 
 // New creates a wallet Service.
 func New(st *store.Store, sec *secrets.Box) *Service {
-	return &Service{
+	s := &Service{
 		st:           st,
 		sec:          sec,
 		httpClient:   &http.Client{Timeout: 20 * time.Second},
@@ -118,6 +126,8 @@ func New(st *store.Store, sec *secrets.Box) *Service {
 		pollTimeout:  60 * time.Second,
 		now:          time.Now,
 	}
+	s.migrateWC()
+	return s
 }
 
 func (s *Service) db() *sql.DB { return s.st.DB() }

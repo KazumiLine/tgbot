@@ -109,6 +109,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/address-book", s.auth(s.createAddressBook))
 	mux.HandleFunc("DELETE /api/address-book/{id}", s.auth(s.deleteAddressBook))
 	mux.HandleFunc("GET /api/payment-intents", s.auth(s.listIntents))
+	mux.HandleFunc("GET /api/wc-payments", s.auth(s.listWCPayments))
+	mux.HandleFunc("POST /api/wc-payments", s.auth(s.createWCPayment))
+	mux.HandleFunc("GET /api/wc-payments/{id}", s.auth(s.getWCPayment))
+	mux.HandleFunc("POST /api/wc-payments/{id}/cancel", s.auth(s.cancelWCPayment))
+	mux.HandleFunc("GET /api/wc-payments/{id}/qr", s.auth(s.wcPaymentQR))
 	// Routines are read-only in the admin backend: creating/editing/
 	// deleting schedules happens through Telegram tools/commands.
 	mux.HandleFunc("GET /api/routines", s.auth(s.listRoutines))

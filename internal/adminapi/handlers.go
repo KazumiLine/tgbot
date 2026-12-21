@@ -11,6 +11,7 @@ import (
 	"tgagent/internal/secrets"
 	"tgagent/internal/store"
 	"tgagent/internal/tools"
+	"tgagent/internal/wallet"
 )
 
 func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
@@ -870,17 +871,97 @@ func (s *Server) listMemories(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, ms)
 }
 
+// WalletConnect payment requests
+func (s *Server) listWCPayments(w http.ResponseWriter, r *http.Request) {
+	if s.Wallet == nil {
+		writeJSON(w, 200, []any{})
+		return
+	}
+	list, err := s.Wallet.ListWCPayments(limitParam(r, 50))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if list == nil {
+		writeJSON(w, 200, []any{})
+		return
+	}
+	writeJSON(w, 200, list)
+}
+
+func (s *Server) createWCPayment(w http.ResponseWriter, r *http.Request) {
+	if s.Wallet == nil {
+		writeJSON(w, 503, map[string]any{"error": "wallet service unavailable"})
+		return
+	}
+	var in wallet.WCRequestInput
+	if !readJSON(w, r, &in) {
+		return
+	}
+	req, err := s.Wallet.RequestWCPayment(r.Context(), in)
+	if err != nil {
+		writeJSON(w, 400, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 201, req)
+}
+
+func (s *Server) getWCPayment(w http.ResponseWriter, r *http.Request) {
+	if s.Wallet == nil {
+		writeJSON(w, 503, map[string]any{"error": "wallet service unavailable"})
+		return
+	}
+	req, err := s.Wallet.GetWCPayment(r.PathValue("id"))
+	if err != nil {
+		writeJSON(w, 404, map[string]any{"error": "payment request not found"})
+		return
+	}
+	writeJSON(w, 200, req)
+}
+
+func (s *Server) cancelWCPayment(w http.ResponseWriter, r *http.Request) {
+	if s.Wallet == nil {
+		writeJSON(w, 503, map[string]any{"error": "wallet service unavailable"})
+		return
+	}
+	req, err := s.Wallet.CancelWCPayment(r.PathValue("id"))
+	if err != nil {
+		writeJSON(w, 400, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, req)
+}
+
+func (s *Server) wcPaymentQR(w http.ResponseWriter, r *http.Request) {
+	if s.Wallet == nil {
+		http.NotFound(w, r)
+		return
+	}
+	req, err := s.Wallet.GetWCPayment(r.PathValue("id"))
+	if err != nil || req.QRPath == "" {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	http.ServeFile(w, r, req.QRPath)
+}
+
 // settings
 func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
+	wcPID := s.Store.GetSetting("walletconnect_project_id")
+	if wcPID == "" && s.Wallet != nil {
+		wcPID = s.Wallet.WCProjectID()
+	}
 	writeJSON(w, 200, map[string]any{
-		"global_instructions":   s.Store.GetSetting("global_instructions"),
-		"web_search_url":        s.Store.GetSetting("web_search_url"),
-		"energy_provider":       s.Store.GetSetting("energy_provider"),
-		"eth_rpc_url":           s.Store.GetSetting("eth_rpc_url"),
-		"tron_grid_api_key_set": s.Store.GetSetting("tron_grid_api_key_enc") != "",
-		"cursor_api_key_set":    s.Store.GetSetting("cursor_api_key_enc") != "",
-		"tronsave_api_key_set":  s.Store.GetSetting("tronsave_api_key_enc") != "",
-		"catfee_api_key_set":    s.Store.GetSetting("catfee_api_key_enc") != "",
+		"global_instructions":      s.Store.GetSetting("global_instructions"),
+		"web_search_url":           s.Store.GetSetting("web_search_url"),
+		"energy_provider":          s.Store.GetSetting("energy_provider"),
+		"eth_rpc_url":              s.Store.GetSetting("eth_rpc_url"),
+		"walletconnect_project_id": wcPID,
+		"tron_grid_api_key_set":    s.Store.GetSetting("tron_grid_api_key_enc") != "",
+		"cursor_api_key_set":       s.Store.GetSetting("cursor_api_key_enc") != "",
+		"tronsave_api_key_set":     s.Store.GetSetting("tronsave_api_key_enc") != "",
+		"catfee_api_key_set":       s.Store.GetSetting("catfee_api_key_enc") != "",
 	})
 }
 
@@ -889,9 +970,9 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
-	for _, k := range []string{"global_instructions", "web_search_url", "energy_provider", "eth_rpc_url"} {
+	for _, k := range []string{"global_instructions", "web_search_url", "energy_provider", "eth_rpc_url", "walletconnect_project_id"} {
 		if v, ok := in[k]; ok {
-			_ = s.Store.SetSetting(k, v)
+			_ = s.Store.SetSetting(k, strings.TrimSpace(v))
 		}
 	}
 	for _, k := range []string{"tron_grid_api_key", "cursor_api_key", "tronsave_api_key", "catfee_api_key", "catfee_secret"} {

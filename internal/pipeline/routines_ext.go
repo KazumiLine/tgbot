@@ -203,6 +203,9 @@ type nlSchedule struct {
 	Prompt           string `json:"prompt"`
 	ChatID           int64  `json:"chat_id"`
 	IntervalMinutes  int    `json:"interval_minutes"`
+	CronExpr         string `json:"cron_expr"`
+	RunAt            string `json:"run_at"`
+	Timezone         string `json:"timezone"`
 	TriggerType      string `json:"trigger_type"`
 	TriggerCondition string `json:"trigger_condition"`
 	Outcome          string `json:"outcome"`
@@ -252,12 +255,35 @@ func validateNLSchedule(spec *nlSchedule) error {
 	if spec.Kind == "goal" && strings.TrimSpace(spec.Outcome) == "" {
 		return fmt.Errorf("goal kind requires outcome")
 	}
+	spec.CronExpr = strings.TrimSpace(spec.CronExpr)
+	spec.RunAt = strings.TrimSpace(spec.RunAt)
+	spec.Timezone = strings.TrimSpace(spec.Timezone)
+	if spec.Timezone == "" {
+		spec.Timezone = scheduler.DefaultTimezone
+	}
 	if spec.TriggerType == "" || spec.TriggerType == "schedule" {
-		if spec.IntervalMinutes == 0 {
-			spec.IntervalMinutes = 60
+		if spec.CronExpr != "" && spec.RunAt != "" {
+			return fmt.Errorf("cannot set both cron_expr and run_at")
 		}
-		if spec.IntervalMinutes < 15 {
-			return fmt.Errorf("interval_minutes must be >= 15 (got %d)", spec.IntervalMinutes)
+		if spec.CronExpr != "" {
+			if _, err := scheduler.ParseCron(spec.CronExpr); err != nil {
+				return err
+			}
+		} else if spec.RunAt != "" {
+			loc, err := scheduler.LoadLocation(spec.Timezone)
+			if err != nil {
+				return err
+			}
+			if _, err := scheduler.ParseRunAt(spec.RunAt, time.Now(), loc); err != nil {
+				return err
+			}
+		} else {
+			if spec.IntervalMinutes == 0 {
+				spec.IntervalMinutes = 60
+			}
+			if spec.IntervalMinutes < 15 {
+				return fmt.Errorf("interval_minutes must be >= 15 (got %d)", spec.IntervalMinutes)
+			}
 		}
 	}
 	return nil
@@ -271,12 +297,14 @@ func (s *Service) createRoutineNL(ctx context.Context, msg core.IncomingMessage,
 	if err != nil {
 		return "排程失敗：" + err.Error()
 	}
+	loc, _ := scheduler.LoadLocation(scheduler.DefaultTimezone)
+	nowTaipei := time.Now().In(loc).Format("2006-01-02 15:04 (MST)")
 	out, err := s.generateUtility(ctx, acct,
-		"把操作者的排程描述轉成 JSON，只輸出 JSON："+
+		"目前台北時間："+nowTaipei+"。把操作者的排程描述轉成 JSON，只輸出 JSON："+
 			"{\"name\":\"短名稱\",\"kind\":\"routine|proactive|heartbeat|goal\",\"prompt\":\"要做的事\","+
-			"\"chat_id\":0,\"interval_minutes\":60,\"trigger_type\":\"schedule|event|webhook\","+
-			"\"trigger_condition\":\"event 時的自然語言條件\",\"outcome\":\"goal 時的達成定義\"}。"+
-			"定時任務 trigger_type=schedule；訊息事件觸發用 event；外部 webhook 用 webhook。間隔至少15分鐘。",
+			"\"chat_id\":0,\"interval_minutes\":60,\"cron_expr\":\"\",\"run_at\":\"\",\"timezone\":\"Asia/Taipei\","+
+			"\"trigger_type\":\"schedule|event|webhook\",\"trigger_condition\":\"event 時的自然語言條件\",\"outcome\":\"goal 時的達成定義\"}。"+
+			"若是固定每天/每週幾點執行請填 5 欄 cron_expr（如 '0 9 * * *'）；若是一次性提醒請填 run_at（如 '2026-12-22 09:00' 或 '+30m'）；若為固定間隔則填 interval_minutes（至少15）。",
 		description)
 	if err != nil {
 		return "排程失敗（解析模型錯誤，未寫入）：" + err.Error()
@@ -291,14 +319,22 @@ func (s *Service) createRoutineNL(ctx context.Context, msg core.IncomingMessage,
 	}
 	r, err := s.Scheduler.CreateFull(scheduler.Routine{
 		AccountID: msg.AccountID, Name: spec.Name, Kind: spec.Kind, Prompt: spec.Prompt,
-		ChatID: chatID, IntervalMinutes: spec.IntervalMinutes, Enabled: true,
+		ChatID: chatID, IntervalMinutes: spec.IntervalMinutes,
+		CronExpr: spec.CronExpr, RunAt: spec.RunAt, Timezone: spec.Timezone,
+		Enabled: true,
 		TriggerType: spec.TriggerType, TriggerCondition: spec.TriggerCondition, Outcome: spec.Outcome,
 	})
 	if err != nil {
 		return "排程失敗（未寫入）：" + err.Error()
 	}
-	return fmt.Sprintf("已建立排程 id=%s name=%s kind=%s trigger=%s interval=%dm",
-		r.ID, r.Name, r.Kind, triggerLabel(r.TriggerType), r.IntervalMinutes)
+	schedDesc := fmt.Sprintf("interval=%dm", r.IntervalMinutes)
+	if r.CronExpr != "" {
+		schedDesc = fmt.Sprintf("cron=%q (%s)", r.CronExpr, r.Timezone)
+	} else if r.RunAt != "" {
+		schedDesc = fmt.Sprintf("once=%s", r.RunAt)
+	}
+	return fmt.Sprintf("已建立排程 id=%s name=%s kind=%s trigger=%s %s next=%s",
+		r.ID, r.Name, r.Kind, triggerLabel(r.TriggerType), schedDesc, r.NextRunAt)
 }
 
 func triggerLabel(t string) string {

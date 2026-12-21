@@ -391,11 +391,26 @@ func memorySpecs() []Spec {
 
 func scheduleSpecs() []Spec {
 	return []Spec{
-		{Name: "schedule_create", Category: CatHost, Desc: "Create a routine (acts), proactive check (notify only) or heartbeat; minimum interval 15 minutes",
-			Schema: objSchema(`"name":`+strProp("name")+`,"kind":`+strProp("routine|proactive|heartbeat")+`,"prompt":`+strProp("what to do")+`,"chat_id":`+intProp("target chat, 0=operator")+`,"interval_minutes":`+intProp("interval >=15"), "name", "prompt", "interval_minutes"),
+		{Name: "schedule_create", Category: CatHost, Desc: "Create a scheduled task/reminder (recurring interval >=15m, 5-field cron_expr in Asia/Taipei e.g. '0 9 * * *', one-shot run_at e.g. '2026-12-22 09:00' or '+30m', event-triggered, or webhook). Delivers results to chat_id (0 = operator private chat).",
+			Schema: objSchema(
+				`"name":`+strProp("short task name")+
+					`,"kind":`+strProp("routine|proactive|heartbeat|goal (default routine)")+
+					`,"prompt":`+strProp("instruction to execute when triggered")+
+					`,"chat_id":`+intProp("target Telegram chat id, 0=operator DM")+
+					`,"interval_minutes":`+intProp("recurring interval >=15 (used when cron_expr and run_at are empty)")+
+					`,"cron_expr":`+strProp("5-field cron expression e.g. '0 9 * * *' (daily 09:00) or '30 8 * * 1-5'")+
+					`,"run_at":`+strProp("one-shot execution time: RFC3339, 'YYYY-MM-DD HH:MM', or relative '+30m'; auto-disables after running once")+
+					`,"timezone":`+strProp("IANA timezone (default Asia/Taipei)")+
+					`,"trigger_type":`+strProp("schedule|event|webhook (default schedule)")+
+					`,"trigger_condition":`+strProp("natural language condition when trigger_type=event")+
+					`,"outcome":`+strProp("goal completion criteria when kind=goal"),
+				"name", "prompt"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
 				if d.Schedule == nil {
 					return "", fmt.Errorf("scheduler unavailable")
+				}
+				if ext, ok := d.Schedule.(ScheduleExtIface); ok {
+					return ext.CreateRoutineFullJSON(tc.AccountID, string(args))
 				}
 				kind := argStr(args, "kind")
 				if kind == "" {
@@ -404,13 +419,58 @@ func scheduleSpecs() []Spec {
 				return d.Schedule.CreateRoutineJSON(tc.AccountID, argStr(args, "name"), kind,
 					argStr(args, "prompt"), argInt(args, "chat_id"), int(argInt(args, "interval_minutes")))
 			}},
-		{Name: "schedule_list", Category: CatHost, ReadOnly: true, Desc: "List routines",
+		{Name: "schedule_list", Category: CatHost, ReadOnly: true, Desc: "List all scheduled routines/reminders for this account (includes id, cron_expr, run_at, timezone, next_run_at, enabled, last_status)",
 			Schema: objSchema(``),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
 				if d.Schedule == nil {
 					return "", fmt.Errorf("scheduler unavailable")
 				}
 				return d.Schedule.ListRoutinesJSON(tc.AccountID)
+			}},
+		{Name: "schedule_update", Category: CatHost, Desc: "Update an existing routine's name, prompt, chat_id, interval_minutes, cron_expr, run_at, or timezone",
+			Schema: objSchema(
+				`"id":`+strProp("routine id")+
+					`,"name":`+strProp("new name")+
+					`,"prompt":`+strProp("new prompt")+
+					`,"chat_id":`+intProp("new target chat id")+
+					`,"interval_minutes":`+intProp("new interval >=15")+
+					`,"cron_expr":`+strProp("new 5-field cron expression")+
+					`,"run_at":`+strProp("new one-shot run_at time")+
+					`,"timezone":`+strProp("new IANA timezone"),
+				"id"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				if d.Schedule == nil {
+					return "", fmt.Errorf("scheduler unavailable")
+				}
+				ext, ok := d.Schedule.(ScheduleExtIface)
+				if !ok {
+					return "", fmt.Errorf("scheduler update unavailable")
+				}
+				return ext.UpdateRoutineJSON(tc.AccountID, argStr(args, "id"), string(args))
+			}},
+		{Name: "schedule_toggle", Category: CatHost, Desc: "Pause (enabled=false) or resume (enabled=true) a routine by id",
+			Schema: objSchema(`"id":`+strProp("routine id")+`,"enabled":`+boolProp("true to resume, false to pause"), "id", "enabled"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				if d.Schedule == nil {
+					return "", fmt.Errorf("scheduler unavailable")
+				}
+				ext, ok := d.Schedule.(ScheduleExtIface)
+				if !ok {
+					return "", fmt.Errorf("scheduler toggle unavailable")
+				}
+				return ext.SetEnabledJSON(tc.AccountID, argStr(args, "id"), argBool(args, "enabled"))
+			}},
+		{Name: "schedule_trigger", Category: CatHost, Desc: "Trigger an enabled routine immediately by id",
+			Schema: objSchema(`"id":`+strProp("routine id"), "id"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				if d.Schedule == nil {
+					return "", fmt.Errorf("scheduler unavailable")
+				}
+				ext, ok := d.Schedule.(ScheduleExtIface)
+				if !ok {
+					return "", fmt.Errorf("scheduler trigger unavailable")
+				}
+				return ext.TriggerRoutineJSON(ctx, tc.AccountID, argStr(args, "id"))
 			}},
 		{Name: "schedule_delete", Category: CatHost, Desc: "Delete a routine by id",
 			Schema: objSchema(`"id":`+strProp("routine id"), "id"),
@@ -425,7 +485,7 @@ func scheduleSpecs() []Spec {
 
 func walletSpecs() []Spec {
 	return []Spec{
-		{Name: "wallet_list", Category: CatWallet, ReadOnly: true, Desc: "List wallets (label, chain, address; never private keys)",
+		{Name: "wallet_list", Category: CatWallet, ReadOnly: true, Desc: "List local wallets (label, chain, address; never private keys)",
 			Schema: objSchema(``),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
 				if d.Wallet == nil {
@@ -433,7 +493,7 @@ func walletSpecs() []Spec {
 				}
 				return d.Wallet.ListWalletsJSON()
 			}},
-		{Name: "wallet_balances", Category: CatWallet, ReadOnly: true, Desc: "Get wallet balances",
+		{Name: "wallet_balances", Category: CatWallet, ReadOnly: true, Desc: "Get local wallet balances",
 			Schema: objSchema(`"wallet_id":`+strProp("wallet id"), "wallet_id"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
 				if d.Wallet == nil {
@@ -441,7 +501,7 @@ func walletSpecs() []Spec {
 				}
 				return d.Wallet.BalancesJSON(ctx, argStr(args, "wallet_id"))
 			}},
-		{Name: "payment_propose", Category: CatWallet, Desc: "Propose a payment: choose wallet and amount; operator must approve in private chat before anything is sent",
+		{Name: "payment_propose", Category: CatWallet, Desc: "Propose a payment from a local hot wallet; operator must approve in private chat before anything is sent",
 			Schema: objSchema(`"wallet_id":`+strProp("wallet id")+`,"asset":`+strProp("TRX|USDT|ETH|USDC")+`,"to_address":`+strProp("recipient")+`,"amount":`+strProp("decimal amount"), "wallet_id", "asset", "to_address", "amount"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
 				if d.Wallet == nil {
@@ -449,6 +509,63 @@ func walletSpecs() []Spec {
 				}
 				return d.Wallet.ProposeJSON(ctx, argStr(args, "wallet_id"), argStr(args, "asset"),
 					argStr(args, "to_address"), argStr(args, "amount"), tc.Initiator)
+			}},
+		{Name: "wallet_connect_request_payment", Category: CatWallet, Desc: "Request a crypto payment via WalletConnect v2 (no server private key needed). Sends QR code + MetaMask/Trust/OKX/TokenPocket deep links directly to Telegram so the user can connect and sign in their own wallet.",
+			Schema: objSchema(
+				`"chain":`+strProp("eth|bsc|polygon|arbitrum|base|optimism|sepolia|tron")+
+					`,"token":`+strProp("ETH|USDT|USDC|BNB|POL|TRX (defaults to chain native asset)")+
+					`,"to_address":`+strProp("recipient wallet address")+
+					`,"amount":`+strProp("decimal amount e.g. '10.5'")+
+					`,"memo":`+strProp("optional payment description / note")+
+					`,"token_address":`+strProp("optional custom ERC-20/TRC-20 token contract address")+
+					`,"token_decimals":`+intProp("optional custom token decimals (default 6)")+
+					`,"expiry_minutes":`+intProp("optional request expiry in minutes (default 10, max 30)"),
+				"chain", "to_address", "amount"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				if d.Wallet == nil {
+					return "", fmt.Errorf("wallet unavailable")
+				}
+				wc, ok := d.Wallet.(WalletConnectIface)
+				if !ok {
+					return "", fmt.Errorf("walletconnect unavailable")
+				}
+				return wc.WCRequestPaymentJSON(ctx, tc.AccountID, tc.ChatID, string(args))
+			}},
+		{Name: "wallet_connect_status", Category: CatWallet, ReadOnly: true, Desc: "Check status and tx_hash of a WalletConnect payment request by id",
+			Schema: objSchema(`"id":`+strProp("WalletConnect payment request id"), "id"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				if d.Wallet == nil {
+					return "", fmt.Errorf("wallet unavailable")
+				}
+				wc, ok := d.Wallet.(WalletConnectIface)
+				if !ok {
+					return "", fmt.Errorf("walletconnect unavailable")
+				}
+				return wc.WCStatusJSON(argStr(args, "id"))
+			}},
+		{Name: "wallet_connect_list", Category: CatWallet, ReadOnly: true, Desc: "List recent WalletConnect payment requests",
+			Schema: objSchema(`"limit":`+intProp("max items (default 20)")),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				if d.Wallet == nil {
+					return "", fmt.Errorf("wallet unavailable")
+				}
+				wc, ok := d.Wallet.(WalletConnectIface)
+				if !ok {
+					return "", fmt.Errorf("walletconnect unavailable")
+				}
+				return wc.WCListJSON(int(argInt(args, "limit")))
+			}},
+		{Name: "wallet_connect_cancel", Category: CatWallet, Desc: "Cancel a pending WalletConnect payment request by id",
+			Schema: objSchema(`"id":`+strProp("WalletConnect payment request id"), "id"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				if d.Wallet == nil {
+					return "", fmt.Errorf("wallet unavailable")
+				}
+				wc, ok := d.Wallet.(WalletConnectIface)
+				if !ok {
+					return "", fmt.Errorf("walletconnect unavailable")
+				}
+				return wc.WCCancelJSON(argStr(args, "id"))
 			}},
 	}
 }

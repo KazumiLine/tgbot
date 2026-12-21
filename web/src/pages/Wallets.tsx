@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { api, asArray, errMsg } from '../api';
-import type { AddressBookEntry, Balance, PaymentIntent, Wallet } from '../types';
+import type { AddressBookEntry, Balance, PaymentIntent, WCPaymentRequest, Wallet } from '../types';
 import {
   Badge,
   Empty,
@@ -20,6 +20,9 @@ export default function WalletsPage() {
   const wallets = useLoad(() => api.get<Wallet[]>('/api/wallets').then(asArray));
   const addressBook = useLoad(() => api.get<AddressBookEntry[]>('/api/address-book').then(asArray));
   const intents = useLoad(() => api.get<PaymentIntent[]>('/api/payment-intents').then(asArray));
+  const wcPayments = useLoad(() => api.get<WCPaymentRequest[]>('/api/wc-payments').then(asArray));
+  const [creatingWC, setCreatingWC] = useState(false);
+  const [activeWC, setActiveWC] = useState<WCPaymentRequest | null>(null);
   const [editing, setEditing] = useState<Wallet | null>(null);
   const [creating, setCreating] = useState(false);
   const [editingAddr, setEditingAddr] = useState<AddressBookEntry | null>(null);
@@ -248,6 +251,112 @@ export default function WalletsPage() {
         </div>
       )}
 
+      <div className="page-head" style={{ marginTop: 18 }}>
+        <h2>WalletConnect 付款請求（免本機熱私鑰）</h2>
+        <div className="toolbar" style={{ margin: 0 }}>
+          <button className="btn" onClick={() => void wcPayments.reload()}>
+            重新整理
+          </button>
+          <button className="btn btn-primary" onClick={() => setCreatingWC(true)}>
+            + 發起 WalletConnect 付款
+          </button>
+        </div>
+      </div>
+      <ErrorBox message={wcPayments.error} />
+      {wcPayments.loading && !wcPayments.data ? (
+        <Loading />
+      ) : !wcPayments.data || wcPayments.data.length === 0 ? (
+        <Empty text="尚無 WalletConnect 付款請求。可直接在 Telegram 請 Bot 發起，或按上方按鈕建立。" />
+      ) : (
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>時間</th>
+                <th>鏈 / 代幣</th>
+                <th>金額</th>
+                <th>收款地址</th>
+                <th>狀態</th>
+                <th>Tx Hash</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {wcPayments.data.map((r) => (
+                <tr key={r.id}>
+                  <td style={{ whiteSpace: 'nowrap' }}>{fmtTime(r.created_at)}</td>
+                  <td>
+                    <strong>{r.token}</strong>
+                    <div className="muted small">{r.chain.toUpperCase()}</div>
+                  </td>
+                  <td className="mono">{r.amount}</td>
+                  <td className="mono truncate">
+                    {r.to_address}
+                    {r.memo && <div className="muted small">{r.memo}</div>}
+                  </td>
+                  <td>
+                    <Badge tone={statusTone(r.status)}>{r.status}</Badge>
+                    {r.error && <div className="small" style={{ color: 'var(--err)' }}>{r.error}</div>}
+                  </td>
+                  <td className="mono truncate">
+                    {r.tx_hash ? (
+                      r.explorer_url ? (
+                        <a href={r.explorer_url} target="_blank" rel="noreferrer">{r.tx_hash.slice(0, 14)}…</a>
+                      ) : r.tx_hash
+                    ) : '—'}
+                  </td>
+                  <td>
+                    <div className="toolbar" style={{ margin: 0 }}>
+                      <button className="btn btn-sm" onClick={() => setActiveWC(r)}>
+                        QR / 連結
+                      </button>
+                      {(r.status === 'pending' || r.status === 'connected') && (
+                        <button
+                          className="btn btn-sm btn-danger"
+                          onClick={async () => {
+                            try {
+                              await api.post(`/api/wc-payments/${r.id}/cancel`, {});
+                              await wcPayments.reload();
+                            } catch (e) {
+                              setActionError(errMsg(e));
+                            }
+                          }}
+                        >
+                          取消
+                        </button>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {creatingWC && (
+        <WCPaymentForm
+          onClose={() => setCreatingWC(false)}
+          onCreated={async (req) => {
+            setCreatingWC(false);
+            setActiveWC(req);
+            setOk('已建立 WalletConnect 付款請求，請掃描 QR Code 或點連結授權。');
+            await wcPayments.reload();
+          }}
+        />
+      )}
+      {activeWC && (
+        <WCPaymentModal
+          req={activeWC}
+          onClose={() => setActiveWC(null)}
+          onRefresh={async () => {
+            const fresh = await api.get<WCPaymentRequest>(`/api/wc-payments/${activeWC.id}`);
+            setActiveWC(fresh);
+            await wcPayments.reload();
+          }}
+        />
+      )}
+
       {(creating || editing) && (
         <WalletForm
           wallet={editing}
@@ -427,6 +536,150 @@ function AddressForm({
         <button className="btn btn-primary" disabled={saving} onClick={() => void save()}>
           {saving ? '儲存中…' : '儲存'}
         </button>
+      </div>
+    </Modal>
+  );
+}
+
+
+function WCPaymentForm({
+  onClose,
+  onCreated,
+}: {
+  onClose: () => void;
+  onCreated: (req: WCPaymentRequest) => Promise<void>;
+}) {
+  const [chain, setChain] = useState('eth');
+  const [token, setToken] = useState('USDT');
+  const [toAddress, setToAddress] = useState('');
+  const [amount, setAmount] = useState('');
+  const [memo, setMemo] = useState('');
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  const submit = async () => {
+    if (!toAddress.trim() || !amount.trim()) {
+      setError('請填寫收款地址與金額。');
+      return;
+    }
+    setSaving(true);
+    setError('');
+    try {
+      const req = await api.post<WCPaymentRequest>('/api/wc-payments', {
+        chain,
+        token: token.trim().toUpperCase(),
+        to_address: toAddress.trim(),
+        amount: amount.trim(),
+        memo: memo.trim(),
+      });
+      await onCreated(req);
+    } catch (e) {
+      setError(errMsg(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Modal title="發起 WalletConnect 付款請求" onClose={onClose}>
+      <ErrorBox message={error} />
+      <div className="form-row">
+        <Field label="區塊鏈">
+          <select value={chain} onChange={(e) => setChain(e.target.value)}>
+            <option value="eth">Ethereum (eip155:1)</option>
+            <option value="bsc">BSC (eip155:56)</option>
+            <option value="polygon">Polygon (eip155:137)</option>
+            <option value="arbitrum">Arbitrum (eip155:42161)</option>
+            <option value="base">Base (eip155:8453)</option>
+            <option value="optimism">Optimism (eip155:10)</option>
+            <option value="tron">TRON (TRC-20 / TRX)</option>
+            <option value="sepolia">Sepolia Testnet</option>
+          </select>
+        </Field>
+        <Field label="代幣">
+          <input type="text" value={token} onChange={(e) => setToken(e.target.value)} placeholder="USDT / USDC / ETH / BNB / TRX" />
+        </Field>
+      </div>
+      <Field label="收款地址">
+        <input type="text" value={toAddress} onChange={(e) => setToAddress(e.target.value)} placeholder={chain === 'tron' ? 'T…' : '0x…'} />
+      </Field>
+      <div className="form-row">
+        <Field label="金額">
+          <input type="text" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="例如：10.5" />
+        </Field>
+        <Field label="備註（選填）">
+          <input type="text" value={memo} onChange={(e) => setMemo(e.target.value)} placeholder="用途說明" />
+        </Field>
+      </div>
+      <div className="modal-foot">
+        <button className="btn" onClick={onClose}>取消</button>
+        <button className="btn btn-primary" disabled={saving} onClick={() => void submit()}>
+          {saving ? '建立中…' : '產生 WalletConnect QR'}
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
+function WCPaymentModal({
+  req,
+  onClose,
+  onRefresh,
+}: {
+  req: WCPaymentRequest;
+  onClose: () => void;
+  onRefresh: () => Promise<void>;
+}) {
+  return (
+    <Modal title={`WalletConnect 付款請求 #${req.id}`} onClose={onClose}>
+      <div style={{ display: 'grid', gap: 12 }}>
+        <div className="toolbar" style={{ margin: 0 }}>
+          <Badge tone={statusTone(req.status)}>{req.status}</Badge>
+          <strong>{req.amount} {req.token}</strong>
+          <span className="muted">({req.chain.toUpperCase()})</span>
+          <span className="grow" />
+          <button className="btn btn-sm" onClick={() => void onRefresh()}>更新狀態</button>
+        </div>
+        <div className="small">
+          <div>收款地址：<span className="mono">{req.to_address}</span></div>
+          {req.wallet_address && <div>已連線錢包：<span className="mono">{req.wallet_address}</span></div>}
+          {req.tx_hash && (
+            <div>
+              Tx Hash：{' '}
+              {req.explorer_url ? (
+                <a className="mono" href={req.explorer_url} target="_blank" rel="noreferrer">{req.tx_hash}</a>
+              ) : (
+                <span className="mono">{req.tx_hash}</span>
+              )}
+            </div>
+          )}
+          {req.error && <div style={{ color: 'var(--err)' }}>訊息：{req.error}</div>}
+        </div>
+        {(req.status === 'pending' || req.status === 'connected') && (
+          <>
+            <div style={{ textAlign: 'center' }}>
+              <img
+                src={`/api/wc-payments/${req.id}/qr`}
+                alt="WalletConnect QR"
+                style={{ width: 220, height: 220, background: '#fff', padding: 8, borderRadius: 8 }}
+              />
+            </div>
+            {req.deep_links && (
+              <div className="toolbar" style={{ justifyContent: 'center', flexWrap: 'wrap' }}>
+                <a className="btn btn-sm" href={req.deep_links.metamask} target="_blank" rel="noreferrer">MetaMask</a>
+                <a className="btn btn-sm" href={req.deep_links.trust} target="_blank" rel="noreferrer">Trust Wallet</a>
+                <a className="btn btn-sm" href={req.deep_links.okx} target="_blank" rel="noreferrer">OKX</a>
+                <a className="btn btn-sm" href={req.deep_links.tokenpocket} target="_blank" rel="noreferrer">TokenPocket</a>
+              </div>
+            )}
+            <Field label="WalletConnect URI">
+              <input type="text" readOnly value={req.wc_uri} onFocus={(e) => e.currentTarget.select()} />
+            </Field>
+          </>
+        )}
+      </div>
+      <div className="modal-foot">
+        <button className="btn" onClick={onClose}>關閉</button>
       </div>
     </Modal>
   );

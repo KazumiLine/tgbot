@@ -552,6 +552,7 @@ func TestReadOnlyMarkingAndGate(t *testing.T) {
 		"web_fetch": true, "web_search": true, "tg_dialogs": true, "tg_history": true,
 		"tg_search": true, "memory_search": true, "skill_read": true, "search_tools": true,
 		"wallet_list": true, "wallet_balances": true, "schedule_list": true,
+		"wallet_connect_status": true, "wallet_connect_list": true,
 		"tool_result_read": true,
 	}
 	for _, s := range Catalog() {
