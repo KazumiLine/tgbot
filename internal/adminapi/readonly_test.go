@@ -39,15 +39,13 @@ func getList(t *testing.T, h http.Handler, path string, cookie *http.Cookie) []m
 	return out
 }
 
-// The admin backend is settings-only: memory review and routine writes
-// are rejected with 405, reads keep working.
+// Routine writes are rejected with 405; memory review is available in
+// the admin backend (auto-learned memories are approved automatically).
 func TestReadOnlyMemoriesAndRoutines(t *testing.T) {
 	_, h := testServer(t)
 	cookie := loginCookie(t, h)
 
 	for _, tc := range []struct{ method, path string }{
-		{"POST", "/api/memories/some-id/approve"},
-		{"POST", "/api/memories/some-id/reject"},
 		{"POST", "/api/routines"},
 		{"PUT", "/api/routines/some-id"},
 		{"DELETE", "/api/routines/some-id"},
@@ -64,6 +62,48 @@ func TestReadOnlyMemoriesAndRoutines(t *testing.T) {
 	rec, _ := doReq(t, h, "POST", "/api/routines", map[string]any{}, nil)
 	if rec.Code != 401 {
 		t.Errorf("unauthenticated POST /api/routines: got %d, want 401", rec.Code)
+	}
+}
+
+func TestAdminMemoryReviewEditDelete(t *testing.T) {
+	s, h := testServer(t)
+	cookie := loginCookie(t, h)
+	for _, id := range []string{"m-approve", "m-reject", "m-edit"} {
+		if _, err := s.Store.DB().Exec(`INSERT INTO memories(id,account_id,scope,chat_id,content,status,source,created_at)
+			VALUES(?,'acct-1','private',1,'old','pending','test','2026-12-21T00:00:00Z')`, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	status := func(id string) string {
+		var st string
+		_ = s.Store.DB().QueryRow(`SELECT status FROM memories WHERE id=?`, id).Scan(&st)
+		return st
+	}
+	if rec, out := doReq(t, h, "POST", "/api/memories/m-approve/approve", map[string]any{}, cookie); rec.Code != 200 {
+		t.Fatalf("approve: %d %v", rec.Code, out)
+	}
+	if rec, out := doReq(t, h, "POST", "/api/memories/m-reject/reject", map[string]any{}, cookie); rec.Code != 200 {
+		t.Fatalf("reject: %d %v", rec.Code, out)
+	}
+	if rec, out := doReq(t, h, "PUT", "/api/memories/m-edit", map[string]any{"content": "new"}, cookie); rec.Code != 200 {
+		t.Fatalf("edit: %d %v", rec.Code, out)
+	}
+	var content string
+	_ = s.Store.DB().QueryRow(`SELECT content FROM memories WHERE id='m-edit'`).Scan(&content)
+	if status("m-approve") != "approved" || status("m-reject") != "rejected" || content != "new" {
+		t.Fatalf("approve=%s reject=%s content=%s", status("m-approve"), status("m-reject"), content)
+	}
+	if rec, out := doReq(t, h, "DELETE", "/api/memories/m-edit", nil, cookie); rec.Code != 200 {
+		t.Fatalf("delete: %d %v", rec.Code, out)
+	}
+	if status("m-edit") != "" {
+		t.Fatal("memory not deleted")
+	}
+	if rec, _ := doReq(t, h, "POST", "/api/memories/missing/approve", map[string]any{}, cookie); rec.Code != 404 {
+		t.Fatalf("missing approve: %d, want 404", rec.Code)
+	}
+	if rec, _ := doReq(t, h, "POST", "/api/memories/m-approve/approve", map[string]any{}, nil); rec.Code != 401 {
+		t.Fatalf("unauthenticated approve: %d, want 401", rec.Code)
 	}
 }
 

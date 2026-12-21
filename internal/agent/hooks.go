@@ -35,6 +35,11 @@ type RunHooks struct {
 	// Summarize optionally summarizes older dialogue turns during Tier 2
 	// context compaction.
 	Summarize func(ctx context.Context, text string) (string, error)
+	// OnProgressText is called (synchronously, in loop order) with the
+	// assistant text emitted alongside tool calls in an intermediate
+	// step, e.g. a short opening ack before a multi-step investigation.
+	// Not called for background runs or for the final answer.
+	OnProgressText func(ctx context.Context, text string)
 }
 
 type runHooksKey struct{}

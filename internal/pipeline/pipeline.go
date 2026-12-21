@@ -562,7 +562,17 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	s.setActive(acct.ID, activeRun{ChatID: msg.ChatID, Initiator: initiator, RunID: runID})
 	defer s.clearActive(acct.ID, runID)
 
-	runCtx := agent.WithRunHooks(ctx, &agent.RunHooks{
+	// Interactive chats get short progress lines the model writes
+	// alongside tool calls; unattended / handoff runs never do.
+	var progress *progressForwarder
+	if !isUnattended(initiator) && !opts.suppressSend && msg.MsgID > 0 {
+		rt := 0
+		if msg.ChatType != "private" || msg.ReplyToID > 0 || msg.Mentioned {
+			rt = msg.MsgID
+		}
+		progress = &progressForwarder{s: s, acct: acct, msg: msg, replyTo: rt, now: time.Now}
+	}
+	hooks := &agent.RunHooks{
 		DrainSteering:     opts.drainSteering,
 		Background:        isUnattended(initiator),
 		CheckLoopStop:     func() string { return deps.LoopStopReason(runID) },
@@ -572,7 +582,11 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 				"Summarize these earlier conversation turns concisely, preserving key facts, IDs, errors, and decisions.",
 				text)
 		},
-	})
+	}
+	if progress != nil {
+		hooks.OnProgressText = progress.onText
+	}
+	runCtx := agent.WithRunHooks(ctx, hooks)
 	res, err := s.Runner.Run(runCtx, acct.ID, *profile, instruction, history, toolList, agent.DefaultMaxIterations)
 	if err != nil {
 		// LLM/provider/runtime failures (e.g. HTTP 402) are recorded in
@@ -624,8 +638,12 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		// Agent replies to incoming chat messages are paced like a
 		// person typing; routine/scheduled posts are not.
 		paced := msg.MsgID > 0 && !isUnattended(initiator)
-		sentID := s.sendBubblesPaced(ctx, acct.ID, msg.ChatID, text, replyTo, paced)
-		_ = s.Memory.Record(acct.ID, msg.ChatID, msg.ChatType, 0, acct.Name, "assistant", text, sentID)
+		if progress.alreadySent(text) {
+			s.Store.LogChat("info", acct.ID, msg.ChatID, "final reply identical to progress line already sent; not resent")
+		} else {
+			sentID := s.sendBubblesPaced(ctx, acct.ID, msg.ChatID, text, replyTo, paced)
+			_ = s.Memory.Record(acct.ID, msg.ChatID, msg.ChatType, 0, acct.Name, "assistant", text, sentID)
+		}
 	}
 	s.maybeCompact(ctx, acct, msg.ChatID)
 	// Auto-learning: operator conversations only, async after reply.

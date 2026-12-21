@@ -115,9 +115,10 @@ export function RoutinesPage({ account }: ScopedProps) {
   );
 }
 
-/* ---------------- 記憶（唯讀，TG 審核） ---------------- */
+/* ---------------- 記憶（自動學習直接核准，後台可編輯/刪除） ---------------- */
 
-// 後台只設定：記憶核准/拒絕在 Telegram 進行，後台僅唯讀檢視。
+// 自動學習產生的記憶會直接核准生效，不會在 Telegram 發審核通知；
+// 可在後台檢視、編輯、核准/拒絕或刪除。
 export function MemoriesPage({ account }: ScopedProps) {
   const accountId = account?.id ?? null;
   const { data, loading, error, reload } = useLoad(
@@ -127,37 +128,50 @@ export function MemoriesPage({ account }: ScopedProps) {
         : Promise.resolve([] as Memory[]),
     [accountId],
   );
-  const [filter, setFilter] = useState<'all' | 'pending' | 'approved' | 'rejected'>('pending');
+  const [filter, setFilter] = useState<'all' | 'pending' | 'approved' | 'rejected'>('all');
+  const [editing, setEditing] = useState<number | null>(null);
+  const [draft, setDraft] = useState('');
+  const [actionErr, setActionErr] = useState('');
 
   if (!account) return <NoAccount title="記憶" />;
 
   const list = (data ?? []).filter((m) => filter === 'all' || m.status === filter);
   const pendingCount = (data ?? []).filter((m) => m.status === 'pending').length;
 
+  const run = async (fn: () => Promise<unknown>) => {
+    setActionErr('');
+    try {
+      await fn();
+      await reload();
+    } catch (e) {
+      setActionErr(e instanceof Error ? e.message : String(e));
+    }
+  };
+
   return (
     <>
       <PageHead
         title="記憶"
-        desc={`目前帳號：${account.name}。後台唯讀：待審核記憶請在 Telegram 審核（核准/拒絕），核准後才會被 Agent 使用。`}
+        desc={`目前帳號：${account.name}。自動學習的記憶會直接核准並生效，不會在 Telegram 發審核通知；可在這裡編輯、核准/拒絕或刪除。`}
         actions={
           <button className="btn" onClick={() => void reload()}>
             重新整理
           </button>
         }
       />
-      <ErrorBox message={error} />
+      <ErrorBox message={error || actionErr} />
       <div className="tabs">
-        <button className={`tab${filter === 'pending' ? ' active' : ''}`} onClick={() => setFilter('pending')}>
-          待審核{pendingCount > 0 ? `（${pendingCount}）` : ''}
+        <button className={`tab${filter === 'all' ? ' active' : ''}`} onClick={() => setFilter('all')}>
+          全部
         </button>
         <button className={`tab${filter === 'approved' ? ' active' : ''}`} onClick={() => setFilter('approved')}>
           已核准
         </button>
+        <button className={`tab${filter === 'pending' ? ' active' : ''}`} onClick={() => setFilter('pending')}>
+          待審核{pendingCount > 0 ? `（${pendingCount}）` : ''}
+        </button>
         <button className={`tab${filter === 'rejected' ? ' active' : ''}`} onClick={() => setFilter('rejected')}>
           已拒絕
-        </button>
-        <button className={`tab${filter === 'all' ? ' active' : ''}`} onClick={() => setFilter('all')}>
-          全部
         </button>
       </div>
       {loading && !data ? (
@@ -173,7 +187,7 @@ export function MemoriesPage({ account }: ScopedProps) {
                 <th>範圍</th>
                 <th>內容</th>
                 <th>狀態</th>
-                <th>審核</th>
+                <th>操作</th>
               </tr>
             </thead>
             <tbody>
@@ -181,11 +195,81 @@ export function MemoriesPage({ account }: ScopedProps) {
                 <tr key={m.id}>
                   <td style={{ whiteSpace: 'nowrap' }}>{fmtTime(m.created_at)}</td>
                   <td>{m.scope || '—'}</td>
-                  <td className="pre-wrap">{m.content}</td>
+                  <td className="pre-wrap">
+                    {editing === m.id ? (
+                      <textarea
+                        value={draft}
+                        onChange={(e) => setDraft(e.target.value)}
+                        rows={3}
+                        style={{ width: '100%' }}
+                      />
+                    ) : (
+                      m.content
+                    )}
+                  </td>
                   <td>
                     <Badge tone={statusTone(m.status)}>{m.status}</Badge>
                   </td>
-                  <td>{m.status === 'pending' ? <Badge tone="warn">TG 審核</Badge> : <span className="muted">—</span>}</td>
+                  <td>
+                    <div className="row-actions">
+                      {editing === m.id ? (
+                        <>
+                          <button
+                            className="btn btn-sm btn-primary"
+                            onClick={() =>
+                              void run(async () => {
+                                await api.put(`/api/memories/${m.id}`, { content: draft });
+                                setEditing(null);
+                              })
+                            }
+                          >
+                            儲存
+                          </button>
+                          <button className="btn btn-sm" onClick={() => setEditing(null)}>
+                            取消
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            className="btn btn-sm"
+                            onClick={() => {
+                              setEditing(m.id);
+                              setDraft(m.content);
+                            }}
+                          >
+                            編輯
+                          </button>
+                          {m.status !== 'approved' && (
+                            <button
+                              className="btn btn-sm"
+                              onClick={() => void run(() => api.post(`/api/memories/${m.id}/approve`))}
+                            >
+                              核准
+                            </button>
+                          )}
+                          {m.status !== 'rejected' && (
+                            <button
+                              className="btn btn-sm"
+                              onClick={() => void run(() => api.post(`/api/memories/${m.id}/reject`))}
+                            >
+                              拒絕
+                            </button>
+                          )}
+                          <button
+                            className="btn btn-sm btn-danger"
+                            onClick={() => {
+                              if (window.confirm('確定刪除這筆記憶？')) {
+                                void run(() => api.del(`/api/memories/${m.id}`));
+                              }
+                            }}
+                          >
+                            刪除
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </td>
                 </tr>
               ))}
             </tbody>

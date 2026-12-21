@@ -129,8 +129,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/audit", s.auth(s.audit))
 	mux.HandleFunc("GET /api/usage", s.auth(s.usage))
 	mux.HandleFunc("GET /api/logs", s.auth(s.logs))
-	// Memories are read-only here: approve/reject happens in Telegram.
+	// Memories: auto-learning saves them approved; the admin can review,
+	// edit, approve/reject or delete them here.
 	mux.HandleFunc("GET /api/memories", s.auth(s.listMemories))
+	mux.HandleFunc("PUT /api/memories/{id}", s.auth(s.updateMemory))
+	mux.HandleFunc("DELETE /api/memories/{id}", s.auth(s.deleteMemory))
 	mux.HandleFunc("GET /api/people", s.auth(s.listPeople))
 	mux.HandleFunc("POST /api/people", s.auth(s.createPerson))
 	mux.HandleFunc("PUT /api/people/{account_id}/{tg_user_id}", s.auth(s.updatePerson))
@@ -139,8 +142,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/vault", s.auth(s.createVault))
 	mux.HandleFunc("PUT /api/vault/{id}", s.auth(s.updateVault))
 	mux.HandleFunc("DELETE /api/vault/{id}", s.auth(s.deleteVault))
-	mux.HandleFunc("POST /api/memories/{id}/approve", s.auth(readOnly("memory review is done in Telegram; the admin backend is read-only")))
-	mux.HandleFunc("POST /api/memories/{id}/reject", s.auth(readOnly("memory review is done in Telegram; the admin backend is read-only")))
+	mux.HandleFunc("POST /api/memories/{id}/approve", s.auth(s.setMemoryStatus("approved")))
+	mux.HandleFunc("POST /api/memories/{id}/reject", s.auth(s.setMemoryStatus("rejected")))
 	mux.HandleFunc("GET /api/settings", s.auth(s.getSettings))
 	mux.HandleFunc("PUT /api/settings", s.auth(s.putSettings))
 	if s.Static != nil {

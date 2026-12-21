@@ -320,6 +320,11 @@ func (a *chatAgent) Run(ctx context.Context, accountID string, history []*Messag
 		}
 		if msg.Role == schema.Assistant && strings.TrimSpace(msg.Content) != "" {
 			last = msg.Content
+			if len(msg.ToolCalls) > 0 {
+				if h := runHooksFromContext(ctx); h != nil && h.OnProgressText != nil && !h.Background {
+					h.OnProgressText(ctx, msg.Content)
+				}
+			}
 		}
 	}
 	if stopReason == "" && a.mw != nil {
