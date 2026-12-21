@@ -1,0 +1,309 @@
+package tools
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/chromedp/chromedp"
+
+	"tgagent/internal/core"
+	"tgagent/internal/secrets"
+	"tgagent/internal/store"
+)
+
+// --- Browser (chromedp, persistent profile) ---
+
+var (
+	browserMu  sync.Mutex
+	browserCtx context.Context
+	browserDir string
+)
+
+func findChromium() string {
+	for _, name := range []string{"chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome", "headless_shell"} {
+		if p, err := exec.LookPath(name); err == nil {
+			return p
+		}
+	}
+	if p := os.Getenv("CHROMIUM_PATH"); p != "" {
+		return p
+	}
+	return ""
+}
+
+func browserContext(dir string) (context.Context, error) {
+	browserMu.Lock()
+	defer browserMu.Unlock()
+	if browserCtx != nil && browserDir == dir {
+		return browserCtx, nil
+	}
+	exe := findChromium()
+	if exe == "" {
+		return nil, fmt.Errorf("chromium not found on this host; install chromium or set CHROMIUM_PATH")
+	}
+	if dir == "" {
+		dir = filepath.Join(os.TempDir(), "tgagent-browser")
+	}
+	_ = os.MkdirAll(dir, 0o700)
+	opts := append(chromedp.DefaultExecAllocatorOptions[:],
+		chromedp.ExecPath(exe),
+		chromedp.UserDataDir(dir),
+		chromedp.Flag("headless", true),
+		chromedp.Flag("no-sandbox", true),
+		chromedp.Flag("disable-gpu", true),
+	)
+	allocCtx, _ := chromedp.NewExecAllocator(context.Background(), opts...)
+	ctx, _ := chromedp.NewContext(allocCtx)
+	// Warm up without a timeout context: a timeout on the first Run
+	// would stop the whole browser (chromedp v0.24 semantics).
+	if _, err := chromedp.Run(ctx, chromedp.Title()); err != nil {
+		return nil, err
+	}
+	browserCtx, browserDir = ctx, dir
+	return ctx, nil
+}
+
+func browserDo(d *Deps, actions ...chromedp.Action[chromedp.Void]) error {
+	ctx, err := browserContext(d.BrowserDir)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	return chromedp.Do(ctx, actions...)
+}
+
+func browserGet[T any](d *Deps, action chromedp.Action[T]) (T, error) {
+	ctx, err := browserContext(d.BrowserDir)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	return chromedp.Run(ctx, action)
+}
+
+func browserSpecs() []Spec {
+	return []Spec{
+		{Name: "browser_navigate", Category: CatBrowser, Desc: "Open a URL in the persistent browser and return page title+text",
+			Schema: objSchema(`"url":`+strProp("URL"), "url"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				if err := d.checkFileURL(argStr(args, "url")); err != nil {
+					return "", err
+				}
+				if err := browserDo(d, chromedp.Navigate(argStr(args, "url"))); err != nil {
+					return "", err
+				}
+				title, _ := browserGet(d, chromedp.Title())
+				text, err := browserGet(d, chromedp.Text(chromedp.CSS("body")))
+				if err != nil {
+					return "", err
+				}
+				if len(text) > 10000 {
+					text = text[:10000]
+				}
+				return title + "\n" + text, nil
+			}},
+		{Name: "browser_read", Category: CatBrowser, Desc: "Read current browser page text",
+			Schema: objSchema(``),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				title, _ := browserGet(d, chromedp.Title())
+				loc, _ := browserGet(d, chromedp.Location())
+				text, err := browserGet(d, chromedp.Text(chromedp.CSS("body")))
+				if err != nil {
+					return "", err
+				}
+				if len(text) > 10000 {
+					text = text[:10000]
+				}
+				return loc + "\n" + title + "\n" + text, nil
+			}},
+		{Name: "browser_click", Category: CatBrowser, Desc: "Click an element by CSS selector",
+			Schema: objSchema(`"selector":`+strProp("CSS selector"), "selector"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				return "clicked", browserDo(d, chromedp.Click(chromedp.CSS(argStr(args, "selector"))))
+			}},
+		{Name: "browser_type", Category: CatBrowser, Desc: "Type text into an element by CSS selector",
+			Schema: objSchema(`"selector":`+strProp("CSS selector")+`,"text":`+strProp("text"), "selector", "text"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				return "typed", browserDo(d, chromedp.SendKeys(chromedp.CSS(argStr(args, "selector")), argStr(args, "text")))
+			}},
+		{Name: "browser_eval", Category: CatBrowser, Desc: "Evaluate JavaScript in the page, return JSON result",
+			Schema: objSchema(`"script":`+strProp("JavaScript expression"), "script"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				if err := d.checkFileURL(argStr(args, "script")); err != nil {
+					return "", err
+				}
+				res, err := browserGet(d, chromedp.Evaluate[any](argStr(args, "script")))
+				if err != nil {
+					return "", err
+				}
+				return jsonOut(res)
+			}},
+		{Name: "browser_screenshot", Category: CatBrowser, Desc: "Screenshot current page to a PNG file, return path",
+			Schema: objSchema(``),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				buf, err := browserGet(d, chromedp.FullScreenshot(90))
+				if err != nil {
+					return "", err
+				}
+				dir := d.Workspace
+				if dir == "" {
+					dir = os.TempDir()
+				}
+				path := filepath.Join(dir, "screenshot-"+secrets.NewID()+".png")
+				if _, err := d.checkPath(path); err != nil {
+					return "", err
+				}
+				if err := os.WriteFile(path, buf, 0o644); err != nil {
+					return "", err
+				}
+				return path, nil
+			}},
+	}
+}
+
+// --- Cursor CLI dispatch ---
+
+func findCursor() string {
+	for _, name := range []string{"agent", "cursor-agent"} {
+		if p, err := exec.LookPath(name); err == nil {
+			return p
+		}
+	}
+	return ""
+}
+
+func cursorSpecs() []Spec {
+	return []Spec{
+		{Name: "cursor_task", Category: CatCursor, Desc: "Dispatch a coding task to the local Cursor agent CLI in a repo workspace; returns summary + git diff stat, never auto-commits",
+			Schema: objSchema(`"workspace":`+strProp("repo directory")+`,"prompt":`+strProp("task prompt")+`,"model":`+strProp("optional model id")+`,"resume":`+boolProp("resume previous session in this workspace"), "workspace", "prompt"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				return runCursor(ctx, d, tc, argStr(args, "workspace"), argStr(args, "prompt"),
+					argStr(args, "model"), argBool(args, "resume"))
+			}},
+	}
+}
+
+func runCursor(ctx context.Context, d *Deps, tc core.ToolContext, workspace, prompt, model string, resume bool) (string, error) {
+	// Cursor gets full write access to its workspace: never point
+	// it at the data directory or other sensitive paths.
+	resolved, err := d.checkPath(workspace)
+	if err != nil {
+		return "", err
+	}
+	workspace = resolved
+	bin := findCursor()
+	if bin == "" {
+		return "", fmt.Errorf("cursor agent CLI not found (agent/cursor-agent); install it on this host first")
+	}
+	if _, err := os.Stat(workspace); err != nil {
+		return "", fmt.Errorf("workspace: %w", err)
+	}
+	argv := []string{"-p", "--trust", "--force", "--workspace", workspace, "--output-format", "stream-json"}
+	if model != "" {
+		argv = append(argv, "--model", model)
+	}
+	if resume && d.Store != nil {
+		var sid string
+		_ = d.Store.DB().QueryRow(`SELECT session_id FROM cursor_sessions WHERE account_id=? AND workspace=?`,
+			tc.AccountID, workspace).Scan(&sid)
+		if sid != "" {
+			argv = append(argv, "--resume", sid)
+		}
+	}
+	argv = append(argv, prompt)
+
+	cctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, bin, argv...)
+	cmd.Dir = workspace
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	env := os.Environ()
+	if d.CursorKey != "" {
+		env = append(env, "CURSOR_API_KEY="+d.CursorKey)
+	}
+	cmd.Env = env
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", err
+	}
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+	var result, sessionID string
+	var toolCalls int
+	sc := bufio.NewScanner(stdout)
+	sc.Buffer(make([]byte, 1024*1024), 8*1024*1024)
+	for sc.Scan() {
+		var ev map[string]any
+		if json.Unmarshal(sc.Bytes(), &ev) != nil {
+			continue
+		}
+		switch ev["type"] {
+		case "result":
+			if r, ok := ev["result"].(string); ok {
+				result = r
+			}
+			if s, ok := ev["session_id"].(string); ok {
+				sessionID = s
+			}
+		case "tool_call":
+			toolCalls++
+		case "system":
+			if s, ok := ev["session_id"].(string); ok {
+				sessionID = s
+			}
+		}
+	}
+	waitErr := cmd.Wait()
+	if sessionID != "" && d.Store != nil {
+		_, _ = d.Store.DB().Exec(`INSERT INTO cursor_sessions(id,account_id,workspace,session_id,updated_at)
+			VALUES(?,?,?,?,?) ON CONFLICT(account_id,workspace) DO UPDATE SET session_id=excluded.session_id,updated_at=excluded.updated_at`,
+			secrets.NewID(), tc.AccountID, workspace, sessionID, store.Now())
+	}
+	diff := gitDiffStat(ctx, workspace)
+	out := fmt.Sprintf("cursor done (tool_calls=%d session=%s)\n%s\n--- git diff --stat ---\n%s",
+		toolCalls, sessionID, result, diff)
+	if waitErr != nil {
+		return out, fmt.Errorf("cursor exit: %w; stderr: %s", waitErr, truncate(stderr.String(), 2000))
+	}
+	return out, nil
+}
+
+func gitDiffStat(ctx context.Context, workspace string) string {
+	c := exec.CommandContext(ctx, "git", "-C", workspace, "diff", "--stat")
+	out, err := c.CombinedOutput()
+	if err != nil {
+		return "(not a git repo or no diff) " + truncate(string(out), 500)
+	}
+	if strings.TrimSpace(string(out)) == "" {
+		return "(no changes)"
+	}
+	return string(out)
+}
+
+func truncate(s string, n int) string {
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
+}

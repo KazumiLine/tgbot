@@ -1,0 +1,268 @@
+package telegram
+
+import (
+	"strings"
+	"time"
+
+	"github.com/gotd/td/tg"
+
+	"tgagent/internal/core"
+)
+
+func userDisplayName(u *tg.User) string {
+	if u == nil {
+		return ""
+	}
+	name := strings.TrimSpace(u.FirstName + " " + u.LastName)
+	if name != "" {
+		return name
+	}
+	return u.Username
+}
+
+// senderOf extracts the sender chat-ID-convention ID and display name.
+// Channel posts report the channel itself as sender.
+func senderOf(msg *tg.Message, e tg.Entities) (int64, string) {
+	if msg.FromID != nil {
+		switch p := msg.FromID.(type) {
+		case *tg.PeerUser:
+			return p.UserID, userDisplayName(e.Users[p.UserID])
+		case *tg.PeerChannel:
+			name := ""
+			if ch := e.Channels[p.ChannelID]; ch != nil {
+				name = ch.Title
+			}
+			return chatIDForChannel(p.ChannelID), name
+		case *tg.PeerChat:
+			name := ""
+			if ch := e.Chats[p.ChatID]; ch != nil {
+				name = ch.Title
+			}
+			return chatIDForChat(p.ChatID), name
+		}
+	}
+	// Private chats often omit FromID: the peer is the sender (or us, if Out
+	// is handled by the caller via IsOperator/self checks).
+	if p, ok := msg.PeerID.(*tg.PeerUser); ok && !msg.Out {
+		return p.UserID, userDisplayName(e.Users[p.UserID])
+	}
+	if msg.PostAuthor != "" {
+		return 0, msg.PostAuthor
+	}
+	return 0, ""
+}
+
+// chatInfoOf resolves chat ID/type/title for a message peer.
+func chatInfoOf(msg *tg.Message, e tg.Entities) (chatID int64, chatType, title string, ok bool) {
+	chatID, ok = chatIDOfPeer(msg.PeerID)
+	if !ok {
+		return 0, "", "", false
+	}
+	switch p := msg.PeerID.(type) {
+	case *tg.PeerUser:
+		return chatID, "private", userDisplayName(e.Users[p.UserID]), true
+	case *tg.PeerChat:
+		if ch := e.Chats[p.ChatID]; ch != nil {
+			title = ch.Title
+		}
+		return chatID, "group", title, true
+	case *tg.PeerChannel:
+		chatType = "channel"
+		if ch := e.Channels[p.ChannelID]; ch != nil {
+			title = ch.Title
+			if ch.Megagroup || ch.Gigagroup {
+				chatType = "supergroup"
+			}
+		}
+		return chatID, chatType, title, true
+	}
+	return chatID, "", "", true
+}
+
+func replyToID(msg *tg.Message) int {
+	if h, ok := msg.ReplyTo.(*tg.MessageReplyHeader); ok {
+		return h.ReplyToMsgID
+	}
+	return 0
+}
+
+// messageToIncoming normalizes a tg.Message. ok=false for peers we cannot
+// classify.
+func messageToIncoming(accountID string, operatorID int64, msg *tg.Message, e tg.Entities) (core.IncomingMessage, bool) {
+	chatID, chatType, title, ok := chatInfoOf(msg, e)
+	if !ok {
+		return core.IncomingMessage{}, false
+	}
+	senderID, senderName := senderOf(msg, e)
+	return core.IncomingMessage{
+		AccountID:  accountID,
+		ChatID:     chatID,
+		ChatType:   chatType,
+		ChatTitle:  title,
+		SenderID:   senderID,
+		SenderName: senderName,
+		Text:       msg.Message,
+		MsgID:      msg.ID,
+		ReplyToID:  replyToID(msg),
+		IsOperator: operatorID != 0 && senderID == operatorID,
+		At:         time.Unix(int64(msg.Date), 0).UTC(),
+	}, true
+}
+
+func messageToHistory(msg *tg.Message, e tg.Entities) core.HistoryMessage {
+	senderID, senderName := senderOf(msg, e)
+	return core.HistoryMessage{
+		MsgID:      msg.ID,
+		SenderID:   senderID,
+		SenderName: senderName,
+		Text:       msg.Message,
+		At:         time.Unix(int64(msg.Date), 0).UTC(),
+		Outgoing:   msg.Out,
+	}
+}
+
+// messagesClassToHistory converts a messages.getHistory/search result,
+// learning peer hashes into cache. Order is as returned by Telegram
+// (newest first). Service messages are skipped.
+func messagesClassToHistory(res tg.MessagesMessagesClass, cache *peerCache) []core.HistoryMessage {
+	var (
+		msgs  []tg.MessageClass
+		users []tg.UserClass
+		chats []tg.ChatClass
+	)
+	switch r := res.(type) {
+	case *tg.MessagesMessages:
+		msgs, users, chats = r.Messages, r.Users, r.Chats
+	case *tg.MessagesMessagesSlice:
+		msgs, users, chats = r.Messages, r.Users, r.Chats
+	case *tg.MessagesChannelMessages:
+		msgs, users, chats = r.Messages, r.Users, r.Chats
+	default:
+		return nil
+	}
+	e := tg.EntitiesFrom(users, chats)
+	if cache != nil {
+		cache.learnEntities(e)
+	}
+	out := make([]core.HistoryMessage, 0, len(msgs))
+	for _, mc := range msgs {
+		if msg, ok := mc.(*tg.Message); ok {
+			out = append(out, messageToHistory(msg, e))
+		}
+	}
+	return out
+}
+
+// dialogsPage is one messages.getDialogs page, converted.
+type dialogsPage struct {
+	dialogs     []core.Dialog
+	lastPeer    tg.InputPeerClass // for pagination offset, nil if empty
+	lastTopID   int
+	lastTopDate int
+	rawCount    int
+}
+
+func dialogsClassToPage(res tg.MessagesDialogsClass, cache *peerCache) dialogsPage {
+	var (
+		dlgs  []tg.DialogClass
+		msgs  []tg.MessageClass
+		users []tg.UserClass
+		chats []tg.ChatClass
+	)
+	switch r := res.(type) {
+	case *tg.MessagesDialogs:
+		dlgs, msgs, users, chats = r.Dialogs, r.Messages, r.Users, r.Chats
+	case *tg.MessagesDialogsSlice:
+		dlgs, msgs, users, chats = r.Dialogs, r.Messages, r.Users, r.Chats
+	default: // MessagesDialogsNotModified
+		return dialogsPage{}
+	}
+	e := tg.EntitiesFrom(users, chats)
+	if cache != nil {
+		cache.learnEntities(e)
+	}
+	topText := make(map[int64]string) // chatID -> last message text
+	topDate := make(map[int64]int)
+	for _, mc := range msgs {
+		msg, ok := mc.(*tg.Message)
+		if !ok {
+			continue
+		}
+		if chatID, ok := chatIDOfPeer(msg.PeerID); ok {
+			if _, seen := topText[chatID]; !seen {
+				topText[chatID] = msg.Message
+				topDate[chatID] = msg.Date
+			}
+		}
+	}
+	page := dialogsPage{rawCount: len(dlgs)}
+	for _, dc := range dlgs {
+		d, ok := dc.(*tg.Dialog)
+		if !ok {
+			continue
+		}
+		chatID, ok := chatIDOfPeer(d.Peer)
+		if !ok {
+			continue
+		}
+		// Reuse chatInfoOf via a synthetic message for type/title.
+		_, chatType, title, _ := chatInfoOf(&tg.Message{PeerID: d.Peer}, e)
+		if title == "" && cache != nil {
+			if info, ok := cache.get(chatID); ok {
+				title, chatType = info.title, info.chatType
+			}
+		}
+		page.dialogs = append(page.dialogs, core.Dialog{
+			ChatID:   chatID,
+			ChatType: chatType,
+			Title:    title,
+			Unread:   d.UnreadCount,
+			LastText: topText[chatID],
+		})
+		page.lastTopID = d.TopMessage
+		page.lastTopDate = topDate[chatID]
+		if cache != nil {
+			if info, ok := cache.get(chatID); ok {
+				if peer, err := info.inputPeer(); err == nil {
+					page.lastPeer = peer
+				}
+			}
+		}
+	}
+	return page
+}
+
+// extractSentMsgID pulls the new message ID out of a send result, 0 if the
+// result carries none we recognize.
+func extractSentMsgID(u tg.UpdatesClass) int {
+	switch u := u.(type) {
+	case *tg.UpdateShortSentMessage:
+		return u.ID
+	case *tg.Updates:
+		return extractFromUpdates(u.Updates)
+	case *tg.UpdatesCombined:
+		return extractFromUpdates(u.Updates)
+	case *tg.UpdateShort:
+		return extractFromUpdates([]tg.UpdateClass{u.Update})
+	default:
+		return 0
+	}
+}
+
+func extractFromUpdates(upds []tg.UpdateClass) int {
+	for _, upd := range upds {
+		switch upd := upd.(type) {
+		case *tg.UpdateNewMessage:
+			if msg, ok := upd.Message.(*tg.Message); ok {
+				return msg.ID
+			}
+		case *tg.UpdateNewChannelMessage:
+			if msg, ok := upd.Message.(*tg.Message); ok {
+				return msg.ID
+			}
+		case *tg.UpdateMessageID:
+			return upd.ID
+		}
+	}
+	return 0
+}

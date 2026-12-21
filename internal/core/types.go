@@ -1,0 +1,100 @@
+// Package core holds shared types and interfaces to avoid import cycles.
+package core
+
+import (
+	"context"
+	"time"
+)
+
+// IncomingMessage is a normalized Telegram message from any chat.
+type IncomingMessage struct {
+	AccountID  string
+	ChatID     int64
+	ChatType   string // private | group | supergroup | channel
+	ChatTitle  string
+	SenderID   int64
+	SenderName string
+	Text       string
+	MsgID      int
+	ReplyToID  int
+	IsOperator bool
+	At         time.Time
+}
+
+// Dialog is a chat summary for admin/policy selection.
+type Dialog struct {
+	ChatID   int64  `json:"chat_id"`
+	ChatType string `json:"chat_type"`
+	Title    string `json:"title"`
+	Unread   int    `json:"unread"`
+	LastText string `json:"last_text,omitempty"`
+}
+
+// HistoryMessage is one message from Telegram history/search.
+type HistoryMessage struct {
+	MsgID      int       `json:"msg_id"`
+	SenderID   int64     `json:"sender_id"`
+	SenderName string    `json:"sender_name"`
+	Text       string    `json:"text"`
+	At         time.Time `json:"at"`
+	Outgoing   bool      `json:"outgoing"`
+}
+
+// Bridge is the Telegram transport for one Agent account.
+// Implemented by internal/telegram (gotd/td MTProto).
+type Bridge interface {
+	AccountID() string
+	Connected() bool
+	SendText(ctx context.Context, chatID int64, text string, replyTo int) (int, error)
+	EditText(ctx context.Context, chatID int64, msgID int, text string) error
+	DeleteMessages(ctx context.Context, chatID int64, msgIDs []int) error
+	React(ctx context.Context, chatID int64, msgID int, emoji string) error
+	SendTyping(ctx context.Context, chatID int64) error
+	SendPhoto(ctx context.Context, chatID int64, path, caption string) error
+	SendDocument(ctx context.Context, chatID int64, path, caption string) error
+	Dialogs(ctx context.Context, limit int) ([]Dialog, error)
+	History(ctx context.Context, chatID int64, limit int) ([]HistoryMessage, error)
+	Search(ctx context.Context, chatID int64, query string, limit int) ([]HistoryMessage, error)
+	GlobalSearch(ctx context.Context, query string, limit int) ([]HistoryMessage, error)
+	JoinChat(ctx context.Context, link string) error
+	LeaveChat(ctx context.Context, chatID int64) error
+	KickUser(ctx context.Context, chatID, userID int64, ban bool) error
+	PinMessage(ctx context.Context, chatID int64, msgID int) error
+	SendPoll(ctx context.Context, chatID int64, question string, options []string) error
+	UpdateProfile(ctx context.Context, firstName, lastName, bio string) error
+	Stop()
+}
+
+// LoginState is the wizard state for Telegram login.
+type LoginState struct {
+	Stage     string `json:"stage"` // idle|waiting_qr|waiting_code|waiting_2fa|done|error
+	QRURL     string `json:"qr_url,omitempty"`
+	Phone     string `json:"phone,omitempty"`
+	Error     string `json:"error,omitempty"`
+	UserID    int64  `json:"user_id,omitempty"`
+	Username  string `json:"username,omitempty"`
+	FirstName string `json:"first_name,omitempty"`
+}
+
+// ToolContext carries per-run context into tool execution.
+type ToolContext struct {
+	AccountID  string
+	ChatID     int64
+	ChatType   string
+	Initiator  string // operator | member | routine | proactive | heartbeat | handoff | memory | deployment
+	SenderID   int64
+	SenderName string
+	FullAccess bool
+	// ReadOnly restricts the run to read-only tools (proactive
+	// checks): BuildTools only offers Spec.ReadOnly tools and
+	// Execute rejects the rest, regardless of FullAccess.
+	ReadOnly bool
+	// RunID identifies one agent run; loop detection and handoff
+	// quotas are scoped to it. Empty shares one bucket per Deps.
+	RunID string
+}
+
+// EventSink receives agent run events (for logging/usage).
+type EventSink interface {
+	OnEvent(accountID, kind, detail string)
+}

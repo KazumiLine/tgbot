@@ -1,0 +1,15 @@
+/tgagent
+/data/
+web/node_modules/
+web/dist/
+*.db
+*.db-wal
+*.db-shm
+admin-credentials.txt
+master.key
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.log

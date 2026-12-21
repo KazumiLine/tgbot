@@ -1,0 +1,744 @@
+// Package pipeline is the message pipeline: accepted-chat gate ->
+// per-chat queue -> debounce -> selective-reply judgment -> agent run ->
+// GrokBot-style multi-bubble sending. It also owns unattended-run
+// governance (budget, stop-check, compaction thrash), tiered approval
+// handling, event routines, handoff execution and tool selection.
+package pipeline
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"tgagent/internal/agent"
+	"tgagent/internal/core"
+	"tgagent/internal/memory"
+	"tgagent/internal/scheduler"
+	"tgagent/internal/secrets"
+	"tgagent/internal/store"
+	"tgagent/internal/tools"
+)
+
+type Account struct {
+	ID               string
+	Name             string
+	Persona          string
+	OperatorUserID   int64
+	ModelProfileID   string
+	UtilityProfileID string
+	Enabled          bool
+	// DailyTokenBudget caps prompt+completion tokens per UTC day
+	// (accounts.daily_token_budget); 0 = unlimited.
+	DailyTokenBudget int64
+}
+
+// RunnerIface is the agent execution surface the pipeline needs
+// (*agent.Runner in production, fakes in tests).
+type RunnerIface interface {
+	Run(ctx context.Context, accountID string, p agent.Profile, instruction string,
+		history []*agent.Message, tools []agent.Tool, maxIterations int) (*agent.Result, error)
+	Generate(ctx context.Context, accountID string, p agent.Profile, system, user string) (string, error)
+}
+
+type Service struct {
+	Store     *store.Store
+	Secrets   *secrets.Box
+	Memory    *memory.Service
+	Runner    RunnerIface
+	Scheduler *scheduler.Service
+
+	BridgeFor func(accountID string) (core.Bridge, bool)
+	// Wallet/payment approval callbacks (wired in main).
+	ApprovePayment func(ctx context.Context, accountID, intentID string) (string, error)
+	RejectPayment  func(ctx context.Context, accountID, intentID string) (string, error)
+	// ToolsDeps builds tool dependencies for an account (bridge filled by pipeline).
+	ToolsDeps func(accountID string) *tools.Deps
+
+	mu        sync.Mutex
+	queues    map[string]*chatQueue
+	active    map[string]activeRun // accountID -> current run (approval origin)
+	grantMu   sync.Mutex
+	grantExec map[string]grantExecRec
+
+	eventMu    sync.Mutex
+	eventTimes map[string][]time.Time
+	lastEvent  map[string]time.Time
+}
+
+type activeRun struct {
+	ChatID    int64
+	Initiator string
+	RunID     string
+}
+
+type grantExecRec struct {
+	output string
+	at     time.Time
+}
+
+// ActiveChat returns the chat of the account's in-flight run (0 if none).
+// Used to attribute approval/payment origin for chat-scoped grants.
+func (s *Service) ActiveChat(accountID string) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.active[accountID].ChatID
+}
+
+func (s *Service) setActive(accountID string, run activeRun) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.active == nil {
+		s.active = map[string]activeRun{}
+	}
+	s.active[accountID] = run
+}
+
+func (s *Service) clearActive(accountID, runID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.active[accountID].RunID == runID {
+		delete(s.active, accountID)
+	}
+}
+
+type chatQueue struct {
+	mu      sync.Mutex
+	pending []core.IncomingMessage
+	timer   *time.Timer
+	running bool
+}
+
+func (s *Service) LoadAccount(id string) (*Account, error) {
+	var a Account
+	var en int
+	var budget *int64
+	err := s.Store.DB().QueryRow(`SELECT id,name,persona,operator_user_id,model_profile_id,utility_profile_id,enabled,daily_token_budget
+		FROM accounts WHERE id=?`, id).Scan(&a.ID, &a.Name, &a.Persona, &a.OperatorUserID,
+		&a.ModelProfileID, &a.UtilityProfileID, &en, &budget)
+	if err != nil {
+		return nil, err
+	}
+	a.Enabled = en == 1
+	if budget != nil {
+		a.DailyTokenBudget = *budget
+	}
+	return &a, nil
+}
+
+func (s *Service) LoadProfile(id string) (*agent.Profile, error) {
+	var p agent.Profile
+	var keyEnc string
+	var temp float64
+	err := s.Store.DB().QueryRow(`SELECT id,name,provider,base_url,model,api_key_enc,temperature,max_tokens
+		FROM model_profiles WHERE id=?`, id).Scan(&p.ID, &p.Name, &p.Provider, &p.BaseURL, &p.Model,
+		&keyEnc, &temp, &p.MaxTokens)
+	if err != nil {
+		return nil, err
+	}
+	p.Temperature = float32(temp)
+	if keyEnc != "" && s.Secrets != nil {
+		p.APIKey, _ = s.Secrets.DecryptString(keyEnc)
+	}
+	return &p, nil
+}
+
+type chatPolicy struct {
+	Accepted, FullAccess, Selective bool
+	Rules                           string
+	Found                           bool
+}
+
+func (s *Service) policy(accountID string, chatID int64) chatPolicy {
+	var p chatPolicy
+	var acc, full, sel int
+	err := s.Store.DB().QueryRow(`SELECT accepted,full_access,selective,rules FROM chat_policies
+		WHERE account_id=? AND chat_id=?`, accountID, chatID).Scan(&acc, &full, &sel, &p.Rules)
+	if err != nil {
+		return p
+	}
+	p.Found, p.Accepted, p.FullAccess, p.Selective = true, acc == 1, full == 1, sel == 1
+	return p
+}
+
+// OnMessage is the telegram handler entry point.
+func (s *Service) OnMessage(msg core.IncomingMessage) {
+	acct, err := s.LoadAccount(msg.AccountID)
+	if err != nil || !acct.Enabled {
+		return
+	}
+	if msg.SenderID != 0 && acct.OperatorUserID != 0 && msg.SenderID == acct.OperatorUserID {
+		msg.IsOperator = true
+	}
+	// Record everything we can see in accepted/operator chats.
+	pol := s.policy(msg.AccountID, msg.ChatID)
+	if !msg.IsOperator && (!pol.Found || !pol.Accepted) {
+		return // not an accepted chat: ignore entirely
+	}
+	_ = s.Memory.Record(msg.AccountID, msg.ChatID, msg.ChatType, msg.SenderID, msg.SenderName,
+		"user", msg.Text, msg.MsgID)
+
+	// Operator explicitly saying 「記住 X」: approved memory, no review.
+	if msg.IsOperator && s.handleRemember(msg) {
+		return
+	}
+	// Operator approval commands in private chat.
+	if msg.IsOperator && msg.ChatType == "private" {
+		if handled := s.handleOperatorCommand(msg); handled {
+			return
+		}
+	}
+	// Event-triggered routines observe every accepted message.
+	s.maybeEventRoutines(msg)
+	s.enqueue(msg, pol)
+}
+
+func (s *Service) enqueue(msg core.IncomingMessage, pol chatPolicy) {
+	key := fmt.Sprintf("%s:%d", msg.AccountID, msg.ChatID)
+	s.mu.Lock()
+	if s.queues == nil {
+		s.queues = map[string]*chatQueue{}
+	}
+	q, ok := s.queues[key]
+	if !ok {
+		q = &chatQueue{}
+		s.queues[key] = q
+	}
+	s.mu.Unlock()
+
+	q.mu.Lock()
+	q.pending = append(q.pending, msg)
+	if q.timer != nil {
+		q.timer.Stop()
+	}
+	// Debounce: groups batch 1.5s, private/operator near-immediate.
+	delay := 1500 * time.Millisecond
+	if msg.ChatType == "private" || msg.IsOperator {
+		delay = 300 * time.Millisecond
+	}
+	q.timer = time.AfterFunc(delay, func() { s.flush(key, q, pol) })
+	q.mu.Unlock()
+}
+
+func (s *Service) flush(key string, q *chatQueue, pol chatPolicy) {
+	q.mu.Lock()
+	if q.running {
+		q.timer = time.AfterFunc(500*time.Millisecond, func() { s.flush(key, q, pol) })
+		q.mu.Unlock()
+		return
+	}
+	msgs := q.pending
+	q.pending = nil
+	q.running = true
+	q.mu.Unlock()
+	defer func() {
+		q.mu.Lock()
+		q.running = false
+		q.mu.Unlock()
+	}()
+	if len(msgs) == 0 {
+		return
+	}
+	s.process(msgs, pol)
+}
+
+func (s *Service) process(msgs []core.IncomingMessage, pol chatPolicy) {
+	last := msgs[len(msgs)-1]
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	acct, err := s.LoadAccount(last.AccountID)
+	if err != nil {
+		return
+	}
+	profile, err := s.LoadProfile(acct.ModelProfileID)
+	if err != nil {
+		s.Store.Log("warn", "account "+acct.ID+" has no model profile: "+err.Error())
+		if last.IsOperator {
+			s.sendBubbles(ctx, last.AccountID, last.ChatID, "尚未設定模型 profile，請到後台設定。", 0)
+		}
+		return
+	}
+	// Selective reply judgment (skip for operator).
+	if pol.Selective && !last.IsOperator {
+		decision := s.judgeReply(ctx, acct, msgs)
+		if decision == "ignore" {
+			return
+		}
+		if strings.HasPrefix(decision, "react:") {
+			if b, ok := s.BridgeFor(last.AccountID); ok {
+				_ = b.React(ctx, last.ChatID, last.MsgID, strings.TrimPrefix(decision, "react:"))
+			}
+			return
+		}
+	}
+	// Initiator: pipeline passes the actual source; the tool gateway
+	// normalizes member/operator to "person" for permission purposes.
+	initiator := "member"
+	if last.IsOperator {
+		initiator = "operator"
+	}
+	_, _ = s.runAgent(ctx, acct, profile, last, pol, runOptions{
+		initiator:  initiator,
+		fullAccess: pol.FullAccess || last.IsOperator,
+	})
+}
+
+// judgeReply asks the utility model: reply / ignore / react:<emoji>.
+func (s *Service) judgeReply(ctx context.Context, acct *Account, msgs []core.IncomingMessage) string {
+	var sb strings.Builder
+	for _, m := range msgs {
+		fmt.Fprintf(&sb, "%s: %s\n", m.SenderName, m.Text)
+	}
+	out, err := s.generateUtility(ctx, acct,
+		"You decide whether an AI assistant in a chat should respond. "+
+			"Answer exactly one of: reply, ignore, react:<emoji>. "+
+			"Reply when addressed, asked something, or you can genuinely help. Ignore small talk between others.",
+		sb.String())
+	if err != nil {
+		return "reply"
+	}
+	out = strings.TrimSpace(strings.ToLower(out))
+	if out == "ignore" || strings.HasPrefix(out, "react:") {
+		return out
+	}
+	return "reply"
+}
+
+// RunRoutine executes a scheduled routine/proactive/heartbeat/goal.
+//
+// Permission model (decided): proactive is strictly read-only
+// (tc.ReadOnly=true, FullAccess=false — notify only, never act).
+// Heartbeat is the operator's own checklist, so it may act
+// (FullAccess=true) but every action is audit-marked
+// initiator=heartbeat. Routine/goal may act with FullAccess.
+func (s *Service) RunRoutine(ctx context.Context, r scheduler.Routine) error {
+	acct, err := s.LoadAccount(r.AccountID)
+	if err != nil {
+		return err
+	}
+	if !acct.Enabled {
+		return fmt.Errorf("account %s disabled", r.AccountID)
+	}
+	profile, err := s.LoadProfile(acct.ModelProfileID)
+	if err != nil {
+		return err
+	}
+	chatID := r.ChatID
+	if chatID == 0 {
+		chatID = acct.OperatorUserID
+	}
+	prompt := r.Prompt
+	opts := runOptions{initiator: r.Kind, overridePrompt: prompt, fullAccess: true}
+	switch r.Kind {
+	case "proactive":
+		opts.readOnly = true
+		opts.fullAccess = false
+		opts.overridePrompt = "唯讀檢查，只回報值得注意的事，不要採取行動。\n" + prompt
+	case "heartbeat":
+		opts.overridePrompt = "Heartbeat 檢查清單，逐項確認，有事才回報，沒事回覆 HEARTBEAT_OK。\n" + prompt
+	case "goal":
+		opts.overridePrompt = fmt.Sprintf(
+			"目標型任務。達成定義：%s\n任務：%s\n朝目標推進；未達成前不要宣告完成。", r.Outcome, prompt)
+	}
+	msg := core.IncomingMessage{AccountID: r.AccountID, ChatID: chatID, ChatType: "private",
+		SenderName: "scheduler", Text: opts.overridePrompt, At: time.Now()}
+	pol := chatPolicy{Found: true, Accepted: true, FullAccess: opts.fullAccess}
+	text, err := s.runAgent(ctx, acct, profile, msg, pol, opts)
+	if err != nil {
+		return err
+	}
+	// Goal routines stop only when the utility judge confirms the
+	// outcome. Plain routines never self-declare completion: a result
+	// claiming 「已完成」 does not disable them.
+	if r.Kind == "goal" && s.Scheduler != nil && s.judgeGoalAchieved(ctx, acct, r, text) {
+		if err := s.Scheduler.SetEnabled(r.AccountID, r.ID, false); err == nil {
+			s.Store.Audit(r.AccountID, "routine", "goal_achieved", r.ID, text, "")
+			_ = s.NotifyOperator(ctx, r.AccountID,
+				fmt.Sprintf("目標已達成，排程已停用：%s（%s）\n達成定義：%s", r.Name, r.ID, r.Outcome))
+		}
+	}
+	return nil
+}
+
+type runOptions struct {
+	initiator       string
+	overridePrompt  string
+	readOnly        bool
+	fullAccess      bool
+	suppressSend    bool // handoff: result returns to caller, not to chat
+	skipLearning    bool
+	handoffDepth    int
+	historyOverride []*agent.Message
+}
+
+// toolRegistry adapts tools.BuildToolsForQuery to agent.ToolRegistry.
+type toolRegistry struct {
+	deps *tools.Deps
+	tc   core.ToolContext
+}
+
+func (r toolRegistry) ToolsForQuery(query string) []agent.Tool {
+	return tools.BuildToolsForQuery(r.deps, r.tc, query)
+}
+
+var _ agent.ToolRegistry = toolRegistry{}
+
+// runAgent executes one turn with governance: budget gate, compaction
+// thrash guard, stop-check for unattended runs, learning afterwards.
+func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Profile,
+	msg core.IncomingMessage, pol chatPolicy, opts runOptions) (string, error) {
+	initiator := opts.initiator
+	if initiator == "" {
+		initiator = "member"
+		if msg.IsOperator {
+			initiator = "operator"
+		}
+	}
+	// Budget gate before any model spend.
+	if err := s.checkBudget(ctx, acct); err != nil {
+		if msg.IsOperator && !opts.suppressSend {
+			s.sendBubbles(ctx, acct.ID, msg.ChatID, "每日 token 預算已用完，run 暫停中（已通知操作者放行）。", 0)
+		}
+		return "", err
+	}
+	instruction := s.buildInstruction(acct, msg, pol)
+	buildHist := func() []*agent.Message {
+		var history []*agent.Message
+		if opts.historyOverride != nil {
+			history = append(history, opts.historyOverride...)
+		} else {
+			history = s.buildHistory(acct, msg)
+			if opts.overridePrompt != "" {
+				history = append(history, agent.UserMessage(opts.overridePrompt))
+			}
+		}
+		return history
+	}
+	history := buildHist()
+	// Compaction thrash guard: if estimated context (chars/2 approx)
+	// exceeds the limit, compact once and re-check; still over means
+	// stop and report — never silently truncate.
+	limit := s.contextTokenLimit()
+	if est := estimateContext(instruction, history); est > limit {
+		s.compact(ctx, acct, msg.ChatID, 10, 10)
+		history = buildHist()
+		if est2 := estimateContext(instruction, history); est2 > limit {
+			reason := fmt.Sprintf(
+				"context compaction thrash: estimated %d tokens > limit %d after compaction (estimate=runes/2); run stopped",
+				est2, limit)
+			s.Store.Log("error", reason+" account="+acct.ID)
+			s.Store.Audit(acct.ID, initiator, "compaction_thrash", "", "", reason)
+			_ = s.NotifyOperator(ctx, acct.ID, "執行已停止："+reason)
+			return "", fmt.Errorf("%s", reason)
+		}
+	}
+
+	var deps *tools.Deps
+	if s.ToolsDeps != nil {
+		deps = s.ToolsDeps(acct.ID)
+	}
+	if deps == nil {
+		deps = &tools.Deps{Store: s.Store, Memory: s.Memory}
+	}
+	if s.BridgeFor != nil {
+		if b, ok := s.BridgeFor(acct.ID); ok {
+			deps.Bridge = b
+		}
+	}
+	runID := secrets.NewID()
+	tc := core.ToolContext{AccountID: acct.ID, ChatID: msg.ChatID, ChatType: msg.ChatType,
+		Initiator: initiator, SenderID: msg.SenderID, SenderName: msg.SenderName,
+		FullAccess: opts.fullAccess || msg.IsOperator,
+		ReadOnly:   opts.readOnly, RunID: runID}
+	// Handoff execution + tool narrowing selector injection.
+	depth := opts.handoffDepth
+	deps.HandoffDepth = depth
+	deps.Handoff = func(hctx context.Context, htc core.ToolContext, to, task, bounds, expected string) (string, error) {
+		return s.handoff(hctx, htc, to, task, bounds, expected, depth)
+	}
+	deps.ToolSelector = s.makeToolSelector(ctx, acct)
+	if deps.RequestApproval == nil {
+		deps.RequestApproval = s.RequestApproval
+	}
+	if deps.NotifyOperator == nil {
+		deps.NotifyOperator = s.NotifyOperator
+	}
+
+	query := msg.Text
+	if opts.overridePrompt != "" {
+		query = opts.overridePrompt
+	}
+	toolList := toolRegistry{deps: deps, tc: tc}.ToolsForQuery(query)
+
+	s.setActive(acct.ID, activeRun{ChatID: msg.ChatID, Initiator: initiator, RunID: runID})
+	defer s.clearActive(acct.ID, runID)
+
+	res, err := s.Runner.Run(ctx, acct.ID, *profile, instruction, history, toolList, 25)
+	if err != nil {
+		s.Store.Log("error", "agent run: "+err.Error())
+		if (msg.IsOperator || isUnattended(initiator)) && !opts.suppressSend {
+			s.sendBubbles(ctx, acct.ID, msg.ChatID, "執行失敗: "+err.Error(), 0)
+		}
+		return "", err
+	}
+	text := strings.TrimSpace(res.Text)
+
+	// Stop-check: unattended runs that hand work back to a human
+	// without using tools get pushed back at most twice (nudge is not
+	// stored in the conversation), then the result is reported as-is.
+	if isUnattended(initiator) {
+		for push := 0; push < 2 && text != "" && text != "HEARTBEAT_OK" &&
+			res.ToolCalls == 0 && LooksLikeHandback(text); push++ {
+			if err := s.checkBudget(ctx, acct); err != nil {
+				break
+			}
+			s.Store.Log("info", fmt.Sprintf(
+				"stop-check push %d account=%s initiator=%s", push+1, acct.ID, initiator))
+			nudgeHist := append(append([]*agent.Message{}, history...),
+				agent.AssistantMessage(text),
+				agent.UserMessage("你剛才把事項丟回給人處理，但這是無人看守的排程執行，沒有人會接手。"+
+					"請自己用工具把未竟事項做完；真的做不到就明確回報卡在哪裡、已嘗試什麼。"))
+			res2, err2 := s.Runner.Run(ctx, acct.ID, *profile, instruction, nudgeHist, toolList, 25)
+			if err2 != nil {
+				break
+			}
+			res = res2
+			if t := strings.TrimSpace(res2.Text); t != "" {
+				text = t
+			}
+		}
+	}
+
+	if text == "" || text == "HEARTBEAT_OK" {
+		return text, nil
+	}
+	if !opts.suppressSend {
+		_ = s.Memory.Record(acct.ID, msg.ChatID, msg.ChatType, 0, acct.Name, "assistant", text, 0)
+		s.sendBubbles(ctx, acct.ID, msg.ChatID, text, 0)
+	}
+	s.maybeCompact(ctx, acct, msg.ChatID)
+	// Auto-learning: operator conversations only, async after reply.
+	if !opts.skipLearning && msg.IsOperator {
+		go func() {
+			lctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			s.learnFromRun(lctx, acct, msg, text)
+		}()
+	}
+	return text, nil
+}
+
+func estimateContext(instruction string, history []*agent.Message) int {
+	total := EstimateTokens(instruction)
+	for _, m := range history {
+		if m != nil {
+			total += EstimateTokens(m.Content)
+		}
+	}
+	return total
+}
+
+// buildHistory assembles summary + long-term memory context data +
+// recent messages after the summary point. Memories are context data
+// in history, never part of the instruction.
+func (s *Service) buildHistory(acct *Account, msg core.IncomingMessage) []*agent.Message {
+	var out []*agent.Message
+	sum, upTo := s.Memory.GetSummary(acct.ID, msg.ChatID)
+	if sum != "" {
+		out = append(out, agent.UserMessage("[先前對話摘要，僅供參考]\n"+sum))
+	}
+	if mems := s.Memory.ApprovedFor(acct.ID, msg.ChatID, msg.ChatType); len(mems) > 0 {
+		out = append(out, agent.UserMessage(memoryContextMessage(mems)))
+	}
+	entries, _ := s.Memory.Recent(acct.ID, msg.ChatID, 40)
+	for _, e := range entries {
+		if e.ID <= upTo {
+			continue // already covered by the summary
+		}
+		if e.Role == "assistant" {
+			out = append(out, agent.AssistantMessage(e.Content))
+		} else {
+			name := e.Sender
+			if name == "" {
+				name = "user"
+			}
+			out = append(out, agent.UserMessage(fmt.Sprintf("[%s] %s", name, e.Content)))
+		}
+	}
+	if len(out) == 0 {
+		out = append(out, agent.UserMessage(msg.Text))
+	}
+	return out
+}
+
+// maybeCompact summarizes old history when a chat grows long.
+func (s *Service) maybeCompact(ctx context.Context, acct *Account, chatID int64) {
+	if s.Memory.Count(acct.ID, chatID) < 120 {
+		return
+	}
+	s.compact(ctx, acct, chatID, 40, 80)
+}
+
+// compact summarizes all but the last keepRecent messages (when at
+// least minOld old messages exist) into the chat summary.
+func (s *Service) compact(ctx context.Context, acct *Account, chatID int64, keepRecent, minOld int) {
+	_, upTo := s.Memory.GetSummary(acct.ID, chatID)
+	entries, _ := s.Memory.Recent(acct.ID, chatID, 200)
+	var old []memory.Entry
+	for _, e := range entries {
+		if e.ID > upTo {
+			old = append(old, e)
+		}
+	}
+	if len(old) < minOld || len(old) <= keepRecent {
+		return
+	}
+	var sb strings.Builder
+	if sum, _ := s.Memory.GetSummary(acct.ID, chatID); sum != "" {
+		sb.WriteString("既有摘要:\n" + sum + "\n\n")
+	}
+	toSummarize := old[:len(old)-keepRecent]
+	for _, e := range toSummarize {
+		fmt.Fprintf(&sb, "%s: %s\n", e.Sender, e.Content)
+	}
+	out, err := s.generateUtility(ctx, acct, "把對話壓縮成簡潔摘要，保留事實、決定與待辦。", sb.String())
+	if err != nil {
+		return
+	}
+	_ = s.Memory.SetSummary(acct.ID, chatID, toSummarize[len(toSummarize)-1].ID, out)
+}
+
+// sendBubbles splits text into GrokBot-style consecutive short messages.
+func (s *Service) sendBubbles(ctx context.Context, accountID string, chatID int64, text string, replyTo int) {
+	if s.BridgeFor == nil {
+		return
+	}
+	b, ok := s.BridgeFor(accountID)
+	if !ok || text == "" {
+		return
+	}
+	for i, bubble := range SplitBubbles(text) {
+		_ = b.SendTyping(ctx, chatID)
+		delay := time.Duration(400+len([]rune(bubble))*35) * time.Millisecond
+		if delay > 3500*time.Millisecond {
+			delay = 3500 * time.Millisecond
+		}
+		if i > 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(delay):
+			}
+		}
+		rt := 0
+		if i == 0 {
+			rt = replyTo
+		}
+		if _, err := b.SendText(ctx, chatID, bubble, rt); err != nil {
+			s.Store.Log("warn", "send bubble: "+err.Error())
+			return
+		}
+	}
+}
+
+// NotifyOperator sends to the operator private chat.
+func (s *Service) NotifyOperator(ctx context.Context, accountID, text string) error {
+	acct, err := s.LoadAccount(accountID)
+	if err != nil {
+		return err
+	}
+	if acct.OperatorUserID == 0 {
+		return fmt.Errorf("operator_user_id not set")
+	}
+	s.sendBubbles(ctx, accountID, acct.OperatorUserID, text, 0)
+	return nil
+}
+
+// RequestApproval records a pending approval and notifies the operator
+// with the tiered-approval card. If a chat/always grant already covers
+// kind+pattern, it auto-approves instead: sudo executes immediately
+// (audit-first, grant hit audited, output returned to the model via the
+// error channel so it does not re-run; identical re-runs within 90s are
+// deduped), other kinds get an already-approved approval row.
+func (s *Service) RequestApproval(ctx context.Context, accountID, kind, payload string) (string, error) {
+	chatID := s.ActiveChat(accountID)
+	pattern := PatternFor(kind, payload)
+	if s.CheckGrant(accountID, chatID, kind, pattern) {
+		s.GrantHitAudit(accountID, "operator", kind, pattern, "auto-approved: "+payload)
+		if kind == "sudo" {
+			key := accountID + "|" + payload
+			s.grantMu.Lock()
+			if s.grantExec == nil {
+				s.grantExec = map[string]grantExecRec{}
+			}
+			if rec, ok := s.grantExec[key]; ok && time.Since(rec.at) < 90*time.Second {
+				s.grantMu.Unlock()
+				return "", fmt.Errorf("grant 已自動核准並執行（勿重跑），輸出：\n%s", rec.output)
+			}
+			s.grantMu.Unlock()
+			auditID := s.Store.AuditIntent(accountID, "operator", "sudo_grant_exec", payload)
+			out, runErr := runApprovedSudo(ctx, payload)
+			errText := ""
+			if runErr != nil {
+				out += "\nerror: " + runErr.Error()
+				errText = runErr.Error()
+			}
+			s.Store.AuditFinish(auditID, out, errText)
+			s.grantMu.Lock()
+			s.grantExec[key] = grantExecRec{output: out, at: time.Now()}
+			s.grantMu.Unlock()
+			_ = s.NotifyOperator(ctx, accountID,
+				fmt.Sprintf("grant 命中自動執行 sudo（pattern=%s）：%s", pattern, payload))
+			return "", fmt.Errorf("grant 已自動核准並執行（勿重跑），輸出：\n%s", out)
+		}
+		id := secrets.NewID()
+		_, err := s.Store.DB().Exec(`INSERT INTO approvals(id,kind,payload,status,created_at) VALUES(?,?,?,'approved',?)`,
+			id, kind, payload, store.Now())
+		if err != nil {
+			return "", err
+		}
+		s.SetApprovalMeta(id, accountID, chatID, "grant")
+		return id, nil
+	}
+	id := secrets.NewID()
+	_, err := s.Store.DB().Exec(`INSERT INTO approvals(id,kind,payload,status,created_at) VALUES(?,?,?,'pending',?)`,
+		id, kind, payload, store.Now())
+	if err != nil {
+		return "", err
+	}
+	s.SetApprovalMeta(id, accountID, chatID, "")
+	_ = s.NotifyOperator(ctx, accountID, confirmationCard(kind, id, payload))
+	return id, nil
+}
+
+// SplitBubbles splits agent text into short chat bubbles.
+func SplitBubbles(text string) []string {
+	var out []string
+	for _, para := range strings.Split(text, "\n") {
+		para = strings.TrimSpace(para)
+		if para == "" {
+			continue
+		}
+		// Split very long paragraphs by sentence-ish boundaries.
+		for len([]rune(para)) > 280 {
+			r := []rune(para)
+			cut := 280
+			for i := 280; i > 120; i-- {
+				if r[i] == '。' || r[i] == '.' || r[i] == '!' || r[i] == '?' || r[i] == ' ' {
+					cut = i + 1
+					break
+				}
+			}
+			out = append(out, strings.TrimSpace(string(r[:cut])))
+			para = strings.TrimSpace(string(r[cut:]))
+		}
+		if para != "" {
+			out = append(out, para)
+		}
+	}
+	if len(out) == 0 && strings.TrimSpace(text) != "" {
+		out = []string{strings.TrimSpace(text)}
+	}
+	return out
+}

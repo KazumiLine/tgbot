@@ -1,0 +1,240 @@
+// Package store is the SQLite persistence layer (pure-Go modernc driver).
+package store
+
+import (
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+type Store struct{ db *sql.DB }
+
+func Open(path string) (*Store, error) {
+	if dir := filepath.Dir(path); dir != "." && dir != "" {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, err
+		}
+	}
+	db, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	s := &Store{db: db}
+	if err := s.migrate(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) DB() *sql.DB  { return s.db }
+func (s *Store) Close() error { return s.db.Close() }
+
+func Now() string { return time.Now().UTC().Format(time.RFC3339) }
+
+const schema = `
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS admin(id INTEGER PRIMARY KEY CHECK(id=1), username TEXT NOT NULL, pass_hash TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS accounts(
+ id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '',
+ tg_user_id INTEGER NOT NULL DEFAULT 0, api_id INTEGER NOT NULL DEFAULT 0, api_hash_enc TEXT NOT NULL DEFAULT '',
+ session_enc TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'stopped',
+ persona TEXT NOT NULL DEFAULT '', operator_user_id INTEGER NOT NULL DEFAULT 0,
+ model_profile_id TEXT NOT NULL DEFAULT '', utility_profile_id TEXT NOT NULL DEFAULT '',
+ enabled INTEGER NOT NULL DEFAULT 1, daily_token_budget INTEGER DEFAULT 0,
+ auto_bio INTEGER DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS model_profiles(
+ id TEXT PRIMARY KEY, name TEXT NOT NULL, provider TEXT NOT NULL, base_url TEXT NOT NULL DEFAULT '',
+ model TEXT NOT NULL, api_key_enc TEXT NOT NULL DEFAULT '', temperature REAL NOT NULL DEFAULT 0.7,
+ max_tokens INTEGER NOT NULL DEFAULT 4096, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS skills(
+ id TEXT PRIMARY KEY, account_id TEXT NOT NULL, name TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '',
+ content TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS chat_policies(
+ id TEXT PRIMARY KEY, account_id TEXT NOT NULL, chat_id INTEGER NOT NULL, chat_type TEXT NOT NULL DEFAULT '',
+ title TEXT NOT NULL DEFAULT '', accepted INTEGER NOT NULL DEFAULT 1, full_access INTEGER NOT NULL DEFAULT 0,
+ selective INTEGER NOT NULL DEFAULT 1, rules TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+ UNIQUE(account_id, chat_id));
+CREATE TABLE IF NOT EXISTS tool_permissions(
+ account_id TEXT NOT NULL, tool_name TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+ PRIMARY KEY(account_id, tool_name));
+CREATE TABLE IF NOT EXISTS mcp_servers(
+ id TEXT PRIMARY KEY, account_id TEXT NOT NULL, name TEXT NOT NULL, transport TEXT NOT NULL DEFAULT 'stdio',
+ command TEXT NOT NULL DEFAULT '', args TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '',
+ enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS messages(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL, chat_id INTEGER NOT NULL,
+ chat_type TEXT NOT NULL DEFAULT '', sender_id INTEGER NOT NULL DEFAULT 0, sender_name TEXT NOT NULL DEFAULT '',
+ role TEXT NOT NULL DEFAULT 'user', content TEXT NOT NULL, tg_msg_id INTEGER NOT NULL DEFAULT 0,
+ created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(account_id, chat_id, id);
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(content, content='messages', content_rowid='id');
+CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+ INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content); END;
+CREATE TABLE IF NOT EXISTS summaries(
+ account_id TEXT NOT NULL, chat_id INTEGER NOT NULL, summary TEXT NOT NULL DEFAULT '',
+ up_to_id INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, PRIMARY KEY(account_id, chat_id));
+CREATE TABLE IF NOT EXISTS memories(
+ id TEXT PRIMARY KEY, account_id TEXT NOT NULL, scope TEXT NOT NULL DEFAULT 'global',
+ chat_id INTEGER NOT NULL DEFAULT 0, content TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+ created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS routines(
+ id TEXT PRIMARY KEY, account_id TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'routine',
+ prompt TEXT NOT NULL, chat_id INTEGER NOT NULL DEFAULT 0, interval_minutes INTEGER NOT NULL DEFAULT 60,
+ enabled INTEGER NOT NULL DEFAULT 1, next_run_at TEXT NOT NULL DEFAULT '', last_run_at TEXT NOT NULL DEFAULT '',
+ last_status TEXT NOT NULL DEFAULT '', fail_count INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS wallets(
+ id TEXT PRIMARY KEY, label TEXT NOT NULL, chain TEXT NOT NULL, address TEXT NOT NULL,
+ privkey_enc TEXT NOT NULL, limit_single TEXT NOT NULL DEFAULT '', limit_daily TEXT NOT NULL DEFAULT '',
+ created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS address_book(
+ id TEXT PRIMARY KEY, label TEXT NOT NULL, chain TEXT NOT NULL, address TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS payment_intents(
+ id TEXT PRIMARY KEY, wallet_id TEXT NOT NULL, chain TEXT NOT NULL, asset TEXT NOT NULL,
+ to_address TEXT NOT NULL, amount TEXT NOT NULL, fee_estimate TEXT NOT NULL DEFAULT '',
+ fee_cap TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'proposed', tx_hash TEXT NOT NULL DEFAULT '',
+ error TEXT NOT NULL DEFAULT '', idempotency_key TEXT NOT NULL DEFAULT '', initiator TEXT NOT NULL DEFAULT '',
+ created_at TEXT NOT NULL, updated_at TEXT NOT NULL, expires_at TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS audit_logs(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL DEFAULT '', initiator TEXT NOT NULL DEFAULT '',
+ tool TEXT NOT NULL, args TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT '',
+ error TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'done', created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS usage_logs(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL DEFAULT '', profile_id TEXT NOT NULL DEFAULT '',
+ model TEXT NOT NULL DEFAULT '', prompt_tokens INTEGER NOT NULL DEFAULT 0,
+ completion_tokens INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS app_logs(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, level TEXT NOT NULL, message TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS approvals(
+ id TEXT PRIMARY KEY, kind TEXT NOT NULL, ref_id TEXT NOT NULL DEFAULT '', payload TEXT NOT NULL DEFAULT '',
+ status TEXT NOT NULL DEFAULT 'pending', answer TEXT NOT NULL DEFAULT '',
+ created_at TEXT NOT NULL, expires_at TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS approval_grants(
+ id TEXT PRIMARY KEY, account_id TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT '',
+ scope TEXT NOT NULL DEFAULT '', chat_id INTEGER NOT NULL DEFAULT 0,
+ pattern TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS handoff_grants(
+ id TEXT PRIMARY KEY, from_account_id TEXT NOT NULL, to_account_id TEXT NOT NULL,
+ enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS tool_results(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL DEFAULT '',
+ run_id TEXT NOT NULL DEFAULT '', tool TEXT NOT NULL DEFAULT '',
+ args TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS cursor_sessions(
+ id TEXT PRIMARY KEY, account_id TEXT NOT NULL, workspace TEXT NOT NULL, session_id TEXT NOT NULL,
+ updated_at TEXT NOT NULL, UNIQUE(account_id, workspace));
+`
+
+func (s *Store) migrate() error {
+	if _, err := s.db.Exec(schema); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
+	// Column additions for pre-existing databases: check PRAGMA
+	// table_info first, then ALTER TABLE (SQLite has no ADD COLUMN
+	// IF NOT EXISTS).
+	for _, c := range []struct{ table, column, ddl string }{
+		{"audit_logs", "status", `ALTER TABLE audit_logs ADD COLUMN status TEXT NOT NULL DEFAULT 'done'`},
+		{"approvals", "answer", `ALTER TABLE approvals ADD COLUMN answer TEXT NOT NULL DEFAULT ''`},
+		{"accounts", "daily_token_budget", `ALTER TABLE accounts ADD COLUMN daily_token_budget INTEGER DEFAULT 0`},
+		{"accounts", "auto_bio", `ALTER TABLE accounts ADD COLUMN auto_bio INTEGER DEFAULT 1`},
+	} {
+		if err := s.ensureColumn(c.table, c.column, c.ddl); err != nil {
+			return fmt.Errorf("migrate %s.%s: %w", c.table, c.column, err)
+		}
+	}
+	return nil
+}
+
+func (s *Store) ensureColumn(table, column, ddl string) error {
+	rows, err := s.db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows.Close()
+	_, err = s.db.Exec(ddl)
+	return err
+}
+
+func (s *Store) GetSetting(key string) string {
+	var v string
+	_ = s.db.QueryRow(`SELECT value FROM settings WHERE key=?`, key).Scan(&v)
+	return v
+}
+
+func (s *Store) SetSetting(key, value string) error {
+	_, err := s.db.Exec(`INSERT INTO settings(key,value) VALUES(?,?)
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value)
+	return err
+}
+
+func (s *Store) Log(level, message string) {
+	_, _ = s.db.Exec(`INSERT INTO app_logs(level,message,created_at) VALUES(?,?,?)`, level, message, Now())
+}
+
+func truncateAudit(s string) string {
+	if len(s) > 4000 {
+		return s[:4000]
+	}
+	return s
+}
+
+// Audit records a completed tool call in one shot (status='done';
+// the error text, if any, is kept in the error column). Prefer
+// AuditIntent+AuditFinish (audit-first) for new call sites.
+func (s *Store) Audit(accountID, initiator, tool, args, result, errText string) {
+	_, _ = s.db.Exec(`INSERT INTO audit_logs(account_id,initiator,tool,args,result,error,status,created_at)
+		VALUES(?,?,?,?,?,?,'done',?)`, accountID, initiator, tool, truncateAudit(args),
+		truncateAudit(result), errText, Now())
+}
+
+// AuditIntent writes the audit row BEFORE a tool runs
+// (status='intent') and returns its id, so a crash mid-execution
+// still leaves a trace. Returns 0 on failure.
+func (s *Store) AuditIntent(accountID, initiator, tool, args string) int64 {
+	res, err := s.db.Exec(`INSERT INTO audit_logs(account_id,initiator,tool,args,status,created_at)
+		VALUES(?,?,?,?,'intent',?)`, accountID, initiator, tool, truncateAudit(args), Now())
+	if err != nil {
+		return 0
+	}
+	id, _ := res.LastInsertId()
+	return id
+}
+
+// AuditFinish completes an AuditIntent row: status='done', or
+// 'error' when errText is non-empty.
+func (s *Store) AuditFinish(id int64, result, errText string) {
+	if id == 0 {
+		return
+	}
+	status := "done"
+	if errText != "" {
+		status = "error"
+	}
+	_, _ = s.db.Exec(`UPDATE audit_logs SET result=?,error=?,status=? WHERE id=?`,
+		truncateAudit(result), errText, status, id)
+}
+
+func (s *Store) Usage(accountID, profileID, model string, prompt, completion int) {
+	_, _ = s.db.Exec(`INSERT INTO usage_logs(account_id,profile_id,model,prompt_tokens,completion_tokens,created_at)
+		VALUES(?,?,?,?,?,?)`, accountID, profileID, model, prompt, completion, Now())
+}

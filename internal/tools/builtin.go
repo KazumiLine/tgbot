@@ -1,0 +1,454 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"tgagent/internal/core"
+)
+
+func needBridge(d *Deps) (core.Bridge, error) {
+	if d.Bridge == nil || !d.Bridge.Connected() {
+		return nil, fmt.Errorf("telegram account is not connected")
+	}
+	return d.Bridge, nil
+}
+
+func telegramSpecs() []Spec {
+	return []Spec{
+		{Name: "tg_send_message", Category: CatTelegram, Desc: "Send a Telegram message to a chat",
+			Schema: objSchema(`"chat_id":`+intProp("chat id")+`,"text":`+strProp("message text")+`,"reply_to":`+intProp("reply to msg id, 0=none"), "chat_id", "text"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				b, err := needBridge(d)
+				if err != nil {
+					return "", err
+				}
+				id, err := b.SendText(ctx, argInt(args, "chat_id"), argStr(args, "text"), int(argInt(args, "reply_to")))
+				return fmt.Sprintf("sent msg_id=%d", id), err
+			}},
+		{Name: "tg_edit_message", Category: CatTelegram, Desc: "Edit a sent Telegram message",
+			Schema: objSchema(`"chat_id":`+intProp("chat id")+`,"msg_id":`+intProp("message id")+`,"text":`+strProp("new text"), "chat_id", "msg_id", "text"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				b, err := needBridge(d)
+				if err != nil {
+					return "", err
+				}
+				return "edited", b.EditText(ctx, argInt(args, "chat_id"), int(argInt(args, "msg_id")), argStr(args, "text"))
+			}},
+		{Name: "tg_delete_message", Category: CatTelegram, Desc: "Delete Telegram message(s)",
+			Schema: objSchema(`"chat_id":`+intProp("chat id")+`,"msg_id":`+intProp("message id"), "chat_id", "msg_id"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				b, err := needBridge(d)
+				if err != nil {
+					return "", err
+				}
+				return "deleted", b.DeleteMessages(ctx, argInt(args, "chat_id"), []int{int(argInt(args, "msg_id"))})
+			}},
+		{Name: "tg_react", Category: CatChat, Desc: "React to a Telegram message with an emoji",
+			Schema: objSchema(`"chat_id":`+intProp("chat id")+`,"msg_id":`+intProp("message id")+`,"emoji":`+strProp("emoji"), "chat_id", "msg_id", "emoji"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				b, err := needBridge(d)
+				if err != nil {
+					return "", err
+				}
+				return "reacted", b.React(ctx, argInt(args, "chat_id"), int(argInt(args, "msg_id")), argStr(args, "emoji"))
+			}},
+		{Name: "tg_dialogs", Category: CatTelegram, ReadOnly: true, Desc: "List Telegram dialogs (chats)",
+			Schema: objSchema(`"limit":` + intProp("max dialogs")),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				b, err := needBridge(d)
+				if err != nil {
+					return "", err
+				}
+				limit := int(argInt(args, "limit"))
+				if limit <= 0 {
+					limit = 50
+				}
+				ds, err := b.Dialogs(ctx, limit)
+				if err != nil {
+					return "", err
+				}
+				return jsonOut(ds)
+			}},
+		{Name: "tg_history", Category: CatTelegram, ReadOnly: true, Desc: "Read recent history of a Telegram chat",
+			Schema: objSchema(`"chat_id":`+intProp("chat id")+`,"limit":`+intProp("max messages"), "chat_id"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				b, err := needBridge(d)
+				if err != nil {
+					return "", err
+				}
+				limit := int(argInt(args, "limit"))
+				if limit <= 0 {
+					limit = 50
+				}
+				hs, err := b.History(ctx, argInt(args, "chat_id"), limit)
+				if err != nil {
+					return "", err
+				}
+				return jsonOut(hs)
+			}},
+		{Name: "tg_search", Category: CatTelegram, ReadOnly: true, Desc: "Search messages in a chat, or globally when chat_id=0",
+			Schema: objSchema(`"chat_id":`+intProp("chat id, 0=global")+`,"query":`+strProp("search text")+`,"limit":`+intProp("max"), "query"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				b, err := needBridge(d)
+				if err != nil {
+					return "", err
+				}
+				limit := int(argInt(args, "limit"))
+				if limit <= 0 {
+					limit = 30
+				}
+				var hs []core.HistoryMessage
+				if cid := argInt(args, "chat_id"); cid != 0 {
+					hs, err = b.Search(ctx, cid, argStr(args, "query"), limit)
+				} else {
+					hs, err = b.GlobalSearch(ctx, argStr(args, "query"), limit)
+				}
+				if err != nil {
+					return "", err
+				}
+				return jsonOut(hs)
+			}},
+		{Name: "tg_send_photo", Category: CatTelegram, Desc: "Send a photo file to a chat",
+			Schema: objSchema(`"chat_id":`+intProp("chat id")+`,"path":`+strProp("local file path")+`,"caption":`+strProp("caption"), "chat_id", "path"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				path, err := d.checkPath(argStr(args, "path"))
+				if err != nil {
+					return "", err
+				}
+				b, err := needBridge(d)
+				if err != nil {
+					return "", err
+				}
+				return "sent", b.SendPhoto(ctx, argInt(args, "chat_id"), path, argStr(args, "caption"))
+			}},
+		{Name: "tg_send_document", Category: CatTelegram, Desc: "Send a document file to a chat",
+			Schema: objSchema(`"chat_id":`+intProp("chat id")+`,"path":`+strProp("local file path")+`,"caption":`+strProp("caption"), "chat_id", "path"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				path, err := d.checkPath(argStr(args, "path"))
+				if err != nil {
+					return "", err
+				}
+				b, err := needBridge(d)
+				if err != nil {
+					return "", err
+				}
+				return "sent", b.SendDocument(ctx, argInt(args, "chat_id"), path, argStr(args, "caption"))
+			}},
+		{Name: "tg_join_chat", Category: CatTelegram, Desc: "Join a chat by invite link or username",
+			Schema: objSchema(`"link":`+strProp("t.me link or @username"), "link"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				b, err := needBridge(d)
+				if err != nil {
+					return "", err
+				}
+				return "joined", b.JoinChat(ctx, argStr(args, "link"))
+			}},
+		{Name: "tg_leave_chat", Category: CatTelegram, Desc: "Leave a chat",
+			Schema: objSchema(`"chat_id":`+intProp("chat id"), "chat_id"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				b, err := needBridge(d)
+				if err != nil {
+					return "", err
+				}
+				return "left", b.LeaveChat(ctx, argInt(args, "chat_id"))
+			}},
+		{Name: "tg_kick_user", Category: CatTelegram, Desc: "Kick (and optionally ban) a user from a group",
+			Schema: objSchema(`"chat_id":`+intProp("chat id")+`,"user_id":`+intProp("user id")+`,"ban":`+boolProp("ban permanently"), "chat_id", "user_id"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				b, err := needBridge(d)
+				if err != nil {
+					return "", err
+				}
+				return "kicked", b.KickUser(ctx, argInt(args, "chat_id"), argInt(args, "user_id"), argBool(args, "ban"))
+			}},
+		{Name: "tg_pin_message", Category: CatTelegram, Desc: "Pin a message in a chat",
+			Schema: objSchema(`"chat_id":`+intProp("chat id")+`,"msg_id":`+intProp("message id"), "chat_id", "msg_id"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				b, err := needBridge(d)
+				if err != nil {
+					return "", err
+				}
+				return "pinned", b.PinMessage(ctx, argInt(args, "chat_id"), int(argInt(args, "msg_id")))
+			}},
+		{Name: "tg_send_poll", Category: CatTelegram, Desc: "Send a poll; options separated by |",
+			Schema: objSchema(`"chat_id":`+intProp("chat id")+`,"question":`+strProp("question")+`,"options":`+strProp("options separated by |"), "chat_id", "question", "options"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				b, err := needBridge(d)
+				if err != nil {
+					return "", err
+				}
+				opts := strings.Split(argStr(args, "options"), "|")
+				return "poll sent", b.SendPoll(ctx, argInt(args, "chat_id"), argStr(args, "question"), opts)
+			}},
+		{Name: "tg_update_profile", Category: CatTelegram, Desc: "Update own profile name/bio",
+			Schema: objSchema(`"first_name":` + strProp("first name") + `,"last_name":` + strProp("last name") + `,"bio":` + strProp("bio")),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				b, err := needBridge(d)
+				if err != nil {
+					return "", err
+				}
+				return "updated", b.UpdateProfile(ctx, argStr(args, "first_name"), argStr(args, "last_name"), argStr(args, "bio"))
+			}},
+	}
+}
+
+func hostSpecs() []Spec {
+	return []Spec{
+		{Name: "bash", Category: CatHost, Desc: "Run a bash command on the host (destructive commands are blocked, sudo needs operator confirmation)",
+			Schema: objSchema(`"command":`+strProp("bash command")+`,"timeout_seconds":`+intProp("timeout, default 120"), "command"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				cmd := argStr(args, "command")
+				if d.DataDir != "" && strings.Contains(cmd, d.DataDir) {
+					return "", fmt.Errorf("敏感路徑封鎖（data 目錄，操作者觸發亦封鎖）: %s", d.DataDir)
+				}
+				risk, reason := ClassifyBash(cmd)
+				if risk == RiskBlocked {
+					return "", fmt.Errorf("%s", reason)
+				}
+				if risk == RiskSudo {
+					if d.RequestApproval == nil {
+						return "", fmt.Errorf("%s (no approval channel)", reason)
+					}
+					// Payload is the command verbatim: it doubles as
+					// the comparable pattern for approval grants.
+					id, err := d.RequestApproval(ctx, tc.AccountID, "sudo", cmd)
+					if err != nil {
+						return "", err
+					}
+					return fmt.Sprintf("approval requested id=%s; operator must approve in private chat, then re-run", id), nil
+				}
+				timeout := time.Duration(argInt(args, "timeout_seconds")) * time.Second
+				if timeout <= 0 {
+					timeout = 120 * time.Second
+				}
+				cctx, cancel := context.WithTimeout(ctx, timeout)
+				defer cancel()
+				c := exec.CommandContext(cctx, "bash", "-lc", cmd)
+				if d.Workspace != "" {
+					c.Dir = d.Workspace
+				}
+				out, err := c.CombinedOutput()
+				text := string(out)
+				if len(text) > 12000 {
+					text = text[:12000] + "\n...[truncated]"
+				}
+				if err != nil {
+					return text, fmt.Errorf("exit: %w", err)
+				}
+				return text, nil
+			}},
+		{Name: "file_read", Category: CatHost, Desc: "Read a local file",
+			Schema: objSchema(`"path":`+strProp("file path"), "path"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				path, err := d.checkPath(argStr(args, "path"))
+				if err != nil {
+					return "", err
+				}
+				b, err := os.ReadFile(path)
+				if err != nil {
+					return "", err
+				}
+				if len(b) > 30000 {
+					b = b[:30000]
+				}
+				return string(b), nil
+			}},
+		{Name: "file_write", Category: CatHost, Desc: "Write a local file (creates parent dirs)",
+			Schema: objSchema(`"path":`+strProp("file path")+`,"content":`+strProp("content"), "path", "content"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				p, err := d.checkPath(argStr(args, "path"))
+				if err != nil {
+					return "", err
+				}
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					return "", err
+				}
+				return "written", os.WriteFile(p, []byte(argStr(args, "content")), 0o644)
+			}},
+		{Name: "file_list", Category: CatHost, Desc: "List a directory",
+			Schema: objSchema(`"path":`+strProp("directory path"), "path"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				path, err := d.checkPath(argStr(args, "path"))
+				if err != nil {
+					return "", err
+				}
+				entries, err := os.ReadDir(path)
+				if err != nil {
+					return "", err
+				}
+				var lines []string
+				for _, e := range entries {
+					kind := "file"
+					if e.IsDir() {
+						kind = "dir"
+					}
+					lines = append(lines, kind+" "+e.Name())
+				}
+				return strings.Join(lines, "\n"), nil
+			}},
+	}
+}
+
+var tagRe = regexp.MustCompile(`(?s)<(script|style)[^>]*>.*?</(script|style)>|<[^>]+>`)
+var wsRe = regexp.MustCompile(`\s+`)
+
+func fetchText(ctx context.Context, url string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; tgagent/1.0)")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return "", err
+	}
+	text := tagRe.ReplaceAllString(string(body), " ")
+	text = wsRe.ReplaceAllString(text, " ")
+	text = strings.TrimSpace(text)
+	if len(text) > 12000 {
+		text = text[:12000]
+	}
+	return fmt.Sprintf("HTTP %d\n%s", resp.StatusCode, text), nil
+}
+
+func webSpecs() []Spec {
+	return []Spec{
+		{Name: "web_fetch", Category: CatChat, ReadOnly: true, Desc: "Fetch a web page and return its text",
+			Schema: objSchema(`"url":`+strProp("URL"), "url"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				return fetchText(ctx, argStr(args, "url"))
+			}},
+		{Name: "web_search", Category: CatChat, ReadOnly: true, Desc: "Search the web",
+			Schema: objSchema(`"query":`+strProp("search query"), "query"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				q := url.QueryEscape(argStr(args, "query"))
+				u := "https://html.duckduckgo.com/html/?q=" + q
+				if d.WebSearchURL != "" {
+					u = strings.ReplaceAll(d.WebSearchURL, "{query}", q)
+				}
+				return fetchText(ctx, u)
+			}},
+	}
+}
+
+func memorySpecs() []Spec {
+	return []Spec{
+		{Name: "memory_propose", Category: CatChat, Desc: "Propose a long-term memory (needs operator approval before it takes effect)",
+			Schema: objSchema(`"content":`+strProp("fact to remember")+`,"scope":`+strProp("global|private|group"), "content"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				if d.Memory == nil {
+					return "", fmt.Errorf("memory unavailable")
+				}
+				scope := argStr(args, "scope")
+				if scope == "" {
+					scope = "global"
+				}
+				source := fmt.Sprintf("%s:%d:%s", tc.Initiator, tc.SenderID, tc.SenderName)
+				lt, err := d.Memory.Propose(tc.AccountID, scope, tc.ChatID, argStr(args, "content"), source)
+				if err != nil {
+					return "", err
+				}
+				if d.MemoryGrant != nil && d.MemoryGrant(tc.AccountID, tc.ChatID, scope) {
+					_ = d.Memory.SetStatus(lt.ID, "approved")
+					return "approved by grant id=" + lt.ID, nil
+				}
+				if d.NotifyOperator != nil {
+					_ = d.NotifyOperator(ctx, tc.AccountID,
+						fmt.Sprintf("記憶待審 id=%s scope=%s\n%s\n回覆 approve %s [once|chat|always] 或 deny %s", lt.ID, scope, lt.Content, lt.ID, lt.ID))
+				}
+				return "proposed id=" + lt.ID, nil
+			}},
+		{Name: "memory_search", Category: CatChat, ReadOnly: true, Desc: "Search recorded conversation messages (full-text)",
+			Schema: objSchema(`"query":`+strProp("keywords"), "query"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				if d.Memory == nil {
+					return "", fmt.Errorf("memory unavailable")
+				}
+				entries, err := d.Memory.SearchFTS(tc.AccountID, argStr(args, "query"), 30)
+				if err != nil {
+					return "", err
+				}
+				return jsonOut(entries)
+			}},
+	}
+}
+
+func scheduleSpecs() []Spec {
+	return []Spec{
+		{Name: "schedule_create", Category: CatHost, Desc: "Create a routine (acts), proactive check (notify only) or heartbeat; minimum interval 15 minutes",
+			Schema: objSchema(`"name":`+strProp("name")+`,"kind":`+strProp("routine|proactive|heartbeat")+`,"prompt":`+strProp("what to do")+`,"chat_id":`+intProp("target chat, 0=operator")+`,"interval_minutes":`+intProp("interval >=15"), "name", "prompt", "interval_minutes"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				if d.Schedule == nil {
+					return "", fmt.Errorf("scheduler unavailable")
+				}
+				kind := argStr(args, "kind")
+				if kind == "" {
+					kind = "routine"
+				}
+				return d.Schedule.CreateRoutineJSON(tc.AccountID, argStr(args, "name"), kind,
+					argStr(args, "prompt"), argInt(args, "chat_id"), int(argInt(args, "interval_minutes")))
+			}},
+		{Name: "schedule_list", Category: CatHost, ReadOnly: true, Desc: "List routines",
+			Schema: objSchema(``),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				if d.Schedule == nil {
+					return "", fmt.Errorf("scheduler unavailable")
+				}
+				return d.Schedule.ListRoutinesJSON(tc.AccountID)
+			}},
+		{Name: "schedule_delete", Category: CatHost, Desc: "Delete a routine by id",
+			Schema: objSchema(`"id":`+strProp("routine id"), "id"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				if d.Schedule == nil {
+					return "", fmt.Errorf("scheduler unavailable")
+				}
+				return d.Schedule.DeleteRoutineJSON(tc.AccountID, argStr(args, "id"))
+			}},
+	}
+}
+
+func walletSpecs() []Spec {
+	return []Spec{
+		{Name: "wallet_list", Category: CatWallet, ReadOnly: true, Desc: "List wallets (label, chain, address; never private keys)",
+			Schema: objSchema(``),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				if d.Wallet == nil {
+					return "", fmt.Errorf("wallet unavailable")
+				}
+				return d.Wallet.ListWalletsJSON()
+			}},
+		{Name: "wallet_balances", Category: CatWallet, ReadOnly: true, Desc: "Get wallet balances",
+			Schema: objSchema(`"wallet_id":`+strProp("wallet id"), "wallet_id"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				if d.Wallet == nil {
+					return "", fmt.Errorf("wallet unavailable")
+				}
+				return d.Wallet.BalancesJSON(ctx, argStr(args, "wallet_id"))
+			}},
+		{Name: "payment_propose", Category: CatWallet, Desc: "Propose a payment: choose wallet and amount; operator must approve in private chat before anything is sent",
+			Schema: objSchema(`"wallet_id":`+strProp("wallet id")+`,"asset":`+strProp("TRX|USDT|ETH|USDC")+`,"to_address":`+strProp("recipient")+`,"amount":`+strProp("decimal amount"), "wallet_id", "asset", "to_address", "amount"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				if d.Wallet == nil {
+					return "", fmt.Errorf("wallet unavailable")
+				}
+				return d.Wallet.ProposeJSON(ctx, argStr(args, "wallet_id"), argStr(args, "asset"),
+					argStr(args, "to_address"), argStr(args, "amount"), tc.Initiator)
+			}},
+	}
+}

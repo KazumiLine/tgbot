@@ -1,0 +1,582 @@
+// Package tools is the tool gateway: audit-intent -> permission
+// check -> execute -> audit-finish (OpenBot governance, ADR-0004).
+// Every call, including rejected ones, leaves an intent row first
+// (audit-first), so a crash mid-execution is still traceable.
+package tools
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/cloudwego/eino/components/tool"
+	"github.com/cloudwego/eino/schema"
+	"github.com/eino-contrib/jsonschema"
+
+	"tgagent/internal/core"
+	"tgagent/internal/memory"
+	"tgagent/internal/store"
+)
+
+// Categories gate tool access by chat full-access policy.
+const (
+	CatChat     = "chat"     // conversation-level, always allowed in accepted chats
+	CatTelegram = "telegram" // TG actions beyond replying
+	CatHost     = "host"     // bash/files/process
+	CatBrowser  = "browser"
+	CatCursor   = "cursor"
+	CatWallet   = "wallet"
+	CatMCP      = "mcp"
+)
+
+type WalletIface interface {
+	ListWalletsJSON() (string, error)
+	BalancesJSON(ctx context.Context, walletID string) (string, error)
+	ProposeJSON(ctx context.Context, walletID, asset, to, amount, initiator string) (string, error)
+}
+
+type ScheduleIface interface {
+	CreateRoutineJSON(accountID, name, kind, prompt string, chatID int64, intervalMinutes int) (string, error)
+	ListRoutinesJSON(accountID string) (string, error)
+	DeleteRoutineJSON(accountID, id string) (string, error)
+}
+
+type Deps struct {
+	Store        *store.Store
+	Bridge       core.Bridge // may be nil when account offline
+	Workspace    string
+	BrowserDir   string
+	CursorKey    string
+	Memory       *memory.Service
+	Wallet       WalletIface
+	Schedule     ScheduleIface
+	WebSearchURL string // template containing {query}; empty = DuckDuckGo HTML
+	// DataDir is the platform data directory (master.key, DB,
+	// admin-credentials). File-ish tools block everything under
+	// it for every initiator, operator included. Filled by main.
+	DataDir string
+	// ToolThreshold: when the visible catalog exceeds this many
+	// tools, BuildToolsForQuery narrows the loaded set (core
+	// tools + selected subset; the rest via search_tools +
+	// call_tool). 0 = default 40.
+	ToolThreshold int
+	// ToolSelector optionally picks tool names for a query from
+	// the visible catalog (pipeline injects a utility-model
+	// picker). Nil = keyword matching on name/description.
+	ToolSelector func(query string, catalog []Spec) []string
+	// Handoff executes a message_bot delegation to another
+	// account (pipeline injects). Nil = handoff unavailable.
+	Handoff func(ctx context.Context, tc core.ToolContext, toAccountID, task, bounds, expected string) (string, error)
+	// HandoffDepth is the current delegation depth (0 = top-level
+	// run). message_bot is refused at depth >= 3; the pipeline
+	// sets depth+1 for the delegated run.
+	HandoffDepth int
+	// NotifyOperator sends a message to the operator's private chat.
+	NotifyOperator func(ctx context.Context, accountID, text string) error
+	// RequestApproval records a pending approval (sudo/memory) and notifies operator.
+	// The payload must contain a comparable pattern (for sudo: the
+	// command verbatim) so approval grants can match future calls.
+	RequestApproval func(ctx context.Context, accountID, kind, payload string) (string, error)
+	// MemoryGrant reports whether an approval grant auto-approves a
+	// memory proposal of this scope (pipeline.CheckGrant wiring).
+	MemoryGrant func(accountID string, chatID int64, scope string) bool
+
+	mu      sync.Mutex
+	runs    map[string]*runState // per-RunID loop/handoff state
+	catalog []Spec               // visible catalog from BuildToolsForQuery (incl. MCP)
+	loaded  map[string]bool      // tool names loaded into the model
+	askPoll time.Duration        // ask_person poll interval (tests shrink it)
+}
+
+// runState is per-RunID gateway state: loop detection counts and
+// the handoff quota. Different RunIDs never affect each other.
+type runState struct {
+	counts       map[string]int // tool+args+resultHash -> occurrences
+	byCall       map[string]int // tool+args -> max identical-result count seen
+	handoffCount int
+}
+
+func (d *Deps) runStateFor(runID string) *runState {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.runs == nil {
+		d.runs = map[string]*runState{}
+	}
+	rs, ok := d.runs[runID]
+	if !ok {
+		rs = &runState{counts: map[string]int{}, byCall: map[string]int{}}
+		d.runs[runID] = rs
+	}
+	return rs
+}
+
+type Spec struct {
+	Name     string
+	Desc     string
+	Category string
+	Schema   string // JSON schema for parameters
+	// ReadOnly marks tools with no side effects. A ReadOnly run
+	// (proactive) only gets these; Execute rejects the rest.
+	// Everything not explicitly marked is treated as a write.
+	ReadOnly bool
+	Run      func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error)
+}
+
+// Catalog returns all built-in tool specs (for admin permission page).
+func Catalog() []Spec {
+	var all []Spec
+	all = append(all, telegramSpecs()...)
+	all = append(all, hostSpecs()...)
+	all = append(all, browserSpecs()...)
+	all = append(all, cursorSpecs()...)
+	all = append(all, webSpecs()...)
+	all = append(all, memorySpecs()...)
+	all = append(all, scheduleSpecs()...)
+	all = append(all, walletSpecs()...)
+	all = append(all, metaSpecs()...)
+	return all
+}
+
+type einoTool struct {
+	spec Spec
+	d    *Deps
+	tc   core.ToolContext
+}
+
+func (t *einoTool) Info(ctx context.Context) (*schema.ToolInfo, error) {
+	info := &schema.ToolInfo{Name: t.spec.Name, Desc: t.spec.Desc}
+	if t.spec.Schema != "" {
+		var js jsonschema.Schema
+		if err := json.Unmarshal([]byte(t.spec.Schema), &js); err == nil {
+			info.ParamsOneOf = schema.NewParamsOneOfByJSONSchema(&js)
+		}
+	}
+	return info, nil
+}
+
+func (t *einoTool) InvokableRun(ctx context.Context, argsJSON string, opts ...tool.Option) (string, error) {
+	return Execute(ctx, t.d, t.tc, t.spec, json.RawMessage(argsJSON))
+}
+
+// normalizeInitiator maps tc.Initiator to the audit initiator_kind:
+// operator/member are a person; routine/proactive/heartbeat/
+// handoff/memory/deployment keep their kind; empty or unrecognized
+// values become "unknown".
+func normalizeInitiator(initiator string) string {
+	switch strings.ToLower(strings.TrimSpace(initiator)) {
+	case "operator", "member", "person":
+		return "person"
+	case "routine", "proactive", "heartbeat", "handoff", "memory", "deployment":
+		return strings.ToLower(strings.TrimSpace(initiator))
+	default:
+		return "unknown"
+	}
+}
+
+// categoryAllowed is the full-access gate. Non-chat categories need
+// a full-access chat or an operator/routine initiator. Heartbeat
+// has NO gateway privilege: the pipeline decides via FullAccess.
+// A read-only run may use read-only tools of any category
+// (proactive checks read tg_history/wallet balances etc.).
+func categoryAllowed(tc core.ToolContext, spec Spec) bool {
+	if spec.Category == CatChat || tc.FullAccess {
+		return true
+	}
+	if tc.Initiator == "operator" || tc.Initiator == "routine" {
+		return true
+	}
+	if tc.ReadOnly && spec.ReadOnly {
+		return true
+	}
+	return false
+}
+
+// Execute runs one tool through the gateway, audit-first: an
+// intent row is written before permission checks and execution,
+// then finished with the result/error. Rejections are audited the
+// same way.
+func Execute(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, args json.RawMessage) (string, error) {
+	initiator := normalizeInitiator(tc.Initiator)
+	var intentID int64
+	if d.Store != nil {
+		intentID = d.Store.AuditIntent(tc.AccountID, initiator, spec.Name, string(args))
+	}
+	out, err := executeInner(ctx, d, tc, spec, args)
+	if d.Store != nil {
+		errText := ""
+		if err != nil {
+			errText = err.Error()
+		}
+		d.Store.AuditFinish(intentID, out, errText)
+	}
+	return out, err
+}
+
+func executeInner(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, args json.RawMessage) (string, error) {
+	// Read-only (proactive) runs: strictly read-only tools, even
+	// with FullAccess.
+	if tc.ReadOnly && !spec.ReadOnly {
+		return "", fmt.Errorf("tool %s is not read-only; proactive/read-only runs cannot use it", spec.Name)
+	}
+	// Permission: tool_permissions table (default enabled).
+	if d.Store != nil {
+		var enabled int
+		err := d.Store.DB().QueryRow(`SELECT enabled FROM tool_permissions WHERE account_id=? AND tool_name=?`,
+			tc.AccountID, spec.Name).Scan(&enabled)
+		if err == nil && enabled == 0 {
+			return "", fmt.Errorf("tool %s is disabled", spec.Name)
+		}
+	}
+	if !categoryAllowed(tc, spec) {
+		return "", fmt.Errorf("tool %s requires a full-access chat", spec.Name)
+	}
+	if spec.Run == nil {
+		return "", fmt.Errorf("tool %s has no implementation", spec.Name)
+	}
+	// Loop detection: the same tool+args already produced the same
+	// result twice in this run -> refuse a third execution and
+	// tell the model to answer from what it has. call_tool is a
+	// dispatcher; the inner call is tracked instead.
+	rs := d.runStateFor(tc.RunID)
+	callKey := spec.Name + "\x00" + string(args)
+	if spec.Name != "call_tool" {
+		d.mu.Lock()
+		seen := rs.byCall[callKey]
+		d.mu.Unlock()
+		if seen >= 2 {
+			return "", fmt.Errorf("重複呼叫已封鎖：%s 以相同參數已得到相同結果兩次，請用現有資料作答，不要再呼叫此工具", spec.Name)
+		}
+	}
+	out, err := spec.Run(ctx, d, tc, args)
+	// Count identical (tool,args,result) occurrences.
+	repeat := 0
+	if spec.Name != "call_tool" {
+		errText := ""
+		if err != nil {
+			errText = err.Error()
+		}
+		sum := sha256.Sum256([]byte(out + "\x00" + errText))
+		key := callKey + "\x00" + hex.EncodeToString(sum[:])
+		d.mu.Lock()
+		rs.counts[key]++
+		repeat = rs.counts[key]
+		if repeat > rs.byCall[callKey] {
+			rs.byCall[callKey] = repeat
+		}
+		d.mu.Unlock()
+	}
+	// Observation masking: long results are stored in tool_results
+	// and truncated with a result_id the model can read back via
+	// tool_result_read. Exempt: tool_result_read (would re-mask
+	// itself), skill_read (must return the full skill), call_tool
+	// (the inner call already masked).
+	if err == nil && len(out) > maskThreshold &&
+		spec.Name != "tool_result_read" && spec.Name != "skill_read" && spec.Name != "call_tool" {
+		out = d.maskResult(tc, spec.Name, args, out)
+	}
+	if repeat == 2 {
+		out += "\n⚠ 重複呼叫警告：此工具以相同參數已得到相同結果兩次，請用現有資料作答，不要再重複呼叫。"
+	}
+	return out, err
+}
+
+// maskThreshold is the result length above which observation
+// masking stores the full text and truncates the returned copy.
+const maskThreshold = 4000
+
+func (d *Deps) maskResult(tc core.ToolContext, toolName string, args json.RawMessage, out string) string {
+	head := out[:maskThreshold]
+	if d.Store == nil {
+		return head + "\n...[結果過長已截斷]"
+	}
+	res, err := d.Store.DB().Exec(`INSERT INTO tool_results(account_id,run_id,tool,args,result,created_at)
+		VALUES(?,?,?,?,?,?)`, tc.AccountID, tc.RunID, toolName,
+		truncate(string(args), 4000), out, store.Now())
+	if err != nil {
+		return head + "\n...[結果過長已截斷]"
+	}
+	id, _ := res.LastInsertId()
+	return fmt.Sprintf("%s\n...[結果過長已截斷 result_id=%d，完整結果可用 tool_result_read 讀回]", head, id)
+}
+
+// fullCatalog is builtins + this account's MCP tools (MCP tools
+// are never ReadOnly: unknown side effects).
+func fullCatalog(d *Deps, tc core.ToolContext) []Spec {
+	specs := Catalog()
+	specs = append(specs, mcpSpecs(d, tc)...)
+	return specs
+}
+
+// visibleSpecs applies the read-only and category gates.
+func visibleSpecs(tc core.ToolContext, specs []Spec) []Spec {
+	var out []Spec
+	for _, spec := range specs {
+		if tc.ReadOnly && !spec.ReadOnly {
+			continue
+		}
+		if !categoryAllowed(tc, spec) {
+			continue
+		}
+		out = append(out, spec)
+	}
+	return out
+}
+
+// coreToolNames are always loaded when the catalog is narrowed.
+var coreToolNames = []string{
+	"search_tools", "skill_read", "ask_person", "memory_search",
+	"web_search", "web_fetch", "tg_history", "tg_search",
+}
+
+// BuildTools returns Eino tools for one run. Compatible wrapper:
+// no query, so narrowing (if triggered) uses keyword matching on
+// an empty query = core tools only.
+func BuildTools(d *Deps, tc core.ToolContext) []tool.BaseTool {
+	return BuildToolsForQuery(d, tc, "")
+}
+
+// BuildToolsForQuery returns Eino tools for one run, filtered by
+// category/read-only access. When the visible catalog exceeds
+// Deps.ToolThreshold (default 40), only core tools plus a selected
+// subset (Deps.ToolSelector, else keyword match on query) are
+// loaded; the rest stay discoverable via search_tools and callable
+// via call_tool (which runs the full gateway). Read-only runs load
+// every visible read-only tool directly (there are few, and
+// call_tool is a write dispatcher they cannot use).
+func BuildToolsForQuery(d *Deps, tc core.ToolContext, query string) []tool.BaseTool {
+	visible := visibleSpecs(tc, fullCatalog(d, tc))
+	threshold := d.ToolThreshold
+	if threshold <= 0 {
+		threshold = 40
+	}
+	loaded := visible
+	if len(visible) > threshold && !tc.ReadOnly {
+		loaded = narrowSpecs(d, query, visible, threshold)
+	}
+	d.mu.Lock()
+	d.catalog = visible
+	d.loaded = make(map[string]bool, len(loaded))
+	for _, spec := range loaded {
+		d.loaded[spec.Name] = true
+	}
+	d.mu.Unlock()
+	out := make([]tool.BaseTool, 0, len(loaded))
+	for _, spec := range loaded {
+		out = append(out, &einoTool{spec: spec, d: d, tc: tc})
+	}
+	return out
+}
+
+func narrowSpecs(d *Deps, query string, visible []Spec, threshold int) []Spec {
+	byName := make(map[string]Spec, len(visible))
+	for _, spec := range visible {
+		byName[spec.Name] = spec
+	}
+	var out []Spec
+	seen := map[string]bool{}
+	add := func(name string) {
+		if spec, ok := byName[name]; ok && !seen[name] {
+			seen[name] = true
+			out = append(out, spec)
+		}
+	}
+	// Core tools + call_tool are always loaded, even if that alone
+	// exceeds a very small threshold; the selected subset fills
+	// the remaining budget.
+	for _, name := range coreToolNames {
+		add(name)
+	}
+	add("call_tool") // deferred execution for everything not loaded
+	var selected []string
+	if d.ToolSelector != nil {
+		selected = d.ToolSelector(query, visible)
+	} else {
+		for _, spec := range keywordMatch(query, visible) {
+			selected = append(selected, spec.Name)
+		}
+	}
+	for _, name := range selected {
+		if len(out) >= threshold {
+			break
+		}
+		add(name)
+	}
+	return out
+}
+
+// catalogFor returns the visible catalog recorded by
+// BuildToolsForQuery, building it on first use (direct Execute
+// without a prior build, e.g. tests).
+func (d *Deps) catalogFor(tc core.ToolContext) ([]Spec, map[string]bool) {
+	d.mu.Lock()
+	catalog, loaded := d.catalog, d.loaded
+	d.mu.Unlock()
+	if catalog == nil {
+		catalog = visibleSpecs(tc, fullCatalog(d, tc))
+		d.mu.Lock()
+		if d.catalog == nil {
+			d.catalog = catalog
+		}
+		d.mu.Unlock()
+	}
+	return catalog, loaded
+}
+
+// keywordMatch scores specs against query tokens (name hits weigh
+// more); only positive scores are returned, best first. CJK query
+// runs also contribute bigrams so Chinese queries can match.
+func keywordMatch(query string, specs []Spec) []Spec {
+	tokens := queryTokens(query)
+	if len(tokens) == 0 {
+		return nil
+	}
+	type scored struct {
+		spec  Spec
+		score int
+	}
+	var hits []scored
+	for _, spec := range specs {
+		name := strings.ToLower(spec.Name)
+		desc := strings.ToLower(spec.Desc)
+		score := 0
+		for _, tok := range tokens {
+			if strings.Contains(name, tok) {
+				score += 3
+			}
+			if strings.Contains(desc, tok) {
+				score++
+			}
+		}
+		if score > 0 {
+			hits = append(hits, scored{spec, score})
+		}
+	}
+	sort.SliceStable(hits, func(i, j int) bool { return hits[i].score > hits[j].score })
+	out := make([]Spec, len(hits))
+	for i, h := range hits {
+		out[i] = h.spec
+	}
+	return out
+}
+
+func queryTokens(query string) []string {
+	var tokens []string
+	seen := map[string]bool{}
+	add := func(tok string) {
+		tok = strings.ToLower(strings.TrimSpace(tok))
+		if tok != "" && !seen[tok] {
+			seen[tok] = true
+			tokens = append(tokens, tok)
+		}
+	}
+	for _, field := range strings.Fields(query) {
+		add(field)
+		for _, part := range strings.FieldsFunc(field, func(r rune) bool {
+			return r == '_' || r == '-' || r == '/' || r == ','
+		}) {
+			add(part)
+		}
+		// CJK bigrams.
+		runes := []rune(field)
+		for i := 0; i+1 < len(runes); i++ {
+			if runes[i] > 0x2E7F && runes[i+1] > 0x2E7F {
+				add(string(runes[i : i+2]))
+			}
+		}
+	}
+	return tokens
+}
+
+// --- bash risk classification ---
+
+type BashRisk int
+
+const (
+	RiskOK      BashRisk = iota
+	RiskSudo             // needs operator confirmation
+	RiskBlocked          // destructive, refused outright
+)
+
+var blockedPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)\brm\s+(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r)\s+(/|/\*|~|\$HOME)(\s|$|;)`),
+	regexp.MustCompile(`(?i)\bmkfs\b`),
+	regexp.MustCompile(`(?i)\bdd\s+.*\bof=/dev/`),
+	regexp.MustCompile(`(?i)\b(shutdown|reboot|halt|poweroff)\b`),
+	regexp.MustCompile(`(?i):\(\)\s*\{\s*:\|:&\s*\};:`),
+	regexp.MustCompile(`(?i)>\s*/dev/(sd|nvme|hd)`),
+	regexp.MustCompile(`(?i)\bchmod\s+-R\s+777\s+/(\s|$)`),
+	regexp.MustCompile(`(?i)\b(curl|wget)\b.*\|\s*(sudo\s+)?(ba)?sh\b`),
+	regexp.MustCompile(`(?i)\bhistory\s+-c\b.*\brm\b`),
+	// Sensitive files: shared word list with IsSensitivePath
+	// (master.key / credentials / .env / *.key / *.pem / DB...).
+	sensitiveBashPattern,
+}
+
+var sudoPattern = regexp.MustCompile(`(?i)(^|[;&|]\s*)sudo\b|\bsystemctl\s+(start|stop|restart|enable|disable)\b|\b(apt|apt-get|dnf|yum|pacman)\s+(install|remove|purge)\b`)
+
+func ClassifyBash(cmd string) (BashRisk, string) {
+	for _, p := range blockedPatterns {
+		if p.MatchString(cmd) {
+			return RiskBlocked, "destructive/sensitive command blocked by policy: " + strings.TrimSpace(cmd)
+		}
+	}
+	if sudoPattern.MatchString(cmd) {
+		return RiskSudo, "sudo/host change requires operator confirmation"
+	}
+	return RiskOK, ""
+}
+
+func argStr(args json.RawMessage, key string) string {
+	var m map[string]any
+	_ = json.Unmarshal(args, &m)
+	if v, ok := m[key].(string); ok {
+		return v
+	}
+	return ""
+}
+
+func argInt(args json.RawMessage, key string) int64 {
+	var m map[string]any
+	_ = json.Unmarshal(args, &m)
+	if v, ok := m[key].(float64); ok {
+		return int64(v)
+	}
+	return 0
+}
+
+func argBool(args json.RawMessage, key string) bool {
+	var m map[string]any
+	_ = json.Unmarshal(args, &m)
+	v, _ := m[key].(bool)
+	return v
+}
+
+func jsonOut(v any) (string, error) {
+	b, err := json.Marshal(v)
+	return string(b), err
+}
+
+func objSchema(props string, required ...string) string {
+	req := ""
+	if len(required) > 0 {
+		quoted := make([]string, len(required))
+		for i, r := range required {
+			quoted[i] = fmt.Sprintf("%q", r)
+		}
+		req = `,"required":[` + strings.Join(quoted, ",") + `]`
+	}
+	return `{"type":"object","properties":{` + props + `}` + req + `}`
+}
+
+func strProp(desc string) string { return fmt.Sprintf(`{"type":"string","description":%q}`, desc) }
+func intProp(desc string) string { return fmt.Sprintf(`{"type":"integer","description":%q}`, desc) }
+func boolProp(desc string) string {
+	return fmt.Sprintf(`{"type":"boolean","description":%q}`, desc)
+}

@@ -1,0 +1,496 @@
+package pipeline
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"tgagent/internal/agent"
+	"tgagent/internal/core"
+	"tgagent/internal/scheduler"
+	"tgagent/internal/tools"
+)
+
+// utilityProfile resolves the account's utility model profile (falls
+// back to the main profile).
+func (s *Service) utilityProfile(acct *Account) (*agent.Profile, error) {
+	id := acct.UtilityProfileID
+	if id == "" {
+		id = acct.ModelProfileID
+	}
+	return s.LoadProfile(id)
+}
+
+func (s *Service) generateUtility(ctx context.Context, acct *Account, system, user string) (string, error) {
+	util, err := s.utilityProfile(acct)
+	if err != nil {
+		return "", err
+	}
+	return s.Runner.Generate(ctx, acct.ID, *util, system, user)
+}
+
+// judgeYesNo asks the utility model a yes/no question. On any failure
+// it returns fallback (callers pick the safe default).
+func (s *Service) judgeYesNo(ctx context.Context, acct *Account, question string, fallback bool) bool {
+	out, err := s.generateUtility(ctx, acct,
+		"你是判斷器。只回答 yes 或 no，不要其他文字。", question)
+	if err != nil {
+		return fallback
+	}
+	out = strings.TrimSpace(strings.ToLower(out))
+	if strings.HasPrefix(out, "yes") {
+		return true
+	}
+	if strings.HasPrefix(out, "no") {
+		return false
+	}
+	return fallback
+}
+
+// --- Event-triggered routines ---
+
+const (
+	eventHourlyCap   = 30               // per account
+	eventMergeWindow = 60 * time.Second // burst merge per routine
+)
+
+// maybeEventRoutines checks enabled event routines against a new
+// message (async; never blocks the chat pipeline). The natural-language
+// condition is judged by the utility model; bursts for the same routine
+// merge within eventMergeWindow and each account is capped at
+// eventHourlyCap event triggers per hour.
+func (s *Service) maybeEventRoutines(msg core.IncomingMessage) {
+	if s.Scheduler == nil || strings.TrimSpace(msg.Text) == "" {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		s.checkEventRoutines(ctx, msg)
+	}()
+}
+
+func (s *Service) checkEventRoutines(ctx context.Context, msg core.IncomingMessage) {
+	routines, err := s.Scheduler.ListEventRoutines(msg.AccountID)
+	if err != nil || len(routines) == 0 {
+		return
+	}
+	acct, err := s.LoadAccount(msg.AccountID)
+	if err != nil || !acct.Enabled {
+		return
+	}
+	for _, r := range routines {
+		matched := s.judgeYesNo(ctx, acct, fmt.Sprintf(
+			"條件：%s\n新訊息（%s）：%s\n這則訊息是否符合條件？", r.TriggerCondition, msg.SenderName, msg.Text),
+			keywordMatch(r.TriggerCondition, msg.Text))
+		if !matched {
+			continue
+		}
+		if !s.claimEventSlot(msg.AccountID, r.ID) {
+			s.Store.Log("info", fmt.Sprintf(
+				"event routine %s merged/capped (burst merge %s, hourly cap %d)",
+				r.ID, eventMergeWindow, eventHourlyCap))
+			continue
+		}
+		s.Store.Audit(msg.AccountID, "routine", "event_trigger", r.ID, msg.Text, "")
+		extra := fmt.Sprintf("[觸發事件] %s 在 chat %d 說：%s", msg.SenderName, msg.ChatID, msg.Text)
+		if err := s.Scheduler.Trigger(ctx, msg.AccountID, r.ID, extra); err != nil {
+			s.Store.Log("warn", "event routine trigger: "+err.Error())
+		}
+	}
+}
+
+// claimEventSlot enforces burst merge + hourly cap; records the slot.
+func (s *Service) claimEventSlot(accountID, routineID string) bool {
+	now := time.Now()
+	s.eventMu.Lock()
+	defer s.eventMu.Unlock()
+	if s.lastEvent == nil {
+		s.lastEvent = map[string]time.Time{}
+	}
+	if s.eventTimes == nil {
+		s.eventTimes = map[string][]time.Time{}
+	}
+	if last, ok := s.lastEvent[routineID]; ok && now.Sub(last) < eventMergeWindow {
+		return false
+	}
+	cutoff := now.Add(-time.Hour)
+	kept := s.eventTimes[accountID][:0]
+	for _, t := range s.eventTimes[accountID] {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	s.eventTimes[accountID] = kept
+	if len(kept) >= eventHourlyCap {
+		return false
+	}
+	s.eventTimes[accountID] = append(kept, now)
+	s.lastEvent[routineID] = now
+	return true
+}
+
+// keywordMatch is the no-utility-model fallback for condition checks:
+// any condition token (latin word or CJK bigram) appearing in the text.
+func keywordMatch(condition, text string) bool {
+	for _, tok := range queryTokens(condition) {
+		if strings.Contains(strings.ToLower(text), tok) {
+			return true
+		}
+	}
+	return false
+}
+
+// queryTokens splits text into latin words (>=2 chars) and CJK bigrams.
+func queryTokens(text string) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(t string) {
+		if t != "" && !seen[t] {
+			seen[t] = true
+			out = append(out, t)
+		}
+	}
+	var word []rune
+	var cjk []rune
+	flushWord := func() {
+		if len(word) >= 2 {
+			add(strings.ToLower(string(word)))
+		}
+		word = nil
+	}
+	flushCJK := func() {
+		for i := 0; i+1 < len(cjk); i++ {
+			add(string(cjk[i : i+2]))
+		}
+		if len(cjk) == 1 {
+			add(string(cjk))
+		}
+		cjk = nil
+	}
+	for _, r := range text {
+		switch {
+		case r >= 0x4e00 && r <= 0x9fff:
+			flushWord()
+			cjk = append(cjk, r)
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_':
+			flushCJK()
+			word = append(word, r)
+		default:
+			flushWord()
+			flushCJK()
+		}
+	}
+	flushWord()
+	flushCJK()
+	return out
+}
+
+// --- Natural-language routine creation (operator: 排程 <描述>) ---
+//
+// The schedule_create_nl tool surface belongs to the tools group; the
+// pipeline-side equivalent shipped here is the operator command
+// 「排程 <自然語言>」: utility model parses to JSON, fields are
+// validated, and only then is the routine written. Parse/validation
+// failure writes nothing and replies with the error.
+
+type nlSchedule struct {
+	Name             string `json:"name"`
+	Kind             string `json:"kind"`
+	Prompt           string `json:"prompt"`
+	ChatID           int64  `json:"chat_id"`
+	IntervalMinutes  int    `json:"interval_minutes"`
+	TriggerType      string `json:"trigger_type"`
+	TriggerCondition string `json:"trigger_condition"`
+	Outcome          string `json:"outcome"`
+}
+
+func parseNLSchedule(out string) (*nlSchedule, error) {
+	start := strings.Index(out, "{")
+	end := strings.LastIndex(out, "}")
+	if start < 0 || end <= start {
+		return nil, fmt.Errorf("utility model did not return JSON")
+	}
+	var spec nlSchedule
+	if err := json.Unmarshal([]byte(out[start:end+1]), &spec); err != nil {
+		return nil, fmt.Errorf("parse schedule JSON: %w", err)
+	}
+	if err := validateNLSchedule(&spec); err != nil {
+		return nil, err
+	}
+	return &spec, nil
+}
+
+func validateNLSchedule(spec *nlSchedule) error {
+	spec.Name = strings.TrimSpace(spec.Name)
+	spec.Prompt = strings.TrimSpace(spec.Prompt)
+	if spec.Name == "" {
+		return fmt.Errorf("name is required")
+	}
+	if spec.Prompt == "" {
+		return fmt.Errorf("prompt is required")
+	}
+	if spec.Kind == "" {
+		spec.Kind = "routine"
+	}
+	switch spec.Kind {
+	case "routine", "proactive", "heartbeat", "goal":
+	default:
+		return fmt.Errorf("unknown kind %q", spec.Kind)
+	}
+	switch spec.TriggerType {
+	case "", "schedule", "event", "webhook":
+	default:
+		return fmt.Errorf("unknown trigger_type %q", spec.TriggerType)
+	}
+	if spec.TriggerType == "event" && strings.TrimSpace(spec.TriggerCondition) == "" {
+		return fmt.Errorf("event trigger requires trigger_condition")
+	}
+	if spec.Kind == "goal" && strings.TrimSpace(spec.Outcome) == "" {
+		return fmt.Errorf("goal kind requires outcome")
+	}
+	if spec.TriggerType == "" || spec.TriggerType == "schedule" {
+		if spec.IntervalMinutes == 0 {
+			spec.IntervalMinutes = 60
+		}
+		if spec.IntervalMinutes < 15 {
+			return fmt.Errorf("interval_minutes must be >= 15 (got %d)", spec.IntervalMinutes)
+		}
+	}
+	return nil
+}
+
+func (s *Service) createRoutineNL(ctx context.Context, msg core.IncomingMessage, description string) string {
+	if s.Scheduler == nil {
+		return "排程失敗：scheduler 未啟用"
+	}
+	acct, err := s.LoadAccount(msg.AccountID)
+	if err != nil {
+		return "排程失敗：" + err.Error()
+	}
+	out, err := s.generateUtility(ctx, acct,
+		"把操作者的排程描述轉成 JSON，只輸出 JSON："+
+			"{\"name\":\"短名稱\",\"kind\":\"routine|proactive|heartbeat|goal\",\"prompt\":\"要做的事\","+
+			"\"chat_id\":0,\"interval_minutes\":60,\"trigger_type\":\"schedule|event|webhook\","+
+			"\"trigger_condition\":\"event 時的自然語言條件\",\"outcome\":\"goal 時的達成定義\"}。"+
+			"定時任務 trigger_type=schedule；訊息事件觸發用 event；外部 webhook 用 webhook。間隔至少15分鐘。",
+		description)
+	if err != nil {
+		return "排程失敗（解析模型錯誤，未寫入）：" + err.Error()
+	}
+	spec, err := parseNLSchedule(out)
+	if err != nil {
+		return "排程失敗（解析/驗證未通過，未寫入）：" + err.Error()
+	}
+	chatID := spec.ChatID
+	if chatID == 0 {
+		chatID = msg.ChatID
+	}
+	r, err := s.Scheduler.CreateFull(scheduler.Routine{
+		AccountID: msg.AccountID, Name: spec.Name, Kind: spec.Kind, Prompt: spec.Prompt,
+		ChatID: chatID, IntervalMinutes: spec.IntervalMinutes, Enabled: true,
+		TriggerType: spec.TriggerType, TriggerCondition: spec.TriggerCondition, Outcome: spec.Outcome,
+	})
+	if err != nil {
+		return "排程失敗（未寫入）：" + err.Error()
+	}
+	return fmt.Sprintf("已建立排程 id=%s name=%s kind=%s trigger=%s interval=%dm",
+		r.ID, r.Name, r.Kind, triggerLabel(r.TriggerType), r.IntervalMinutes)
+}
+
+func triggerLabel(t string) string {
+	if t == "" {
+		return "schedule"
+	}
+	return t
+}
+
+// --- Goal outcome judging ---
+
+// judgeGoalAchieved asks the utility model whether a goal routine's
+// outcome is met by this run's result. Only kind='goal' uses this;
+// plain routines are never disabled by completion claims.
+func (s *Service) judgeGoalAchieved(ctx context.Context, acct *Account, r scheduler.Routine, result string) bool {
+	return s.judgeYesNo(ctx, acct, fmt.Sprintf(
+		"目標達成定義：%s\n本次執行結果：%s\n目標是否已達成？證據不足回答 no。",
+		r.Outcome, result), false)
+}
+
+// --- Handoff execution (Deps.Handoff) ---
+
+const maxHandoffDepth = 3
+
+// handoff runs one turn as the target account (its persona/model),
+// initiator=handoff, depth+1. The result is returned verbatim, labeled
+// with the author account; failures return errors (never silent).
+func (s *Service) handoff(ctx context.Context, tc core.ToolContext, to, task, bounds, expected string, depth int) (string, error) {
+	if depth >= maxHandoffDepth {
+		return "", fmt.Errorf("handoff depth limit (%d) reached", maxHandoffDepth)
+	}
+	target, err := s.LoadAccount(to)
+	if err != nil {
+		// Allow addressing by account name as a convenience.
+		var id string
+		if qerr := s.Store.DB().QueryRow(`SELECT id FROM accounts WHERE name=?`, to).Scan(&id); qerr == nil {
+			target, err = s.LoadAccount(id)
+		}
+	}
+	if err != nil {
+		return "", fmt.Errorf("handoff target account %q not found", to)
+	}
+	if !target.Enabled {
+		return "", fmt.Errorf("handoff target account %q is disabled", to)
+	}
+	profile, err := s.LoadProfile(target.ModelProfileID)
+	if err != nil {
+		return "", fmt.Errorf("handoff target %q has no model profile: %w", to, err)
+	}
+	var taskText strings.Builder
+	taskText.WriteString("你收到其他帳號的委派任務。\n任務：" + task + "\n")
+	if strings.TrimSpace(bounds) != "" {
+		taskText.WriteString("邊界（不得超出）：" + bounds + "\n")
+	}
+	if strings.TrimSpace(expected) != "" {
+		taskText.WriteString("期望回覆格式：" + expected + "\n")
+	}
+	msg := core.IncomingMessage{
+		AccountID: target.ID, ChatID: tc.ChatID, ChatType: "private",
+		SenderName: "handoff:" + tc.AccountID, Text: taskText.String(), At: time.Now(),
+	}
+	// History: target's own approved memories as context data + task.
+	// Deliberately not the source chat history (no cross-account leak).
+	var history []*agent.Message
+	if mems := s.Memory.ApprovedFor(target.ID, tc.ChatID, "private"); len(mems) > 0 {
+		history = append(history, agent.UserMessage(memoryContextMessage(mems)))
+	}
+	history = append(history, agent.UserMessage(taskText.String()))
+	pol := chatPolicy{Found: true, Accepted: true}
+	text, err := s.runAgent(ctx, target, profile, msg, pol, runOptions{
+		initiator:       "handoff",
+		readOnly:        tc.ReadOnly, // proactive delegation stays read-only
+		fullAccess:      false,
+		suppressSend:    true,
+		skipLearning:    true,
+		handoffDepth:    depth + 1,
+		historyOverride: history,
+	})
+	if err != nil {
+		return "", fmt.Errorf("handoff to %s failed: %w", target.ID, err)
+	}
+	if strings.TrimSpace(text) == "" {
+		return "", fmt.Errorf("handoff target %s returned an empty result", target.ID)
+	}
+	s.Store.Audit(target.ID, "handoff", "message_bot",
+		fmt.Sprintf("from=%s task=%s", tc.AccountID, task), text, "")
+	return fmt.Sprintf("[作者帳號: %s (%s)]\n%s", target.Name, target.ID, text), nil
+}
+
+// --- Tool narrowing selector (Deps.ToolSelector) ---
+
+var coreToolNames = map[string]bool{
+	"search_tools": true, "call_tool": true, "skill_read": true, "ask_person": true,
+}
+
+// makeToolSelector builds the utility-model tool selector: the utility
+// model picks relevant tool names for the query; any failure falls
+// back to keyword scoring. Core discovery tools are always kept.
+func (s *Service) makeToolSelector(ctx context.Context, acct *Account) func(query string, catalog []tools.Spec) []string {
+	return func(query string, catalog []tools.Spec) []string {
+		names := s.selectToolsUtility(ctx, acct, query, catalog)
+		if len(names) == 0 {
+			names = keywordSelectTools(query, catalog, 12)
+		}
+		return withCoreTools(names, catalog)
+	}
+}
+
+func (s *Service) selectToolsUtility(ctx context.Context, acct *Account, query string, catalog []tools.Spec) []string {
+	var sb strings.Builder
+	for _, spec := range catalog {
+		fmt.Fprintf(&sb, "- %s: %s\n", spec.Name, spec.Desc)
+	}
+	out, err := s.generateUtility(ctx, acct,
+		"你是工具選擇器。依使用者需求從目錄挑最相關的工具（最多12個）。"+
+			"只輸出 JSON 陣列的工具名，例如 [\"bash\",\"file_read\"]。",
+		"需求："+query+"\n工具目錄：\n"+sb.String())
+	if err != nil {
+		return nil
+	}
+	start := strings.Index(out, "[")
+	end := strings.LastIndex(out, "]")
+	if start < 0 || end <= start {
+		return nil
+	}
+	var picked []string
+	if err := json.Unmarshal([]byte(out[start:end+1]), &picked); err != nil {
+		return nil
+	}
+	valid := map[string]bool{}
+	for _, spec := range catalog {
+		valid[spec.Name] = true
+	}
+	var names []string
+	for _, n := range picked {
+		if valid[n] && len(names) < 12 {
+			names = append(names, n)
+		}
+	}
+	return names
+}
+
+// keywordSelectTools scores catalog entries by token overlap with the
+// query (name hits weigh more than description hits).
+func keywordSelectTools(query string, catalog []tools.Spec, limit int) []string {
+	tokens := queryTokens(query)
+	type scored struct {
+		name  string
+		score int
+	}
+	var all []scored
+	for _, spec := range catalog {
+		score := 0
+		name := strings.ToLower(spec.Name)
+		desc := strings.ToLower(spec.Desc)
+		for _, tok := range tokens {
+			if strings.Contains(name, tok) {
+				score += 3
+			}
+			if strings.Contains(desc, tok) {
+				score++
+			}
+		}
+		if score > 0 {
+			all = append(all, scored{spec.Name, score})
+		}
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].score != all[j].score {
+			return all[i].score > all[j].score
+		}
+		return all[i].name < all[j].name
+	})
+	var names []string
+	for _, sc := range all {
+		if len(names) >= limit {
+			break
+		}
+		names = append(names, sc.name)
+	}
+	return names
+}
+
+func withCoreTools(names []string, catalog []tools.Spec) []string {
+	have := map[string]bool{}
+	for _, n := range names {
+		have[n] = true
+	}
+	for _, spec := range catalog {
+		if coreToolNames[spec.Name] && !have[spec.Name] {
+			names = append(names, spec.Name)
+		}
+	}
+	return names
+}

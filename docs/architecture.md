@@ -1,0 +1,80 @@
+# 架構定案（grill 共識，2026-12-20）
+
+狀態：v1 已實作並經審計缺口修復（2026-12-20）；TG 登入/錢包轉帳待真實帳號/資金實測。研究依據見 `research-architecture-draft.md`，決策紀錄見 `docs/adr/`。
+
+## 產品形狀
+- 單一操作者、固定一組後台帳密；後台只做設定，日常交互（指揮/審批/回報）全在 Telegram。
+- Agent 身分是專用 Telegram 真人帳號（MTProto，gotd/td），bio 標明 AI 助理；不做 Bot API、不冒充真人。
+- 多帳號架構、先做一個帳號；每帳號獨立 session/persona/模型/policy/記憶。
+- 單一 Go binary：React+Vite 前端 embed、SQLite 儲存、直接操作部署主機（一般使用者權限）。
+
+## 模組
+```
+cmd/server            入口：設定、主金鑰、啟動 supervisor/scheduler/http
+internal/adminapi     後台 REST API（固定帳密登入、設定 CRUD、audit/用量檢視）
+（帳號 supervisor 實作於 internal/telegram Manager + adminapi）
+internal/telegram     MTProto bridge（gotd/td）：登入 wizard、updates、歷史/搜尋、發送管線
+internal/pipeline     訊息管線：accepted-chat gate → per-chat queue → debounce →
+                      選擇性回覆判斷 → agent run → GrokBot 式多泡泡發送（typing/限速）
+internal/agent        Eino 隔離層：ModelFactory/AgentFactory/ToolRegistry/EventSink；
+                      ChatModelAgent ReAct、上下文壓縮、預算/迴圈 guard
+internal/tools        工具 gateway（扁平檔案）：權限檢查 → audit intent → 執行 → audit finish；
+                      TG/host/browser/cursor/mcp/memory/schedule/wallet 工具、敏感路徑封鎖、
+                      迴圈偵測、observation masking、search_tools 窄化、ask_person、message_bot
+internal/core         共用型別（Bridge/ToolContext/EventSink）
+internal/config       設定載入；internal/secrets 主金鑰加密
+internal/memory       短期歷史、摘要、SQLite 長期記憶（待審、來源追蹤）、FTS5；不用 RAG
+internal/scheduler    routines（行動）/proactivity（只通知）/heartbeat、work queue+lease
+internal/wallet       TRON（TronGrid 薄封裝+本地簽名、能量租借 provider 比價）/
+                      ETH（go-ethereum）；私鑰加密 at-rest，AI 不可見
+internal/store        SQLite schema/migrations、schema/migrations、audit intent/finish
+web/                  React+Vite+TS 後台，build 產物 go:embed
+```
+
+## 權限與審批
+- 後台設定 accepted chats（群組/私訊）；範圍內可指揮完整機器（自己人群組），逐聊天室開關、audit 記觸發者。
+- 只有付款要確認：確認卡發操作者本人帳號私訊，`approve <id>` 後 signer 才簽名；群組只能發起不能批准。
+- bash 風險分類：毀滅性指令直接擋下回報，其餘直接執行並記錄；sudo/主機變更逐次確認（I 定案）。
+- 工具執行前寫 audit intent、執行後更新結果，audit 記 initiator_kind
+  （person/routine/proactive/heartbeat/handoff/memory/deployment/unknown）。
+- 審批分級：approve <id> [once|chat|always]、deny；grant 落 DB、後台可檢視/撤銷。
+  Auto 代答不做（定案 Manual），此為與 OpenBot 的定案差異。
+- 檔案工具封鎖敏感路徑（data 目錄/主金鑰/DB/憑證/.env/私鑰類），操作者觸發亦封鎖。
+- 錢包 signer 為同 binary 子程序（tgagent signer），approval token 把關；
+  同 OS 使用者，屬程序邊界非權限邊界。
+
+## 行為（OpenBot 骨架＋GrokBot 發送）
+- 三層指令（全域＞帳號 persona＞聊天室規則），指令不能擴大權限。
+- 全部訊息都讀、選擇性回覆（utility 模型判斷回/不回/react），連續多則短泡泡、typing 節奏。
+- Routine 與 Proactivity 分家（15 分鐘下限、fatigue 自動關、錯過不重播、每帳號啟用上限 20、
+  事件/webhook 觸發、goal/outcome 型、自然語言建 routine 經驗證才寫入）；
+  proactive 嚴格唯讀；heartbeat 可行動（操作者自己的檢查清單）且 audit 標記。
+- 記憶待審生效（操作者明說「記住 X」直接生效）、來源追蹤、自動學習提案待審；
+  記憶以 context 資料層注入（非 system）。
+- Skills 漸進揭露（目錄+skill_read）、工具窄化（utility 挑選+search_tools/call_tool 延遲載入）。
+- 無人看守 run：迴圈偵測、每日 token 預算上限（超額暫停待確認）、stop-check nudge、
+  compaction thrash 保護、observation masking（長 tool result 可回讀）。
+- handoff：message_bot 型別化交接、grant、深度/次數硬上限、失敗出聲。
+- 三層指令長度上限與衝突裁決形式化（全域＞persona＞聊天室）。
+
+## 模型
+- BYOK 多廠商 Model Profile：OpenAI 相容、Anthropic、Gemini、Ollama（eino-ext）；
+  每帳號主模型＋utility 模型；key 加密存、後台不回顯。Eino pin 版本、自有介面隔離。
+
+## 錢包
+- TRON（TRX、USDT-TRC20）與 ETH（ETH、USDT/USDC-ERC20），多錢包標籤管理；
+  AI 只選錢包與建付款意圖，操作者確認後 signer 簽名廣播。
+- TRON 能量租借可插拔 provider 自動比價（TronSave 首選、CatFee 備援），
+  失敗降級燒 TRX 且不超批准手續費上限；廣播前查鏈上能量到帳。
+- 付款意圖狀態機落 SQLite、冪等、限額與地址簿。
+
+## 後台頁面（只做設定）
+登入、帳號列表、新增帳號 wizard（TG QR/驗證碼/2FA）、模型 profiles、人格/Skills 編輯、
+工具權限、accepted chats/policy、錢包管理（匯入/標籤/限額）、排程檢視、用量/日誌/audit 檢視。
+
+## 分階段
+- v1：一個帳號跑通——MTProto 登入/收發/歷史、選擇性回覆多泡泡、後台設定、
+  多模型、TG 核心工具、bash/檔案、瀏覽器、Cursor 派工、MCP、排程/記憶、錢包轉帳含能量租借。
+- v2：TG 長尾工具逐項對照 Teleton 清單勾銷（stories/folders/stickers/poll/quiz 等）、
+  多帳號同時運行、OpenBot 長尾行為（handoff 等）。
+- 排除：TON 整合、Bot API、RAG 向量庫、多租戶。

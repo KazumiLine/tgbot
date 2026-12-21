@@ -1,0 +1,199 @@
+export interface Account {
+  id: number;
+  name: string;
+  phone: string;
+  tg_user_id: number;
+  api_id: number;
+  status: string;
+  persona: string;
+  operator_user_id: number;
+  model_profile_id: number;
+  utility_profile_id: number;
+  enabled: boolean;
+  // 後端以 0/1 回傳；是否自動在 bio 標明 AI 助理（預設開）
+  auto_bio: boolean | number;
+  // 每日 token 預算，0 = 未設定/不限
+  daily_token_budget: number;
+  has_session: boolean;
+}
+
+export interface ApprovalGrant {
+  id: string;
+  account_id: string;
+  kind: string;
+  scope: string;
+  chat_id: number;
+  pattern: string;
+  created_at: string;
+}
+
+export interface Dialog {
+  chat_id: number;
+  chat_type: string;
+  title: string;
+  unread: number;
+  last_text: string;
+}
+
+export interface LoginState {
+  stage: 'idle' | 'waiting_qr' | 'waiting_code' | 'waiting_2fa' | 'done' | 'error';
+  qr_url: string;
+  phone: string;
+  error: string;
+  user_id: number;
+  username: string;
+  first_name: string;
+}
+
+export interface ModelProfile {
+  id: number;
+  name: string;
+  provider: 'openai' | 'anthropic' | 'gemini' | 'ollama';
+  base_url: string;
+  model: string;
+  has_key: boolean;
+  temperature: number;
+  max_tokens: number;
+}
+
+export interface Skill {
+  id: number;
+  account_id: number;
+  name: string;
+  summary: string;
+  content: string;
+  enabled: boolean;
+}
+
+export interface ChatPolicy {
+  id: number;
+  account_id: number;
+  chat_id: number;
+  chat_type: string;
+  title: string;
+  accepted: boolean;
+  full_access: boolean;
+  selective: boolean;
+  rules: string;
+}
+
+export interface ToolPermission {
+  tool_name: string;
+  description: string;
+  enabled: boolean;
+}
+
+export interface McpServer {
+  id: number;
+  account_id: number;
+  name: string;
+  transport: 'stdio' | 'http';
+  command: string;
+  args: string[] | string;
+  url: string;
+  enabled: boolean;
+}
+
+export interface Wallet {
+  id: number;
+  label: string;
+  chain: 'tron' | 'eth';
+  address: string;
+  limit_single: number | string;
+  limit_daily: number | string;
+}
+
+export interface Balance {
+  asset: string;
+  amount: number | string;
+}
+
+export interface AddressBookEntry {
+  id: number;
+  label: string;
+  chain: string;
+  address: string;
+}
+
+export interface PaymentIntent {
+  id: number;
+  wallet_label: string;
+  chain: string;
+  asset: string;
+  to_address: string;
+  amount: number | string;
+  status: string;
+  tx_hash: string;
+  created_at: string;
+}
+
+export interface Routine {
+  id: number;
+  account_id: number;
+  name: string;
+  kind: 'routine' | 'proactive' | 'heartbeat';
+  prompt: string;
+  chat_id: number;
+  interval_minutes: number;
+  enabled: boolean;
+  next_run_at: string;
+  last_status: string;
+  fail_count: number;
+}
+
+export interface AuditEntry {
+  id: number;
+  account_id: number;
+  initiator: string;
+  tool: string;
+  args: string;
+  result: string;
+  error: string;
+  created_at: string;
+}
+
+export interface UsageRow {
+  model: string;
+  calls: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+}
+
+export interface LogEntry {
+  level: string;
+  message: string;
+  created_at: string;
+}
+
+export interface Memory {
+  id: number;
+  scope: string;
+  content: string;
+  status: string;
+  created_at: string;
+}
+
+export interface Settings {
+  global_instructions: string;
+  web_search_url: string;
+  tron_grid_api_key_set: boolean;
+  cursor_api_key_set: boolean;
+  energy_provider: string;
+}
+
+export interface Dashboard {
+  accounts: Account[];
+  counts: {
+    accounts: number;
+    routines: number;
+    wallets: number;
+    pending_payments: number;
+    pending_memories: number;
+  };
+  usage_today: {
+    prompt_tokens: number;
+    completion_tokens: number;
+    calls: number;
+  };
+  recent_audit: AuditEntry[];
+}

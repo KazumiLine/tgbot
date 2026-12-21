@@ -1,0 +1,258 @@
+// Package agent isolates Eino behind our own interfaces (ADR-0003).
+package agent
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/cloudwego/eino-ext/components/model/claude"
+	"github.com/cloudwego/eino-ext/components/model/gemini"
+	"github.com/cloudwego/eino-ext/components/model/ollama"
+	"github.com/cloudwego/eino-ext/components/model/openai"
+	"github.com/cloudwego/eino/adk"
+	"github.com/cloudwego/eino/components/model"
+	"github.com/cloudwego/eino/components/tool"
+	"github.com/cloudwego/eino/compose"
+	"github.com/cloudwego/eino/schema"
+	"google.golang.org/genai"
+
+	"tgagent/internal/core"
+)
+
+// Message is the agent-layer conversation message type. It aliases the
+// Eino schema type so callers (pipeline) depend on this package's API
+// surface rather than Eino directly; swapping the underlying framework
+// only touches this package.
+type Message = schema.Message
+
+// Tool is one callable tool offered to a run.
+type Tool = tool.BaseTool
+
+// UserMessage / AssistantMessage / SystemMessage build history entries
+// without callers importing Eino.
+func UserMessage(content string) *Message { return schema.UserMessage(content) }
+func AssistantMessage(content string) *Message {
+	return schema.AssistantMessage(content, nil)
+}
+func SystemMessage(content string) *Message { return schema.SystemMessage(content) }
+
+// Agent is one configured agent instance (instruction + tools bound),
+// ready to execute turns. Created via AgentFactory.
+type Agent interface {
+	Run(ctx context.Context, accountID string, history []*Message) (*Result, error)
+}
+
+// AgentFactory builds Agent instances from a model profile. Runner is
+// the production implementation; tests may substitute a fake factory.
+type AgentFactory interface {
+	NewAgent(ctx context.Context, p Profile, instruction string, tools []Tool, maxIterations int) (Agent, error)
+}
+
+// ToolRegistry resolves the tool set for one run from the user's query
+// (tool narrowing lives behind this interface; the pipeline adapts the
+// tools package to it).
+type ToolRegistry interface {
+	ToolsForQuery(query string) []Tool
+}
+
+// Profile is a model provider configuration (API key already decrypted).
+type Profile struct {
+	ID          string
+	Name        string
+	Provider    string // openai | anthropic | gemini | ollama
+	BaseURL     string
+	Model       string
+	APIKey      string
+	Temperature float32
+	MaxTokens   int
+}
+
+// ModelFactory builds Eino chat models from profiles.
+type ModelFactory struct{}
+
+func (ModelFactory) Build(ctx context.Context, p Profile) (model.ToolCallingChatModel, error) {
+	temp := p.Temperature
+	maxTok := p.MaxTokens
+	if maxTok <= 0 {
+		maxTok = 4096
+	}
+	switch strings.ToLower(p.Provider) {
+	case "openai", "openai-compatible", "":
+		return openai.NewChatModel(ctx, &openai.ChatModelConfig{
+			APIKey: p.APIKey, BaseURL: p.BaseURL, Model: p.Model,
+			Temperature: &temp, MaxTokens: &maxTok, Timeout: 180 * time.Second,
+		})
+	case "anthropic", "claude":
+		cfg := &claude.Config{APIKey: p.APIKey, Model: p.Model, MaxTokens: maxTok, Temperature: &temp}
+		if p.BaseURL != "" {
+			cfg.BaseURL = &p.BaseURL
+		}
+		return claude.NewChatModel(ctx, cfg)
+	case "gemini", "google":
+		cc := &genai.ClientConfig{APIKey: p.APIKey, Backend: genai.BackendGeminiAPI}
+		if p.BaseURL != "" {
+			cc.HTTPOptions = genai.HTTPOptions{BaseURL: p.BaseURL, APIVersion: "v1beta"}
+		}
+		client, err := genai.NewClient(ctx, cc)
+		if err != nil {
+			return nil, err
+		}
+		mt := maxTok
+		return gemini.NewChatModel(ctx, &gemini.Config{
+			Client: client, Model: p.Model, Temperature: &temp, MaxTokens: &mt,
+		})
+	case "ollama":
+		base := p.BaseURL
+		if base == "" {
+			base = "http://localhost:11434"
+		}
+		return ollama.NewChatModel(ctx, &ollama.ChatModelConfig{
+			BaseURL: base, Model: p.Model, Timeout: 300 * time.Second,
+		})
+	default:
+		return nil, fmt.Errorf("unknown provider %q", p.Provider)
+	}
+}
+
+// Usage is token usage of one run.
+type Usage struct{ Prompt, Completion int }
+
+// Result of an agent run.
+type Result struct {
+	Text string
+	// ToolCalls counts tool invocations made during the run (used by
+	// the pipeline stop-check: a hand-back reply that used no tools
+	// gets pushed back on unattended runs).
+	ToolCalls int
+	Usage     Usage
+}
+
+// Runner executes one agent turn with tools. It implements AgentFactory.
+type Runner struct {
+	Factory ModelFactory
+	// OnUsage, if set, is called with the owning account, profile and
+	// usage after each run/generate, so usage_logs rows carry the
+	// correct account_id (daily budget accounting depends on it).
+	OnUsage func(accountID string, profile Profile, u Usage)
+	// Sink, if set, receives run lifecycle events (run_start,
+	// run_finish, run_error, generate_finish) for app_logs/observability.
+	Sink core.EventSink
+}
+
+func (r *Runner) emit(accountID, kind, detail string) {
+	if r.Sink != nil {
+		r.Sink.OnEvent(accountID, kind, detail)
+	}
+}
+
+var _ AgentFactory = (*Runner)(nil)
+
+// chatAgent is the Agent produced by Runner.NewAgent.
+type chatAgent struct {
+	runner  *Runner
+	profile Profile
+	adk     *adk.ChatModelAgent
+}
+
+func (a *chatAgent) Run(ctx context.Context, accountID string, history []*Message) (*Result, error) {
+	r := a.runner
+	r.emit(accountID, "run_start", fmt.Sprintf("model=%s history=%d", a.profile.Model, len(history)))
+	runner := adk.NewRunner(ctx, adk.RunnerConfig{Agent: a.adk, EnableStreaming: false})
+	iter := runner.Run(ctx, history)
+	var last string
+	var usage Usage
+	toolCalls := 0
+	for {
+		ev, ok := iter.Next()
+		if !ok {
+			break
+		}
+		if ev.Err != nil {
+			r.emit(accountID, "run_error", ev.Err.Error())
+			return nil, ev.Err
+		}
+		if ev.Output == nil || ev.Output.MessageOutput == nil {
+			continue
+		}
+		msg, err := ev.Output.MessageOutput.GetMessage()
+		if err != nil || msg == nil {
+			continue
+		}
+		if msg.ResponseMeta != nil && msg.ResponseMeta.Usage != nil {
+			usage.Prompt += msg.ResponseMeta.Usage.PromptTokens
+			usage.Completion += msg.ResponseMeta.Usage.CompletionTokens
+		}
+		if msg.Role == schema.Tool {
+			toolCalls++
+		}
+		if msg.Role == schema.Assistant && strings.TrimSpace(msg.Content) != "" {
+			last = msg.Content
+		}
+	}
+	if r.OnUsage != nil {
+		r.OnUsage(accountID, a.profile, usage)
+	}
+	r.emit(accountID, "run_finish", fmt.Sprintf("model=%s prompt_tokens=%d completion_tokens=%d tool_calls=%d",
+		a.profile.Model, usage.Prompt, usage.Completion, toolCalls))
+	return &Result{Text: last, ToolCalls: toolCalls, Usage: usage}, nil
+}
+
+// NewAgent builds a ChatModelAgent (ReAct) with the given tools.
+// maxIterations bounds the loop (budget/loop guard); ctx timeout bounds time.
+func (r *Runner) NewAgent(ctx context.Context, p Profile, instruction string,
+	tools []Tool, maxIterations int) (Agent, error) {
+	m, err := r.Factory.Build(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	if maxIterations <= 0 {
+		maxIterations = 25
+	}
+	ag, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
+		Name: "tgagent", Description: "Telegram agent",
+		Instruction: instruction, Model: m, MaxIterations: maxIterations,
+		ToolsConfig: adk.ToolsConfig{ToolsNodeConfig: compose.ToolsNodeConfig{Tools: tools}},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &chatAgent{runner: r, profile: p, adk: ag}, nil
+}
+
+// Run is NewAgent + Agent.Run in one call.
+func (r *Runner) Run(ctx context.Context, accountID string, p Profile, instruction string,
+	history []*Message, tools []Tool, maxIterations int) (*Result, error) {
+	ag, err := r.NewAgent(ctx, p, instruction, tools, maxIterations)
+	if err != nil {
+		r.emit(accountID, "run_error", err.Error())
+		return nil, err
+	}
+	return ag.Run(ctx, accountID, history)
+}
+
+// Generate is a plain utility-model call (selective reply, summaries,
+// learning proposals, condition checks). accountID attributes usage.
+func (r *Runner) Generate(ctx context.Context, accountID string, p Profile, system, user string) (string, error) {
+	m, err := r.Factory.Build(ctx, p)
+	if err != nil {
+		return "", err
+	}
+	msgs := []*Message{SystemMessage(system), UserMessage(user)}
+	out, err := m.Generate(ctx, msgs)
+	if err != nil {
+		r.emit(accountID, "generate_error", err.Error())
+		return "", err
+	}
+	var u Usage
+	if out.ResponseMeta != nil && out.ResponseMeta.Usage != nil {
+		u = Usage{out.ResponseMeta.Usage.PromptTokens, out.ResponseMeta.Usage.CompletionTokens}
+	}
+	if r.OnUsage != nil {
+		r.OnUsage(accountID, p, u)
+	}
+	r.emit(accountID, "generate_finish", fmt.Sprintf("model=%s prompt_tokens=%d completion_tokens=%d",
+		p.Model, u.Prompt, u.Completion))
+	return out.Content, nil
+}

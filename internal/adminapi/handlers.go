@@ -1,0 +1,908 @@
+package adminapi
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"tgagent/internal/secrets"
+	"tgagent/internal/store"
+	"tgagent/internal/tools"
+)
+
+func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
+	accounts, _ := queryMaps(s.Store.DB(),
+		`SELECT id,name,status,enabled,tg_user_id FROM accounts ORDER BY created_at`)
+	for _, a := range accounts {
+		if s.TG != nil {
+			if b, ok := s.TG.Bridge(fmt.Sprint(a["id"])); ok && b.Connected() {
+				a["status"] = "connected"
+			}
+		}
+	}
+	count := func(q string) int64 {
+		var n int64
+		_ = s.Store.DB().QueryRow(q).Scan(&n)
+		return n
+	}
+	var calls, pt, ct int64
+	_ = s.Store.DB().QueryRow(`SELECT COUNT(*),COALESCE(SUM(prompt_tokens),0),COALESCE(SUM(completion_tokens),0)
+		FROM usage_logs WHERE date(created_at)=date('now')`).Scan(&calls, &pt, &ct)
+	audit, _ := queryMaps(s.Store.DB(),
+		`SELECT id,account_id,initiator,tool,error,created_at FROM audit_logs ORDER BY id DESC LIMIT 20`)
+	writeJSON(w, 200, map[string]any{
+		"accounts": accounts,
+		"counts": map[string]any{
+			"accounts":         count(`SELECT COUNT(*) FROM accounts`),
+			"routines":         count(`SELECT COUNT(*) FROM routines WHERE enabled=1`),
+			"wallets":          count(`SELECT COUNT(*) FROM wallets`),
+			"pending_payments": count(`SELECT COUNT(*) FROM payment_intents WHERE status='proposed'`),
+			"pending_memories": count(`SELECT COUNT(*) FROM memories WHERE status='pending'`),
+		},
+		"usage_today":  map[string]any{"calls": calls, "prompt_tokens": pt, "completion_tokens": ct},
+		"recent_audit": audit,
+	})
+}
+
+// --- accounts ---
+
+type accountIn struct {
+	Name             string     `json:"name"`
+	Phone            string     `json:"phone"`
+	Persona          string     `json:"persona"`
+	OperatorUserID   int64      `json:"operator_user_id"`
+	ModelProfileID   flexString `json:"model_profile_id"`
+	UtilityProfileID flexString `json:"utility_profile_id"`
+	Enabled          *bool      `json:"enabled"`
+	// AutoBio: ensure the "AI 助理" bio marker on connect (default on).
+	AutoBio *bool `json:"auto_bio"`
+	// DailyTokenBudget: per-account daily token cap, 0 = unset/unlimited.
+	DailyTokenBudget *int64 `json:"daily_token_budget"`
+}
+
+func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) {
+	rows, err := queryMaps(s.Store.DB(), `SELECT id,name,phone,tg_user_id,api_id,status,persona,
+		operator_user_id,model_profile_id,utility_profile_id,enabled,
+		COALESCE(auto_bio,1) AS auto_bio,COALESCE(daily_token_budget,0) AS daily_token_budget,
+		(session_enc!='') AS has_session,created_at FROM accounts ORDER BY created_at`)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	for _, a := range rows {
+		if s.TG != nil {
+			if b, ok := s.TG.Bridge(fmt.Sprint(a["id"])); ok && b.Connected() {
+				a["status"] = "connected"
+			}
+		}
+	}
+	writeJSON(w, 200, rows)
+}
+
+func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) {
+	var in accountIn
+	if !readJSON(w, r, &in) {
+		return
+	}
+	if in.DailyTokenBudget != nil && *in.DailyTokenBudget < 0 {
+		writeJSON(w, 400, map[string]any{"error": "daily_token_budget must be >= 0"})
+		return
+	}
+	id := secrets.NewID()
+	now := store.Now()
+	_, err := s.Store.DB().Exec(`INSERT INTO accounts(id,name,phone,persona,operator_user_id,
+		model_profile_id,utility_profile_id,enabled,auto_bio,daily_token_budget,created_at,updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+		id, in.Name, in.Phone, in.Persona, in.OperatorUserID, string(in.ModelProfileID), string(in.UtilityProfileID),
+		boolInt(in.Enabled, 1), boolInt(in.AutoBio, 1), int64Or(in.DailyTokenBudget, 0), now, now)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"id": id})
+}
+
+func (s *Server) updateAccount(w http.ResponseWriter, r *http.Request) {
+	var in accountIn
+	if !readJSON(w, r, &in) {
+		return
+	}
+	if in.DailyTokenBudget != nil && *in.DailyTokenBudget < 0 {
+		writeJSON(w, 400, map[string]any{"error": "daily_token_budget must be >= 0"})
+		return
+	}
+	// auto_bio / daily_token_budget only change when the field is sent,
+	// so older clients cannot silently reset them.
+	_, err := s.Store.DB().Exec(`UPDATE accounts SET name=?,phone=?,persona=?,operator_user_id=?,
+		model_profile_id=?,utility_profile_id=?,enabled=?,
+		auto_bio=CASE WHEN ? IS NULL THEN auto_bio ELSE ? END,
+		daily_token_budget=CASE WHEN ? IS NULL THEN daily_token_budget ELSE ? END,
+		updated_at=? WHERE id=?`,
+		in.Name, in.Phone, in.Persona, in.OperatorUserID, string(in.ModelProfileID), string(in.UtilityProfileID),
+		boolInt(in.Enabled, 1),
+		boolPtrInt(in.AutoBio), boolPtrInt(in.AutoBio),
+		in.DailyTokenBudget, in.DailyTokenBudget,
+		store.Now(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) deleteAccount(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if s.TG != nil {
+		s.TG.Stop(id)
+	}
+	_, err := s.Store.DB().Exec(`DELETE FROM accounts WHERE id=?`, id)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// StartAccount connects an account from stored session (also used at boot).
+func (s *Server) StartAccount(ctx context.Context, id string) error {
+	if s.TG == nil {
+		return fmt.Errorf("telegram manager unavailable")
+	}
+	var apiID int
+	var apiHashEnc, sessionEnc string
+	var operatorID int64
+	err := s.Store.DB().QueryRow(`SELECT api_id,api_hash_enc,session_enc,operator_user_id FROM accounts WHERE id=?`, id).
+		Scan(&apiID, &apiHashEnc, &sessionEnc, &operatorID)
+	if err != nil {
+		return err
+	}
+	if sessionEnc == "" {
+		return fmt.Errorf("account has no telegram session; login first")
+	}
+	apiHash, _ := s.Secrets.DecryptString(apiHashEnc)
+	session, err := s.Secrets.DecryptBytes(sessionEnc)
+	if err != nil {
+		return err
+	}
+	if err := s.TG.Start(ctx, TGConfig{AccountID: id, APIID: apiID, APIHash: apiHash,
+		Session: session, OperatorUserID: operatorID}); err != nil {
+		return err
+	}
+	_, _ = s.Store.DB().Exec(`UPDATE accounts SET status='connected',updated_at=? WHERE id=?`, store.Now(), id)
+	return nil
+}
+
+func (s *Server) startAccount(w http.ResponseWriter, r *http.Request) {
+	if err := s.StartAccount(context.Background(), r.PathValue("id")); err != nil {
+		writeJSON(w, 400, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) stopAccount(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if s.TG != nil {
+		s.TG.Stop(id)
+	}
+	_, _ = s.Store.DB().Exec(`UPDATE accounts SET status='stopped',updated_at=? WHERE id=?`, store.Now(), id)
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) dialogs(w http.ResponseWriter, r *http.Request) {
+	if s.TG == nil {
+		writeJSON(w, 400, map[string]any{"error": "telegram unavailable"})
+		return
+	}
+	b, ok := s.TG.Bridge(r.PathValue("id"))
+	if !ok || !b.Connected() {
+		writeJSON(w, 400, map[string]any{"error": "account not connected"})
+		return
+	}
+	ds, err := b.Dialogs(r.Context(), 100)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, ds)
+}
+
+// --- telegram login wizard ---
+
+type loginIn struct {
+	APIID    int    `json:"api_id"`
+	APIHash  string `json:"api_hash"`
+	Phone    string `json:"phone"`
+	Code     string `json:"code"`
+	Password string `json:"password"`
+}
+
+func (s *Server) saveAPICreds(id string, in loginIn) (int, string, error) {
+	var apiID int
+	var hashEnc string
+	_ = s.Store.DB().QueryRow(`SELECT api_id,api_hash_enc FROM accounts WHERE id=?`, id).Scan(&apiID, &hashEnc)
+	if in.APIID != 0 {
+		apiID = in.APIID
+	}
+	apiHash := in.APIHash
+	if apiHash == "" && hashEnc != "" {
+		apiHash, _ = s.Secrets.DecryptString(hashEnc)
+	}
+	if apiID == 0 || apiHash == "" {
+		return 0, "", fmt.Errorf("api_id/api_hash required (from my.telegram.org)")
+	}
+	enc, err := s.Secrets.EncryptString(apiHash)
+	if err != nil {
+		return 0, "", err
+	}
+	_, err = s.Store.DB().Exec(`UPDATE accounts SET api_id=?,api_hash_enc=?,phone=CASE WHEN ?!='' THEN ? ELSE phone END,updated_at=? WHERE id=?`,
+		apiID, enc, in.Phone, in.Phone, store.Now(), id)
+	return apiID, apiHash, err
+}
+
+func (s *Server) loginQR(w http.ResponseWriter, r *http.Request) {
+	var in loginIn
+	if !readJSON(w, r, &in) {
+		return
+	}
+	id := r.PathValue("id")
+	apiID, apiHash, err := s.saveAPICreds(id, in)
+	if err != nil {
+		writeJSON(w, 400, map[string]any{"error": err.Error()})
+		return
+	}
+	if err := s.TG.LoginQR(context.Background(), id, apiID, apiHash); err != nil {
+		writeJSON(w, 400, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, s.TG.LoginState(id))
+}
+
+func (s *Server) loginPhone(w http.ResponseWriter, r *http.Request) {
+	var in loginIn
+	if !readJSON(w, r, &in) {
+		return
+	}
+	id := r.PathValue("id")
+	apiID, apiHash, err := s.saveAPICreds(id, in)
+	if err != nil {
+		writeJSON(w, 400, map[string]any{"error": err.Error()})
+		return
+	}
+	if err := s.TG.LoginPhone(context.Background(), id, apiID, apiHash, in.Phone); err != nil {
+		writeJSON(w, 400, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, s.TG.LoginState(id))
+}
+
+func (s *Server) loginCode(w http.ResponseWriter, r *http.Request) {
+	var in loginIn
+	if !readJSON(w, r, &in) {
+		return
+	}
+	id := r.PathValue("id")
+	if err := s.TG.LoginCode(context.Background(), id, in.Code); err != nil {
+		writeJSON(w, 400, map[string]any{"error": err.Error()})
+		return
+	}
+	s.afterLogin(id)
+	writeJSON(w, 200, s.TG.LoginState(id))
+}
+
+func (s *Server) login2FA(w http.ResponseWriter, r *http.Request) {
+	var in loginIn
+	if !readJSON(w, r, &in) {
+		return
+	}
+	id := r.PathValue("id")
+	if err := s.TG.Login2FA(context.Background(), id, in.Password); err != nil {
+		writeJSON(w, 400, map[string]any{"error": err.Error()})
+		return
+	}
+	s.afterLogin(id)
+	writeJSON(w, 200, s.TG.LoginState(id))
+}
+
+func (s *Server) loginState(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	st := s.TG.LoginState(id)
+	if st.Stage == "done" {
+		s.afterLogin(id)
+	}
+	writeJSON(w, 200, st)
+}
+
+func (s *Server) afterLogin(id string) {
+	st := s.TG.LoginState(id)
+	if st.UserID != 0 {
+		_, _ = s.Store.DB().Exec(`UPDATE accounts SET tg_user_id=?,status='connected',updated_at=? WHERE id=?`,
+			st.UserID, store.Now(), id)
+	}
+	// The wizard bridge has OperatorUserID=0; restart once from the saved
+	// session so operator detection works. Guard against loginState polling.
+	s.mu.Lock()
+	if s.restarted == nil {
+		s.restarted = map[string]int64{}
+	}
+	already := s.restarted[id] == st.UserID && st.UserID != 0
+	if st.UserID != 0 {
+		s.restarted[id] = st.UserID
+	}
+	s.mu.Unlock()
+	if st.Stage == "done" && !already {
+		go func() {
+			// Session is saved via saveSession callback during login;
+			// give it a moment, then restart with operator id.
+			time.Sleep(500 * time.Millisecond)
+			if err := s.StartAccount(context.Background(), id); err != nil {
+				s.Store.Log("warn", "restart after login: "+err.Error())
+			}
+		}()
+	}
+}
+
+// --- model profiles ---
+
+type profileIn struct {
+	Name        string  `json:"name"`
+	Provider    string  `json:"provider"`
+	BaseURL     string  `json:"base_url"`
+	Model       string  `json:"model"`
+	APIKey      string  `json:"api_key"`
+	Temperature float64 `json:"temperature"`
+	MaxTokens   int     `json:"max_tokens"`
+}
+
+func (s *Server) listProfiles(w http.ResponseWriter, r *http.Request) {
+	rows, err := queryMaps(s.Store.DB(), `SELECT id,name,provider,base_url,model,
+		(api_key_enc!='') AS has_key,temperature,max_tokens,created_at FROM model_profiles ORDER BY created_at`)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, rows)
+}
+
+func (s *Server) createProfile(w http.ResponseWriter, r *http.Request) {
+	var in profileIn
+	if !readJSON(w, r, &in) {
+		return
+	}
+	enc, _ := s.Secrets.EncryptString(in.APIKey)
+	id := secrets.NewID()
+	_, err := s.Store.DB().Exec(`INSERT INTO model_profiles(id,name,provider,base_url,model,api_key_enc,temperature,max_tokens,created_at)
+		VALUES(?,?,?,?,?,?,?,?,?)`, id, in.Name, in.Provider, in.BaseURL, in.Model, enc, in.Temperature, in.MaxTokens, store.Now())
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"id": id})
+}
+
+func (s *Server) updateProfile(w http.ResponseWriter, r *http.Request) {
+	var in profileIn
+	if !readJSON(w, r, &in) {
+		return
+	}
+	id := r.PathValue("id")
+	if in.APIKey != "" {
+		enc, _ := s.Secrets.EncryptString(in.APIKey)
+		_, err := s.Store.DB().Exec(`UPDATE model_profiles SET name=?,provider=?,base_url=?,model=?,api_key_enc=?,temperature=?,max_tokens=? WHERE id=?`,
+			in.Name, in.Provider, in.BaseURL, in.Model, enc, in.Temperature, in.MaxTokens, id)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+	} else {
+		_, err := s.Store.DB().Exec(`UPDATE model_profiles SET name=?,provider=?,base_url=?,model=?,temperature=?,max_tokens=? WHERE id=?`,
+			in.Name, in.Provider, in.BaseURL, in.Model, in.Temperature, in.MaxTokens, id)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) deleteProfile(w http.ResponseWriter, r *http.Request) {
+	_, err := s.Store.DB().Exec(`DELETE FROM model_profiles WHERE id=?`, r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// --- generic CRUD helpers for simple tables ---
+
+func (s *Server) listByAccount(w http.ResponseWriter, r *http.Request, table, cols string) {
+	rows, err := queryMaps(s.Store.DB(),
+		fmt.Sprintf(`SELECT %s FROM %s WHERE account_id=? ORDER BY created_at`, cols, table),
+		r.URL.Query().Get("account_id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, rows)
+}
+
+func (s *Server) deleteRow(w http.ResponseWriter, r *http.Request, table string) {
+	_, err := s.Store.DB().Exec(fmt.Sprintf(`DELETE FROM %s WHERE id=?`, table), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// skills
+type skillIn struct {
+	AccountID string `json:"account_id"`
+	Name      string `json:"name"`
+	Summary   string `json:"summary"`
+	Content   string `json:"content"`
+	Enabled   *bool  `json:"enabled"`
+}
+
+// flexString accepts JSON string or number.
+type flexString string
+
+func (f *flexString) UnmarshalJSON(b []byte) error {
+	var s string
+	if json.Unmarshal(b, &s) == nil {
+		*f = flexString(s)
+		return nil
+	}
+	var n json.Number
+	if err := json.Unmarshal(b, &n); err != nil {
+		return err
+	}
+	if n.String() == "0" {
+		*f = ""
+		return nil
+	}
+	*f = flexString(n.String())
+	return nil
+}
+
+// flexArgs accepts string or string array (joined by space).
+type flexArgs string
+
+func (f *flexArgs) UnmarshalJSON(b []byte) error {
+	var arr []string
+	if json.Unmarshal(b, &arr) == nil {
+		*f = flexArgs(strings.Join(arr, " "))
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return err
+	}
+	*f = flexArgs(s)
+	return nil
+}
+
+func boolInt(b *bool, def int) int {
+	if b == nil {
+		return def
+	}
+	if *b {
+		return 1
+	}
+	return 0
+}
+
+// boolPtrInt returns nil for nil (SQL NULL) so CASE WHEN ? IS NULL works.
+func boolPtrInt(b *bool) any {
+	if b == nil {
+		return nil
+	}
+	if *b {
+		return 1
+	}
+	return 0
+}
+
+func int64Or(v *int64, def int64) int64 {
+	if v == nil {
+		return def
+	}
+	return *v
+}
+
+func (s *Server) listSkills(w http.ResponseWriter, r *http.Request) {
+	s.listByAccount(w, r, "skills", "id,account_id,name,summary,content,enabled,created_at")
+}
+func (s *Server) createSkill(w http.ResponseWriter, r *http.Request) {
+	var in skillIn
+	if !readJSON(w, r, &in) {
+		return
+	}
+	id := secrets.NewID()
+	_, err := s.Store.DB().Exec(`INSERT INTO skills(id,account_id,name,summary,content,enabled,created_at) VALUES(?,?,?,?,?,?,?)`,
+		id, in.AccountID, in.Name, in.Summary, in.Content, boolInt(in.Enabled, 1), store.Now())
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"id": id})
+}
+func (s *Server) updateSkill(w http.ResponseWriter, r *http.Request) {
+	var in skillIn
+	if !readJSON(w, r, &in) {
+		return
+	}
+	_, err := s.Store.DB().Exec(`UPDATE skills SET name=?,summary=?,content=?,enabled=? WHERE id=?`,
+		in.Name, in.Summary, in.Content, boolInt(in.Enabled, 1), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+func (s *Server) deleteSkill(w http.ResponseWriter, r *http.Request) { s.deleteRow(w, r, "skills") }
+
+// chat policies
+type policyIn struct {
+	AccountID  string `json:"account_id"`
+	ChatID     int64  `json:"chat_id"`
+	ChatType   string `json:"chat_type"`
+	Title      string `json:"title"`
+	Accepted   *bool  `json:"accepted"`
+	FullAccess *bool  `json:"full_access"`
+	Selective  *bool  `json:"selective"`
+	Rules      string `json:"rules"`
+}
+
+func (s *Server) listPolicies(w http.ResponseWriter, r *http.Request) {
+	s.listByAccount(w, r, "chat_policies",
+		"id,account_id,chat_id,chat_type,title,accepted,full_access,selective,rules,created_at")
+}
+func (s *Server) createPolicy(w http.ResponseWriter, r *http.Request) {
+	var in policyIn
+	if !readJSON(w, r, &in) {
+		return
+	}
+	id := secrets.NewID()
+	_, err := s.Store.DB().Exec(`INSERT INTO chat_policies(id,account_id,chat_id,chat_type,title,accepted,full_access,selective,rules,created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(account_id,chat_id) DO UPDATE SET
+		chat_type=excluded.chat_type,title=excluded.title,accepted=excluded.accepted,
+		full_access=excluded.full_access,selective=excluded.selective,rules=excluded.rules`,
+		id, in.AccountID, in.ChatID, in.ChatType, in.Title, boolInt(in.Accepted, 1),
+		boolInt(in.FullAccess, 0), boolInt(in.Selective, 1), in.Rules, store.Now())
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"id": id})
+}
+func (s *Server) updatePolicy(w http.ResponseWriter, r *http.Request) {
+	var in policyIn
+	if !readJSON(w, r, &in) {
+		return
+	}
+	_, err := s.Store.DB().Exec(`UPDATE chat_policies SET chat_type=?,title=?,accepted=?,full_access=?,selective=?,rules=? WHERE id=?`,
+		in.ChatType, in.Title, boolInt(in.Accepted, 1), boolInt(in.FullAccess, 0),
+		boolInt(in.Selective, 1), in.Rules, r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+func (s *Server) deletePolicy(w http.ResponseWriter, r *http.Request) {
+	s.deleteRow(w, r, "chat_policies")
+}
+
+// tool permissions
+func (s *Server) getToolPerms(w http.ResponseWriter, r *http.Request) {
+	accountID := r.URL.Query().Get("account_id")
+	disabled := map[string]bool{}
+	rows, _ := s.Store.DB().Query(`SELECT tool_name,enabled FROM tool_permissions WHERE account_id=?`, accountID)
+	if rows != nil {
+		defer rows.Close()
+		for rows.Next() {
+			var name string
+			var en int
+			if rows.Scan(&name, &en) == nil && en == 0 {
+				disabled[name] = true
+			}
+		}
+	}
+	type perm struct {
+		ToolName    string `json:"tool_name"`
+		Description string `json:"description"`
+		Category    string `json:"category"`
+		Enabled     bool   `json:"enabled"`
+	}
+	out := []perm{}
+	for _, spec := range tools.Catalog() {
+		out = append(out, perm{spec.Name, spec.Desc, spec.Category, !disabled[spec.Name]})
+	}
+	writeJSON(w, 200, out)
+}
+
+func (s *Server) putToolPerms(w http.ResponseWriter, r *http.Request) {
+	accountID := r.URL.Query().Get("account_id")
+	var in []struct {
+		ToolName string `json:"tool_name"`
+		Enabled  bool   `json:"enabled"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	for _, p := range in {
+		en := 0
+		if p.Enabled {
+			en = 1
+		}
+		_, err := s.Store.DB().Exec(`INSERT INTO tool_permissions(account_id,tool_name,enabled) VALUES(?,?,?)
+			ON CONFLICT(account_id,tool_name) DO UPDATE SET enabled=excluded.enabled`, accountID, p.ToolName, en)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// MCP servers
+type mcpIn struct {
+	AccountID string   `json:"account_id"`
+	Name      string   `json:"name"`
+	Transport string   `json:"transport"`
+	Command   string   `json:"command"`
+	Args      flexArgs `json:"args"`
+	URL       string   `json:"url"`
+	Enabled   *bool    `json:"enabled"`
+}
+
+func (s *Server) listMCP(w http.ResponseWriter, r *http.Request) {
+	s.listByAccount(w, r, "mcp_servers", "id,account_id,name,transport,command,args,url,enabled,created_at")
+}
+func (s *Server) createMCP(w http.ResponseWriter, r *http.Request) {
+	var in mcpIn
+	if !readJSON(w, r, &in) {
+		return
+	}
+	id := secrets.NewID()
+	_, err := s.Store.DB().Exec(`INSERT INTO mcp_servers(id,account_id,name,transport,command,args,url,enabled,created_at)
+		VALUES(?,?,?,?,?,?,?,?,?)`, id, in.AccountID, in.Name, in.Transport, in.Command, string(in.Args), in.URL,
+		boolInt(in.Enabled, 1), store.Now())
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"id": id})
+}
+func (s *Server) updateMCP(w http.ResponseWriter, r *http.Request) {
+	var in mcpIn
+	if !readJSON(w, r, &in) {
+		return
+	}
+	_, err := s.Store.DB().Exec(`UPDATE mcp_servers SET name=?,transport=?,command=?,args=?,url=?,enabled=? WHERE id=?`,
+		in.Name, in.Transport, in.Command, string(in.Args), in.URL, boolInt(in.Enabled, 1), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+func (s *Server) deleteMCP(w http.ResponseWriter, r *http.Request) { s.deleteRow(w, r, "mcp_servers") }
+
+// wallets
+func (s *Server) listWallets(w http.ResponseWriter, r *http.Request) {
+	if s.Wallet == nil {
+		writeJSON(w, 200, []any{})
+		return
+	}
+	ws, err := s.Wallet.ListWallets()
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, ws)
+}
+
+func (s *Server) createWallet(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Label       string     `json:"label"`
+		Chain       string     `json:"chain"`
+		PrivateKey  string     `json:"private_key"`
+		LimitSingle flexString `json:"limit_single"`
+		LimitDaily  flexString `json:"limit_daily"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	wal, err := s.Wallet.CreateWallet(in.Label, in.Chain, in.PrivateKey, string(in.LimitSingle), string(in.LimitDaily))
+	if err != nil {
+		writeJSON(w, 400, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, wal)
+}
+
+func (s *Server) deleteWallet(w http.ResponseWriter, r *http.Request) {
+	if err := s.Wallet.DeleteWallet(r.PathValue("id")); err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) walletBalances(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	bs, err := s.Wallet.Balances(ctx, r.PathValue("id"))
+	if err != nil {
+		writeJSON(w, 400, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, bs)
+}
+
+func (s *Server) listAddressBook(w http.ResponseWriter, r *http.Request) {
+	rows, err := queryMaps(s.Store.DB(), `SELECT id,label,chain,address,created_at FROM address_book ORDER BY created_at`)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, rows)
+}
+func (s *Server) createAddressBook(w http.ResponseWriter, r *http.Request) {
+	var in struct{ Label, Chain, Address string }
+	if !readJSON(w, r, &in) {
+		return
+	}
+	id := secrets.NewID()
+	_, err := s.Store.DB().Exec(`INSERT INTO address_book(id,label,chain,address,created_at) VALUES(?,?,?,?,?)`,
+		id, in.Label, in.Chain, in.Address, store.Now())
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"id": id})
+}
+func (s *Server) deleteAddressBook(w http.ResponseWriter, r *http.Request) {
+	s.deleteRow(w, r, "address_book")
+}
+
+func (s *Server) listIntents(w http.ResponseWriter, r *http.Request) {
+	if s.Wallet == nil {
+		writeJSON(w, 200, []any{})
+		return
+	}
+	intents, err := s.Wallet.ListIntents(limitParam(r, 100))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, intents)
+}
+
+// routines are read-only in the admin backend (see api.go): schedules
+// are created/edited/deleted through Telegram tools/commands.
+func (s *Server) listRoutines(w http.ResponseWriter, r *http.Request) {
+	rs, err := s.Scheduler.List(r.URL.Query().Get("account_id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if rs == nil {
+		writeJSON(w, 200, []any{})
+		return
+	}
+	writeJSON(w, 200, rs)
+}
+
+// approval grants: standing approvals created through the Telegram
+// approval flow. The backend can inspect and revoke them; it cannot
+// create them.
+func (s *Server) listApprovalGrants(w http.ResponseWriter, r *http.Request) {
+	rows, err := queryMaps(s.Store.DB(),
+		`SELECT id,account_id,kind,scope,chat_id,pattern,created_at
+		 FROM approval_grants ORDER BY created_at DESC, id DESC LIMIT ?`,
+		limitParam(r, 200))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, rows)
+}
+
+func (s *Server) deleteApprovalGrant(w http.ResponseWriter, r *http.Request) {
+	res, err := s.Store.DB().Exec(`DELETE FROM approval_grants WHERE id=?`, r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		writeJSON(w, 404, map[string]any{"error": "approval grant not found"})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// observability
+func (s *Server) audit(w http.ResponseWriter, r *http.Request) {
+	rows, err := queryMaps(s.Store.DB(), `SELECT id,account_id,initiator,tool,args,result,error,created_at
+		FROM audit_logs ORDER BY id DESC LIMIT ?`, limitParam(r, 100))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, rows)
+}
+func (s *Server) usage(w http.ResponseWriter, r *http.Request) {
+	rows, err := queryMaps(s.Store.DB(), `SELECT model,COUNT(*) AS calls,
+		SUM(prompt_tokens) AS prompt_tokens,SUM(completion_tokens) AS completion_tokens
+		FROM usage_logs GROUP BY model ORDER BY calls DESC`)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, rows)
+}
+func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
+	rows, err := queryMaps(s.Store.DB(), `SELECT id,level,message,created_at FROM app_logs ORDER BY id DESC LIMIT ?`,
+		limitParam(r, 100))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, rows)
+}
+func (s *Server) listMemories(w http.ResponseWriter, r *http.Request) {
+	ms, err := s.Memory.List(r.URL.Query().Get("account_id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if ms == nil {
+		writeJSON(w, 200, []any{})
+		return
+	}
+	writeJSON(w, 200, ms)
+}
+
+// settings
+func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, map[string]any{
+		"global_instructions":   s.Store.GetSetting("global_instructions"),
+		"web_search_url":        s.Store.GetSetting("web_search_url"),
+		"energy_provider":       s.Store.GetSetting("energy_provider"),
+		"eth_rpc_url":           s.Store.GetSetting("eth_rpc_url"),
+		"tron_grid_api_key_set": s.Store.GetSetting("tron_grid_api_key_enc") != "",
+		"cursor_api_key_set":    s.Store.GetSetting("cursor_api_key_enc") != "",
+		"tronsave_api_key_set":  s.Store.GetSetting("tronsave_api_key_enc") != "",
+		"catfee_api_key_set":    s.Store.GetSetting("catfee_api_key_enc") != "",
+	})
+}
+
+func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
+	var in map[string]string
+	if !readJSON(w, r, &in) {
+		return
+	}
+	for _, k := range []string{"global_instructions", "web_search_url", "energy_provider", "eth_rpc_url"} {
+		if v, ok := in[k]; ok {
+			_ = s.Store.SetSetting(k, v)
+		}
+	}
+	for _, k := range []string{"tron_grid_api_key", "cursor_api_key", "tronsave_api_key", "catfee_api_key", "catfee_secret"} {
+		if v := strings.TrimSpace(in[k]); v != "" {
+			enc, err := s.Secrets.EncryptString(v)
+			if err != nil {
+				writeErr(w, err)
+				return
+			}
+			_ = s.Store.SetSetting(k+"_enc", enc)
+		}
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
