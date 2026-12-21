@@ -14,16 +14,18 @@ type IncomingMessage struct {
 	ChatTitle  string
 	SenderID   int64
 	SenderName string
-	Text       string
-	MsgID      int
-	ReplyToID  int
-	ReplyQuote string
-	Mentioned  bool
-	Mentions   string
-	MediaPath  string
-	MediaMIME  string
-	IsOperator bool
-	At         time.Time
+	// SenderUsername is the sender's @username without "@" (may be empty).
+	SenderUsername string
+	Text           string
+	MsgID          int
+	ReplyToID      int
+	ReplyQuote     string
+	Mentioned      bool
+	Mentions       string
+	MediaPath      string
+	MediaMIME      string
+	IsOperator     bool
+	At             time.Time
 }
 
 // Dialog is a chat summary for admin/policy selection.

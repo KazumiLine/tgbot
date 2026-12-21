@@ -554,6 +554,7 @@ func TestReadOnlyMarkingAndGate(t *testing.T) {
 		"wallet_list": true, "wallet_balances": true, "schedule_list": true,
 		"wallet_connect_status": true, "wallet_connect_list": true,
 		"tool_result_read": true,
+		"person_get": true, "person_list": true,
 	}
 	for _, s := range Catalog() {
 		if s.ReadOnly != wantRO[s.Name] {

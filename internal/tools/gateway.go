@@ -155,6 +155,7 @@ func Catalog() []Spec {
 	all = append(all, cursorSpecs()...)
 	all = append(all, webSpecs()...)
 	all = append(all, memorySpecs()...)
+	all = append(all, peopleSpecs()...)
 	all = append(all, scheduleSpecs()...)
 	all = append(all, walletSpecs()...)
 	all = append(all, metaSpecs()...)

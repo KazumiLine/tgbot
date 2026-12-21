@@ -129,6 +129,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/logs", s.auth(s.logs))
 	// Memories are read-only here: approve/reject happens in Telegram.
 	mux.HandleFunc("GET /api/memories", s.auth(s.listMemories))
+	mux.HandleFunc("GET /api/people", s.auth(s.listPeople))
+	mux.HandleFunc("POST /api/people", s.auth(s.createPerson))
+	mux.HandleFunc("PUT /api/people/{account_id}/{tg_user_id}", s.auth(s.updatePerson))
+	mux.HandleFunc("DELETE /api/people/{account_id}/{tg_user_id}", s.auth(s.deletePerson))
 	mux.HandleFunc("POST /api/memories/{id}/approve", s.auth(readOnly("memory review is done in Telegram; the admin backend is read-only")))
 	mux.HandleFunc("POST /api/memories/{id}/reject", s.auth(readOnly("memory review is done in Telegram; the admin backend is read-only")))
 	mux.HandleFunc("GET /api/settings", s.auth(s.getSettings))

@@ -180,6 +180,11 @@ func (s *Service) OnMessage(msg core.IncomingMessage) {
 	}
 	_ = s.Memory.RecordWithMeta(msg.AccountID, msg.ChatID, msg.ChatType, msg.SenderID, msg.SenderName,
 		"user", msg.Text, msg.MsgID, msg.ReplyToID, msg.ReplyQuote, msg.MediaPath, msg.MediaMIME)
+	// Per-person identity memory: remember who was seen (never
+	// overwrites operator-curated role/trust/notes).
+	if s.Memory != nil && msg.SenderID > 0 {
+		_ = s.Memory.TouchPersonSeen(msg.AccountID, msg.SenderID, msg.SenderName, msg.SenderUsername)
+	}
 
 	// Operator explicitly saying 「記住 X」: approved memory, no review.
 	if msg.IsOperator && s.handleRemember(msg) {
@@ -644,6 +649,9 @@ func (s *Service) buildHistoryCtx(ctx context.Context, acct *Account, msg core.I
 	}
 	if mems := s.Memory.ApprovedFor(acct.ID, msg.ChatID, msg.ChatType); len(mems) > 0 {
 		out = append(out, agent.UserMessage(memoryContextMessage(mems)))
+	}
+	if pc := s.personContext(acct, msg); pc != "" {
+		out = append(out, agent.UserMessage(pc))
 	}
 	entries, _ := s.Memory.Recent(acct.ID, msg.ChatID, 40)
 	// Only inline base64 images for the last 3 media-bearing messages to keep context compact.

@@ -16,6 +16,7 @@ type Service struct{ st *store.Store }
 func New(st *store.Store) *Service {
 	s := &Service{st: st}
 	s.migrate()
+	s.migratePeople()
 	return s
 }
 
