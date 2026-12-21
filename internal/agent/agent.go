@@ -38,6 +38,30 @@ func AssistantMessage(content string) *Message {
 }
 func SystemMessage(content string) *Message { return schema.SystemMessage(content) }
 
+// UserImageMessage builds a multimodal user message carrying text and a base64-encoded image.
+func UserImageMessage(text, base64Data, mimeType string) *Message {
+	if base64Data == "" || mimeType == "" {
+		return schema.UserMessage(text)
+	}
+	b64 := base64Data
+	return &schema.Message{
+		Role: schema.User,
+		UserInputMultiContent: []schema.MessageInputPart{
+			{Type: schema.ChatMessagePartTypeText, Text: text},
+			{
+				Type: schema.ChatMessagePartTypeImageURL,
+				Image: &schema.MessageInputImage{
+					MessagePartCommon: schema.MessagePartCommon{
+						Base64Data: &b64,
+						MIMEType:   mimeType,
+					},
+					Detail: schema.ImageURLDetailAuto,
+				},
+			},
+		},
+	}
+}
+
 // Agent is one configured agent instance (instruction + tools bound),
 // ready to execute turns. Created via AgentFactory.
 type Agent interface {

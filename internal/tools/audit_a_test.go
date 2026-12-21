@@ -47,11 +47,11 @@ func toolNames(t *testing.T, d *Deps, tc core.ToolContext, query string) map[str
 	t.Helper()
 	names := map[string]bool{}
 	for _, bt := range BuildToolsForQuery(d, tc, query) {
-		et, ok := bt.(*einoTool)
-		if !ok {
-			t.Fatalf("unexpected tool type %T", bt)
+		info, err := bt.Info(context.Background())
+		if err != nil {
+			t.Fatalf("tool Info: %v", err)
 		}
-		names[et.spec.Name] = true
+		names[info.Name] = true
 	}
 	return names
 }

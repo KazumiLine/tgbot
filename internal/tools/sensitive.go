@@ -196,3 +196,50 @@ func buildSensitiveBashPattern() *regexp.Regexp {
 	)
 	return regexp.MustCompile(`(?i)(` + strings.Join(parts, "|") + `)`)
 }
+
+
+// allowedImageMIME returns the MIME type for supported image extensions.
+func allowedImageMIME(path string) (string, bool) {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".png":
+		return "image/png", true
+	case ".jpg", ".jpeg":
+		return "image/jpeg", true
+	case ".webp":
+		return "image/webp", true
+	case ".gif":
+		return "image/gif", true
+	default:
+		return "", false
+	}
+}
+
+// checkImagePath validates a readable image path for view_image.
+// It permits image files strictly inside <DataDir>/screenshots or <DataDir>/media
+// (while still keeping all other DataDir files blocked) and falls back to d.checkPath
+// for paths outside DataDir.
+func (d *Deps) checkImagePath(p string) (string, string, error) {
+	resolved := d.resolvePath(p)
+	mime, ok := allowedImageMIME(resolved)
+	if !ok {
+		return "", "", fmt.Errorf("unsupported image format %q (supported: png, jpg, jpeg, webp, gif)", filepath.Ext(resolved))
+	}
+	if d.DataDir != "" {
+		absData := absEval(filepath.Clean(d.DataDir))
+		for _, sub := range []string{"screenshots", "media"} {
+			allowedDir := filepath.Join(absData, sub)
+			if strings.HasPrefix(resolved, allowedDir+string(filepath.Separator)) {
+				// Double-check no sensitive filename patterns inside allowed subdirs.
+				if IsSensitivePath(filepath.Base(resolved), "") {
+					return "", "", fmt.Errorf("sensitive path blocked: %s", p)
+				}
+				return resolved, mime, nil
+			}
+		}
+	}
+	checked, err := d.checkPath(p)
+	if err != nil {
+		return "", "", err
+	}
+	return checked, mime, nil
+}

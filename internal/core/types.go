@@ -17,6 +17,11 @@ type IncomingMessage struct {
 	Text       string
 	MsgID      int
 	ReplyToID  int
+	ReplyQuote string
+	Mentioned  bool
+	Mentions   string
+	MediaPath  string
+	MediaMIME  string
 	IsOperator bool
 	At         time.Time
 }

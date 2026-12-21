@@ -72,6 +72,7 @@ CREATE TABLE IF NOT EXISTS messages(
  role TEXT NOT NULL DEFAULT 'user', content TEXT NOT NULL, tg_msg_id INTEGER NOT NULL DEFAULT 0,
  created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(account_id, chat_id, id);
+CREATE INDEX IF NOT EXISTS idx_messages_tg_msg ON messages(account_id, chat_id, tg_msg_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(content, content='messages', content_rowid='id');
 CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
  INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content); END;
@@ -141,6 +142,10 @@ func (s *Store) migrate() error {
 		{"approvals", "answer", `ALTER TABLE approvals ADD COLUMN answer TEXT NOT NULL DEFAULT ''`},
 		{"accounts", "daily_token_budget", `ALTER TABLE accounts ADD COLUMN daily_token_budget INTEGER DEFAULT 0`},
 		{"accounts", "auto_bio", `ALTER TABLE accounts ADD COLUMN auto_bio INTEGER DEFAULT 1`},
+		{"messages", "reply_to_id", `ALTER TABLE messages ADD COLUMN reply_to_id INTEGER NOT NULL DEFAULT 0`},
+		{"messages", "reply_quote", `ALTER TABLE messages ADD COLUMN reply_quote TEXT NOT NULL DEFAULT ''`},
+		{"messages", "media_path", `ALTER TABLE messages ADD COLUMN media_path TEXT NOT NULL DEFAULT ''`},
+		{"messages", "media_mime", `ALTER TABLE messages ADD COLUMN media_mime TEXT NOT NULL DEFAULT ''`},
 	} {
 		if err := s.ensureColumn(c.table, c.column, c.ddl); err != nil {
 			return fmt.Errorf("migrate %s.%s: %w", c.table, c.column, err)

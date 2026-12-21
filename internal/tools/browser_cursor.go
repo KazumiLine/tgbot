@@ -3,6 +3,7 @@ package tools
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/chromedp/chromedp"
+	"github.com/cloudwego/eino/schema"
 
 	"tgagent/internal/core"
 	"tgagent/internal/secrets"
@@ -150,25 +152,43 @@ func browserSpecs() []Spec {
 				}
 				return jsonOut(res)
 			}},
-		{Name: "browser_screenshot", Category: CatBrowser, Desc: "Screenshot current page to a PNG file, return path",
+		{Name: "browser_screenshot", Category: CatBrowser,
+			Desc:   "Screenshot current page to a PNG file and return both its path and the image visually",
 			Schema: objSchema(``),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
-				buf, err := browserGet(d, chromedp.FullScreenshot(90))
+				path, _, err := captureBrowserScreenshot(d)
+				return path, err
+			},
+			RunMulti: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (*schema.ToolResult, error) {
+				path, buf, err := captureBrowserScreenshot(d)
+				if err != nil {
+					return nil, err
+				}
+				return imageToolResult("Screenshot saved to "+path, buf, "image/png"), nil
+			}},
+		{Name: "view_image", Category: CatHost,
+			Desc:   "Load a readable image file (e.g. screenshot or downloaded Telegram photo) so you can inspect it visually",
+			Schema: objSchema(`"path":`+strProp("image file path"), "path"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				resolved, _, err := d.checkImagePath(argStr(args, "path"))
 				if err != nil {
 					return "", err
 				}
-				dir := d.Workspace
-				if dir == "" {
-					dir = os.TempDir()
-				}
-				path := filepath.Join(dir, "screenshot-"+secrets.NewID()+".png")
-				if _, err := d.checkPath(path); err != nil {
+				if _, err := readImageFile(resolved); err != nil {
 					return "", err
 				}
-				if err := os.WriteFile(path, buf, 0o644); err != nil {
-					return "", err
+				return "Loaded image: " + resolved, nil
+			},
+			RunMulti: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (*schema.ToolResult, error) {
+				resolved, mime, err := d.checkImagePath(argStr(args, "path"))
+				if err != nil {
+					return nil, err
 				}
-				return path, nil
+				buf, err := readImageFile(resolved)
+				if err != nil {
+					return nil, err
+				}
+				return imageToolResult("Loaded image: "+resolved, buf, mime), nil
 			}},
 	}
 }
@@ -306,4 +326,67 @@ func truncate(s string, n int) string {
 		return s[:n]
 	}
 	return s
+}
+
+
+const maxViewImageBytes = 10 * 1024 * 1024 // 10 MB
+
+func captureBrowserScreenshot(d *Deps) (string, []byte, error) {
+	buf, err := browserGet(d, chromedp.FullScreenshot(90))
+	if err != nil {
+		return "", nil, err
+	}
+	var path string
+	if d.DataDir != "" {
+		dir := filepath.Join(d.DataDir, "screenshots")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return "", nil, err
+		}
+		path = filepath.Join(dir, "screenshot-"+secrets.NewID()+".png")
+	} else {
+		dir := d.Workspace
+		if dir == "" {
+			dir = os.TempDir()
+		}
+		path = filepath.Join(dir, "screenshot-"+secrets.NewID()+".png")
+		if _, err := d.checkPath(path); err != nil {
+			return "", nil, err
+		}
+	}
+	if err := os.WriteFile(path, buf, 0o600); err != nil {
+		return "", nil, err
+	}
+	return path, buf, nil
+}
+
+func readImageFile(path string) ([]byte, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if fi.IsDir() {
+		return nil, fmt.Errorf("path is a directory: %s", path)
+	}
+	if fi.Size() <= 0 || fi.Size() > maxViewImageBytes {
+		return nil, fmt.Errorf("image size %d bytes out of allowed range (1..%d)", fi.Size(), maxViewImageBytes)
+	}
+	return os.ReadFile(path)
+}
+
+func imageToolResult(caption string, raw []byte, mime string) *schema.ToolResult {
+	b64 := base64.StdEncoding.EncodeToString(raw)
+	return &schema.ToolResult{
+		Parts: []schema.ToolOutputPart{
+			{Type: schema.ToolPartTypeText, Text: caption},
+			{
+				Type: schema.ToolPartTypeImage,
+				Image: &schema.ToolOutputImage{
+					MessagePartCommon: schema.MessagePartCommon{
+						Base64Data: &b64,
+						MIMEType:   mime,
+					},
+				},
+			},
+		},
+	}
 }
