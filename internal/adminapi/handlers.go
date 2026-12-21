@@ -29,9 +29,9 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 		_ = s.Store.DB().QueryRow(q).Scan(&n)
 		return n
 	}
-	var calls, pt, ct int64
-	_ = s.Store.DB().QueryRow(`SELECT COUNT(*),COALESCE(SUM(prompt_tokens),0),COALESCE(SUM(completion_tokens),0)
-		FROM usage_logs WHERE date(created_at)=date('now')`).Scan(&calls, &pt, &ct)
+	var calls, pt, ct, cached int64
+	_ = s.Store.DB().QueryRow(`SELECT COUNT(*),COALESCE(SUM(prompt_tokens),0),COALESCE(SUM(completion_tokens),0),COALESCE(SUM(cached_tokens),0)
+		FROM usage_logs WHERE date(created_at)=date('now')`).Scan(&calls, &pt, &ct, &cached)
 	audit, _ := queryMaps(s.Store.DB(),
 		`SELECT id,account_id,initiator,tool,error,created_at FROM audit_logs ORDER BY id DESC LIMIT 20`)
 	writeJSON(w, 200, map[string]any{
@@ -43,7 +43,8 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 			"pending_payments": count(`SELECT COUNT(*) FROM payment_intents WHERE status='proposed'`),
 			"pending_memories": count(`SELECT COUNT(*) FROM memories WHERE status='pending'`),
 		},
-		"usage_today":  map[string]any{"calls": calls, "prompt_tokens": pt, "completion_tokens": ct},
+		"usage_today": map[string]any{"calls": calls, "prompt_tokens": pt, "completion_tokens": ct,
+			"cached_tokens": cached, "cache_hit_rate": cacheHitRate(cached, pt)},
 		"recent_audit": audit,
 	})
 }
@@ -842,11 +843,15 @@ func (s *Server) audit(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) usage(w http.ResponseWriter, r *http.Request) {
 	rows, err := queryMaps(s.Store.DB(), `SELECT model,COUNT(*) AS calls,
-		SUM(prompt_tokens) AS prompt_tokens,SUM(completion_tokens) AS completion_tokens
+		SUM(prompt_tokens) AS prompt_tokens,SUM(completion_tokens) AS completion_tokens,
+		COALESCE(SUM(cached_tokens),0) AS cached_tokens
 		FROM usage_logs GROUP BY model ORDER BY calls DESC`)
 	if err != nil {
 		writeErr(w, err)
 		return
+	}
+	for _, row := range rows {
+		row["cache_hit_rate"] = cacheHitRate(toInt64(row["cached_tokens"]), toInt64(row["prompt_tokens"]))
 	}
 	writeJSON(w, 200, rows)
 }
@@ -997,4 +1002,29 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// cacheHitRate is cached prompt tokens / prompt tokens (0..1); 0 when
+// there are no prompt tokens.
+func cacheHitRate(cached, prompt int64) float64 {
+	if prompt <= 0 {
+		return 0
+	}
+	r := float64(cached) / float64(prompt)
+	if r > 1 {
+		r = 1
+	}
+	return r
+}
+
+func toInt64(v any) int64 {
+	switch n := v.(type) {
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	case float64:
+		return int64(n)
+	}
+	return 0
 }

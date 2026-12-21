@@ -494,6 +494,10 @@ func BuildToolsForQuery(d *Deps, tc core.ToolContext, query string) []tool.BaseT
 		d.loaded[spec.Name] = true
 	}
 	d.mu.Unlock()
+	// Deterministic tool order (narrowing may return core tools and
+	// selections in query-dependent order) keeps the request prefix
+	// stable for provider prompt caches whenever the same set loads.
+	sort.SliceStable(loaded, func(i, j int) bool { return loaded[i].Name < loaded[j].Name })
 	out := make([]tool.BaseTool, 0, len(loaded))
 	for _, spec := range loaded {
 		if spec.RunMulti != nil {

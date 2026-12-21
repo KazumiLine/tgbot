@@ -244,7 +244,7 @@ func run() error {
 	runner := &agent.Runner{}
 	// Usage rows carry the owning account (daily budget accounting).
 	runner.OnUsage = func(accountID string, p agent.Profile, u agent.Usage) {
-		st.Usage(accountID, p.ID, p.Model, u.Prompt, u.Completion)
+		st.UsageCached(accountID, p.ID, p.Model, u.Prompt, u.Completion, u.Cached)
 	}
 	// EventSink: run lifecycle events land in app_logs.
 	runner.Sink = eventSink{st: st}

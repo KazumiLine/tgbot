@@ -148,6 +148,7 @@ func (s *Store) migrate() error {
 		{"messages", "media_mime", `ALTER TABLE messages ADD COLUMN media_mime TEXT NOT NULL DEFAULT ''`},
 		{"app_logs", "account_id", `ALTER TABLE app_logs ADD COLUMN account_id TEXT NOT NULL DEFAULT ''`},
 		{"app_logs", "chat_id", `ALTER TABLE app_logs ADD COLUMN chat_id INTEGER NOT NULL DEFAULT 0`},
+		{"usage_logs", "cached_tokens", `ALTER TABLE usage_logs ADD COLUMN cached_tokens INTEGER NOT NULL DEFAULT 0`},
 	} {
 		if err := s.ensureColumn(c.table, c.column, c.ddl); err != nil {
 			return fmt.Errorf("migrate %s.%s: %w", c.table, c.column, err)
@@ -249,6 +250,11 @@ func (s *Store) AuditFinish(id int64, result, errText string) {
 }
 
 func (s *Store) Usage(accountID, profileID, model string, prompt, completion int) {
-	_, _ = s.db.Exec(`INSERT INTO usage_logs(account_id,profile_id,model,prompt_tokens,completion_tokens,created_at)
-		VALUES(?,?,?,?,?,?)`, accountID, profileID, model, prompt, completion, Now())
+	s.UsageCached(accountID, profileID, model, prompt, completion, 0)
+}
+
+// UsageCached records a model call including prompt-cache hit tokens.
+func (s *Store) UsageCached(accountID, profileID, model string, prompt, completion, cached int) {
+	_, _ = s.db.Exec(`INSERT INTO usage_logs(account_id,profile_id,model,prompt_tokens,completion_tokens,cached_tokens,created_at)
+		VALUES(?,?,?,?,?,?,?)`, accountID, profileID, model, prompt, completion, cached, Now())
 }

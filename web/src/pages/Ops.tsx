@@ -12,6 +12,7 @@ import {
   PageHead,
   confirmDelete,
   fmtNum,
+  fmtPct,
   fmtTime,
   statusTone,
   useLoad,
@@ -334,6 +335,8 @@ function UsageTab() {
                 <th>呼叫次數</th>
                 <th>Prompt tokens</th>
                 <th>Completion tokens</th>
+                <th>Cached tokens</th>
+                <th>Cache 命中率</th>
                 <th>總 tokens</th>
               </tr>
             </thead>
@@ -344,6 +347,8 @@ function UsageTab() {
                   <td>{fmtNum(u.calls)}</td>
                   <td>{fmtNum(u.prompt_tokens)}</td>
                   <td>{fmtNum(u.completion_tokens)}</td>
+                  <td>{fmtNum(u.cached_tokens)}</td>
+                  <td>{fmtPct(u.cache_hit_rate)}</td>
                   <td>{fmtNum((u.prompt_tokens ?? 0) + (u.completion_tokens ?? 0))}</td>
                 </tr>
               ))}

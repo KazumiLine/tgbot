@@ -684,9 +684,6 @@ func (s *Service) buildHistoryBatch(ctx context.Context, acct *Account, msg core
 	if mems := s.Memory.ApprovedFor(acct.ID, msg.ChatID, msg.ChatType); len(mems) > 0 {
 		out = append(out, agent.UserMessage(memoryContextMessage(mems)))
 	}
-	if pc := s.personContextBatch(acct, msg, batch); pc != "" {
-		out = append(out, agent.UserMessage(pc))
-	}
 	entries, _ := s.Memory.Recent(acct.ID, msg.ChatID, 40)
 	// Only inline base64 images for the last 3 media-bearing messages to keep context compact.
 	mediaIndices := map[int]bool{}
@@ -710,14 +707,13 @@ func (s *Service) buildHistoryBatch(ctx context.Context, acct *Account, msg core
 			name = "user"
 		}
 		var prefix strings.Builder
-		isLatest := msg.MsgID > 0 && e.TGMsgID == msg.MsgID
-		if rc := s.resolveReplyContext(ctx, acct.ID, msg.ChatID, e.ReplyToID, e.ReplyQuote, isLatest); rc != "" {
+		// Reply context is rendered the same way whether or not the
+		// message is the current turn, so a message's rendered form does
+		// not change once it becomes history (prompt-cache stability).
+		// Turn-specific markers ([Mentioned you]) go into the volatile
+		// tail block below instead of the message itself.
+		if rc := s.resolveReplyContext(ctx, acct.ID, msg.ChatID, e.ReplyToID, e.ReplyQuote, true); rc != "" {
 			prefix.WriteString(rc + " ")
-		}
-		if isLatest && msg.Mentioned {
-			prefix.WriteString("[Mentioned you] ")
-		} else if isLatest && msg.Mentions != "" {
-			prefix.WriteString("[Mentions: " + msg.Mentions + "] ")
 		}
 		body := fmt.Sprintf("%s[%s] %s", prefix.String(), name, e.Content)
 		if e.MediaPath != "" {
@@ -738,7 +734,40 @@ func (s *Service) buildHistoryBatch(ctx context.Context, acct *Account, msg core
 	if len(out) == 0 {
 		out = append(out, agent.UserMessage(msg.Text))
 	}
+	// Volatile tail: the [發話者身分記憶] block (changes with who speaks)
+	// and current-turn mention markers are appended AFTER all history,
+	// so the prefix [system, summary, memories, history incl. the
+	// previous turns] stays byte-identical across turns and providers'
+	// automatic prefix caches keep hitting.
+	if tail := s.turnTailContext(acct, msg, batch); tail != "" {
+		out = append(out, agent.UserMessage(tail))
+	}
 	return out
+}
+
+// turnTailContext renders the per-turn volatile context: mention markers
+// for the current batch followed by the speaker identity block.
+func (s *Service) turnTailContext(acct *Account, msg core.IncomingMessage, batch []core.IncomingMessage) string {
+	var parts []string
+	cur := batch
+	if len(cur) == 0 {
+		cur = []core.IncomingMessage{msg}
+	}
+	for _, m := range cur {
+		who := m.SenderName
+		if who == "" {
+			who = "user"
+		}
+		if m.Mentioned {
+			parts = append(parts, fmt.Sprintf("[Mentioned you] %s 這則訊息有 @ 你", who))
+		} else if m.Mentions != "" {
+			parts = append(parts, fmt.Sprintf("[Mentions: %s] %s 這則訊息有提及", m.Mentions, who))
+		}
+	}
+	if pc := s.personContextBatch(acct, msg, batch); pc != "" {
+		parts = append(parts, pc)
+	}
+	return strings.Join(parts, "\n")
 }
 
 // maybeCompact summarizes old history when a chat grows long.

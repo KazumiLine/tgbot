@@ -4,6 +4,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -107,6 +108,7 @@ func (ModelFactory) Build(ctx context.Context, p Profile) (model.ToolCallingChat
 		return openai.NewChatModel(ctx, &openai.ChatModelConfig{
 			APIKey: p.APIKey, BaseURL: p.BaseURL, Model: p.Model,
 			Temperature: &temp, MaxTokens: &maxTok, Timeout: 180 * time.Second,
+			HTTPClient: &http.Client{Timeout: 180 * time.Second, Transport: cacheUsageTransport{}},
 		})
 	case "anthropic", "claude":
 		cfg := &claude.Config{APIKey: p.APIKey, Model: p.Model, MaxTokens: maxTok, Temperature: &temp}
@@ -141,7 +143,12 @@ func (ModelFactory) Build(ctx context.Context, p Profile) (model.ToolCallingChat
 }
 
 // Usage is token usage of one run.
-type Usage struct{ Prompt, Completion int }
+type Usage struct {
+	Prompt, Completion int
+	// Cached is the number of prompt tokens served from the provider's
+	// prompt cache (prefix cache hit).
+	Cached int
+}
 
 // Result of an agent run.
 type Result struct {
@@ -207,6 +214,7 @@ func (a *chatAgent) Run(ctx context.Context, accountID string, history []*Messag
 		if msg.ResponseMeta != nil && msg.ResponseMeta.Usage != nil {
 			usage.Prompt += msg.ResponseMeta.Usage.PromptTokens
 			usage.Completion += msg.ResponseMeta.Usage.CompletionTokens
+			usage.Cached += msg.ResponseMeta.Usage.PromptTokenDetails.CachedTokens
 		}
 		if msg.Role == schema.Tool {
 			toolCalls++
@@ -218,8 +226,8 @@ func (a *chatAgent) Run(ctx context.Context, accountID string, history []*Messag
 	if r.OnUsage != nil {
 		r.OnUsage(accountID, a.profile, usage)
 	}
-	r.emit(accountID, "run_finish", fmt.Sprintf("model=%s prompt_tokens=%d completion_tokens=%d tool_calls=%d",
-		a.profile.Model, usage.Prompt, usage.Completion, toolCalls))
+	r.emit(accountID, "run_finish", fmt.Sprintf("model=%s prompt_tokens=%d cached_tokens=%d completion_tokens=%d tool_calls=%d",
+		a.profile.Model, usage.Prompt, usage.Cached, usage.Completion, toolCalls))
 	return &Result{Text: last, ToolCalls: toolCalls, Usage: usage}, nil
 }
 
@@ -271,12 +279,13 @@ func (r *Runner) Generate(ctx context.Context, accountID string, p Profile, syst
 	}
 	var u Usage
 	if out.ResponseMeta != nil && out.ResponseMeta.Usage != nil {
-		u = Usage{out.ResponseMeta.Usage.PromptTokens, out.ResponseMeta.Usage.CompletionTokens}
+		ru := out.ResponseMeta.Usage
+		u = Usage{Prompt: ru.PromptTokens, Completion: ru.CompletionTokens, Cached: ru.PromptTokenDetails.CachedTokens}
 	}
 	if r.OnUsage != nil {
 		r.OnUsage(accountID, p, u)
 	}
-	r.emit(accountID, "generate_finish", fmt.Sprintf("model=%s prompt_tokens=%d completion_tokens=%d",
-		p.Model, u.Prompt, u.Completion))
+	r.emit(accountID, "generate_finish", fmt.Sprintf("model=%s prompt_tokens=%d cached_tokens=%d completion_tokens=%d",
+		p.Model, u.Prompt, u.Cached, u.Completion))
 	return out.Content, nil
 }

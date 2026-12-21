@@ -187,6 +187,9 @@ export interface UsageRow {
   calls: number;
   prompt_tokens: number;
   completion_tokens: number;
+  cached_tokens?: number;
+  /** 0..1 */
+  cache_hit_rate?: number;
 }
 
 export interface LogEntry {
@@ -228,6 +231,9 @@ export interface Dashboard {
     prompt_tokens: number;
     completion_tokens: number;
     calls: number;
+    cached_tokens?: number;
+    /** 0..1 */
+    cache_hit_rate?: number;
   };
   recent_audit: AuditEntry[];
 }
