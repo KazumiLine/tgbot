@@ -3,6 +3,7 @@ package telegram
 import (
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"github.com/gotd/td/tg"
 
@@ -79,21 +80,85 @@ func chatInfoOf(msg *tg.Message, e tg.Entities) (chatID int64, chatType, title s
 	return chatID, "", "", true
 }
 
-func replyToID(msg *tg.Message) int {
+func replyInfo(msg *tg.Message) (int, string) {
 	if h, ok := msg.ReplyTo.(*tg.MessageReplyHeader); ok {
-		return h.ReplyToMsgID
+		return h.ReplyToMsgID, strings.TrimSpace(h.QuoteText)
 	}
-	return 0
+	return 0, ""
+}
+
+// utf16Slice extracts a substring using Telegram's UTF-16 code unit offset and length.
+func utf16Slice(s string, offset, length int) string {
+	if offset < 0 || length <= 0 {
+		return ""
+	}
+	u := utf16.Encode([]rune(s))
+	if offset >= len(u) {
+		return ""
+	}
+	end := offset + length
+	if end > len(u) {
+		end = len(u)
+	}
+	return string(utf16.Decode(u[offset:end]))
+}
+
+// extractMentions inspects msg.Mentioned and message entities against selfID/selfUsername.
+func extractMentions(msg *tg.Message, e tg.Entities, selfID int64, selfUsername string) (bool, []string) {
+	mentioned := msg.Mentioned
+	selfUser := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(selfUsername), "@"))
+	var mentions []string
+	seen := map[string]bool{}
+	add := func(m string) {
+		m = strings.TrimSpace(m)
+		if m != "" && !seen[m] {
+			seen[m] = true
+			mentions = append(mentions, m)
+		}
+	}
+	for _, ent := range msg.Entities {
+		switch x := ent.(type) {
+		case *tg.MessageEntityMention:
+			raw := strings.TrimSpace(utf16Slice(msg.Message, x.Offset, x.Length))
+			if raw != "" {
+				add(raw)
+				uname := strings.ToLower(strings.TrimPrefix(raw, "@"))
+				if selfUser != "" && uname == selfUser {
+					mentioned = true
+				}
+			}
+		case *tg.MessageEntityMentionName:
+			if selfID != 0 && x.UserID == selfID {
+				mentioned = true
+			}
+			if u := e.Users[x.UserID]; u != nil {
+				if u.Username != "" {
+					add("@" + u.Username)
+				} else if name := userDisplayName(u); name != "" {
+					add(name)
+				}
+			} else if raw := strings.TrimSpace(utf16Slice(msg.Message, x.Offset, x.Length)); raw != "" {
+				add(raw)
+			}
+		}
+	}
+	return mentioned, mentions
 }
 
 // messageToIncoming normalizes a tg.Message. ok=false for peers we cannot
 // classify.
 func messageToIncoming(accountID string, operatorID int64, msg *tg.Message, e tg.Entities) (core.IncomingMessage, bool) {
+	return messageToIncomingWithSelf(accountID, operatorID, 0, "", msg, e)
+}
+
+func messageToIncomingWithSelf(accountID string, operatorID, selfID int64, selfUsername string, msg *tg.Message, e tg.Entities) (core.IncomingMessage, bool) {
 	chatID, chatType, title, ok := chatInfoOf(msg, e)
 	if !ok {
 		return core.IncomingMessage{}, false
 	}
 	senderID, senderName := senderOf(msg, e)
+	replyID, replyQuote := replyInfo(msg)
+	mentioned, mentions := extractMentions(msg, e, selfID, selfUsername)
 	return core.IncomingMessage{
 		AccountID:  accountID,
 		ChatID:     chatID,
@@ -103,7 +168,10 @@ func messageToIncoming(accountID string, operatorID int64, msg *tg.Message, e tg
 		SenderName: senderName,
 		Text:       msg.Message,
 		MsgID:      msg.ID,
-		ReplyToID:  replyToID(msg),
+		ReplyToID:  replyID,
+		ReplyQuote: replyQuote,
+		Mentioned:  mentioned,
+		Mentions:   strings.Join(mentions, ","),
 		IsOperator: operatorID != 0 && senderID == operatorID,
 		At:         time.Unix(int64(msg.Date), 0).UTC(),
 	}, true

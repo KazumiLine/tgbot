@@ -7,7 +7,9 @@ package pipeline
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -176,8 +178,8 @@ func (s *Service) OnMessage(msg core.IncomingMessage) {
 	if !msg.IsOperator && (!pol.Found || !pol.Accepted) {
 		return // not an accepted chat: ignore entirely
 	}
-	_ = s.Memory.Record(msg.AccountID, msg.ChatID, msg.ChatType, msg.SenderID, msg.SenderName,
-		"user", msg.Text, msg.MsgID)
+	_ = s.Memory.RecordWithMeta(msg.AccountID, msg.ChatID, msg.ChatType, msg.SenderID, msg.SenderName,
+		"user", msg.Text, msg.MsgID, msg.ReplyToID, msg.ReplyQuote, msg.MediaPath, msg.MediaMIME)
 
 	// Operator explicitly saying 「記住 X」: approved memory, no review.
 	if msg.IsOperator && s.handleRemember(msg) {
@@ -259,8 +261,8 @@ func (s *Service) process(msgs []core.IncomingMessage, pol chatPolicy) {
 		}
 		return
 	}
-	// Selective reply judgment (skip for operator).
-	if pol.Selective && !last.IsOperator {
+	// Selective reply judgment (skip for operator, @mentions, or direct replies to our own messages).
+	if pol.Selective && !last.IsOperator && !s.isDirectlyAddressed(acct.ID, last.ChatID, msgs) {
 		decision := s.judgeReply(ctx, acct, msgs)
 		if decision == "ignore" {
 			return
@@ -282,6 +284,22 @@ func (s *Service) process(msgs []core.IncomingMessage, pol chatPolicy) {
 		initiator:  initiator,
 		fullAccess: pol.FullAccess || last.IsOperator,
 	})
+}
+
+// isDirectlyAddressed returns true when any message in the batch @mentions
+// this account or replies directly to one of our own assistant messages.
+func (s *Service) isDirectlyAddressed(accountID string, chatID int64, msgs []core.IncomingMessage) bool {
+	for _, m := range msgs {
+		if m.Mentioned {
+			return true
+		}
+		if m.ReplyToID > 0 && s.Memory != nil {
+			if ref, err := s.Memory.FindByTGMsgID(accountID, chatID, m.ReplyToID); err == nil && ref != nil && ref.Role == "assistant" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // judgeReply asks the utility model: reply / ignore / react:<emoji>.
@@ -408,7 +426,7 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		if opts.historyOverride != nil {
 			history = append(history, opts.historyOverride...)
 		} else {
-			history = s.buildHistory(acct, msg)
+			history = s.buildHistoryCtx(ctx, acct, msg)
 			if opts.overridePrompt != "" {
 				history = append(history, agent.UserMessage(opts.overridePrompt))
 			}
@@ -514,8 +532,12 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		return text, nil
 	}
 	if !opts.suppressSend {
-		_ = s.Memory.Record(acct.ID, msg.ChatID, msg.ChatType, 0, acct.Name, "assistant", text, 0)
-		s.sendBubbles(ctx, acct.ID, msg.ChatID, text, 0)
+		replyTo := 0
+		if msg.MsgID > 0 && (msg.ChatType != "private" || msg.ReplyToID > 0 || msg.Mentioned) {
+			replyTo = msg.MsgID
+		}
+		sentID := s.sendBubbles(ctx, acct.ID, msg.ChatID, text, replyTo)
+		_ = s.Memory.Record(acct.ID, msg.ChatID, msg.ChatType, 0, acct.Name, "assistant", text, sentID)
 	}
 	s.maybeCompact(ctx, acct, msg.ChatID)
 	// Auto-learning: operator conversations only, async after reply.
@@ -532,17 +554,89 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 func estimateContext(instruction string, history []*agent.Message) int {
 	total := EstimateTokens(instruction)
 	for _, m := range history {
-		if m != nil {
-			total += EstimateTokens(m.Content)
+		if m == nil {
+			continue
+		}
+		total += EstimateTokens(m.Content)
+		for _, part := range m.UserInputMultiContent {
+			if part.Text != "" {
+				total += EstimateTokens(part.Text)
+			}
+			if part.Image != nil {
+				total += 1000 // approximate vision token cost; never count raw base64 chars
+			}
 		}
 	}
 	return total
+}
+
+func truncateRunes(s string, max int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= max {
+		return string(r)
+	}
+	return string(r[:max]) + "…"
+}
+
+func (s *Service) resolveReplyContext(ctx context.Context, accountID string, chatID int64, replyToID int, replyQuote string, allowLive bool) string {
+	if replyToID <= 0 && strings.TrimSpace(replyQuote) == "" {
+		return ""
+	}
+	var sender, text string
+	if replyToID > 0 && s.Memory != nil {
+		if ref, err := s.Memory.FindByTGMsgID(accountID, chatID, replyToID); err == nil && ref != nil {
+			sender = ref.Sender
+			text = ref.Content
+		}
+	}
+	if text == "" && replyToID > 0 && allowLive && s.BridgeFor != nil {
+		if b, ok := s.BridgeFor(accountID); ok {
+			if hist, err := b.History(ctx, chatID, 50); err == nil {
+				for _, hm := range hist {
+					if hm.MsgID == replyToID {
+						sender = hm.SenderName
+						text = hm.Text
+						break
+					}
+				}
+			}
+		}
+	}
+	if strings.TrimSpace(replyQuote) != "" {
+		text = replyQuote
+	}
+	if sender == "" {
+		sender = "someone"
+	}
+	if text == "" {
+		return fmt.Sprintf("[Replying to message #%d]", replyToID)
+	}
+	return fmt.Sprintf("[Replying to %s: %q]", sender, truncateRunes(text, 240))
+}
+
+func loadImageBase64(path string) (string, bool) {
+	if strings.TrimSpace(path) == "" {
+		return "", false
+	}
+	fi, err := os.Stat(path)
+	if err != nil || fi.Size() <= 0 || fi.Size() > 10*1024*1024 {
+		return "", false
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", false
+	}
+	return base64.StdEncoding.EncodeToString(raw), true
 }
 
 // buildHistory assembles summary + long-term memory context data +
 // recent messages after the summary point. Memories are context data
 // in history, never part of the instruction.
 func (s *Service) buildHistory(acct *Account, msg core.IncomingMessage) []*agent.Message {
+	return s.buildHistoryCtx(context.Background(), acct, msg)
+}
+
+func (s *Service) buildHistoryCtx(ctx context.Context, acct *Account, msg core.IncomingMessage) []*agent.Message {
 	var out []*agent.Message
 	sum, upTo := s.Memory.GetSummary(acct.ID, msg.ChatID)
 	if sum != "" {
@@ -552,19 +646,52 @@ func (s *Service) buildHistory(acct *Account, msg core.IncomingMessage) []*agent
 		out = append(out, agent.UserMessage(memoryContextMessage(mems)))
 	}
 	entries, _ := s.Memory.Recent(acct.ID, msg.ChatID, 40)
-	for _, e := range entries {
+	// Only inline base64 images for the last 3 media-bearing messages to keep context compact.
+	mediaIndices := map[int]bool{}
+	mediaFound := 0
+	for i := len(entries) - 1; i >= 0 && mediaFound < 3; i-- {
+		if entries[i].ID > upTo && entries[i].MediaPath != "" {
+			mediaIndices[i] = true
+			mediaFound++
+		}
+	}
+	for i, e := range entries {
 		if e.ID <= upTo {
 			continue // already covered by the summary
 		}
 		if e.Role == "assistant" {
 			out = append(out, agent.AssistantMessage(e.Content))
-		} else {
-			name := e.Sender
-			if name == "" {
-				name = "user"
-			}
-			out = append(out, agent.UserMessage(fmt.Sprintf("[%s] %s", name, e.Content)))
+			continue
 		}
+		name := e.Sender
+		if name == "" {
+			name = "user"
+		}
+		var prefix strings.Builder
+		isLatest := msg.MsgID > 0 && e.TGMsgID == msg.MsgID
+		if rc := s.resolveReplyContext(ctx, acct.ID, msg.ChatID, e.ReplyToID, e.ReplyQuote, isLatest); rc != "" {
+			prefix.WriteString(rc + " ")
+		}
+		if isLatest && msg.Mentioned {
+			prefix.WriteString("[Mentioned you] ")
+		} else if isLatest && msg.Mentions != "" {
+			prefix.WriteString("[Mentions: " + msg.Mentions + "] ")
+		}
+		body := fmt.Sprintf("%s[%s] %s", prefix.String(), name, e.Content)
+		if e.MediaPath != "" {
+			body += fmt.Sprintf(" [附帶圖片: %s]", e.MediaPath)
+			if mediaIndices[i] {
+				if b64, ok := loadImageBase64(e.MediaPath); ok {
+					mime := e.MediaMIME
+					if mime == "" {
+						mime = "image/jpeg"
+					}
+					out = append(out, agent.UserImageMessage(body, b64, mime))
+					continue
+				}
+			}
+		}
+		out = append(out, agent.UserMessage(body))
 	}
 	if len(out) == 0 {
 		out = append(out, agent.UserMessage(msg.Text))
@@ -609,15 +736,17 @@ func (s *Service) compact(ctx context.Context, acct *Account, chatID int64, keep
 	_ = s.Memory.SetSummary(acct.ID, chatID, toSummarize[len(toSummarize)-1].ID, out)
 }
 
-// sendBubbles splits text into GrokBot-style consecutive short messages.
-func (s *Service) sendBubbles(ctx context.Context, accountID string, chatID int64, text string, replyTo int) {
+// sendBubbles splits text into GrokBot-style consecutive short messages
+// and returns the Telegram message ID of the first sent bubble (0 on error).
+func (s *Service) sendBubbles(ctx context.Context, accountID string, chatID int64, text string, replyTo int) int {
 	if s.BridgeFor == nil {
-		return
+		return 0
 	}
 	b, ok := s.BridgeFor(accountID)
 	if !ok || text == "" {
-		return
+		return 0
 	}
+	firstID := 0
 	for i, bubble := range SplitBubbles(text) {
 		_ = b.SendTyping(ctx, chatID)
 		delay := time.Duration(400+len([]rune(bubble))*35) * time.Millisecond
@@ -627,7 +756,7 @@ func (s *Service) sendBubbles(ctx context.Context, accountID string, chatID int6
 		if i > 0 {
 			select {
 			case <-ctx.Done():
-				return
+				return firstID
 			case <-time.After(delay):
 			}
 		}
@@ -635,11 +764,16 @@ func (s *Service) sendBubbles(ctx context.Context, accountID string, chatID int6
 		if i == 0 {
 			rt = replyTo
 		}
-		if _, err := b.SendText(ctx, chatID, bubble, rt); err != nil {
+		sentID, err := b.SendText(ctx, chatID, bubble, rt)
+		if err != nil {
 			s.Store.Log("warn", "send bubble: "+err.Error())
-			return
+			return firstID
+		}
+		if i == 0 {
+			firstID = sentID
 		}
 	}
+	return firstID
 }
 
 // NotifyOperator sends to the operator private chat.

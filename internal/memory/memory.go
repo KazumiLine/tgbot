@@ -42,23 +42,48 @@ func (s *Service) migrate() {
 }
 
 type Entry struct {
-	ID        int64  `json:"id"`
-	Role      string `json:"role"`
-	Sender    string `json:"sender_name"`
-	SenderID  int64  `json:"sender_id"`
-	Content   string `json:"content"`
-	CreatedAt string `json:"created_at"`
+	ID         int64  `json:"id"`
+	Role       string `json:"role"`
+	Sender     string `json:"sender_name"`
+	SenderID   int64  `json:"sender_id"`
+	Content    string `json:"content"`
+	TGMsgID    int    `json:"tg_msg_id,omitempty"`
+	ReplyToID  int    `json:"reply_to_id,omitempty"`
+	ReplyQuote string `json:"reply_quote,omitempty"`
+	MediaPath  string `json:"media_path,omitempty"`
+	MediaMIME  string `json:"media_mime,omitempty"`
+	CreatedAt  string `json:"created_at"`
 }
 
 func (s *Service) Record(accountID string, chatID int64, chatType string, senderID int64, senderName, role, content string, tgMsgID int) error {
-	_, err := s.st.DB().Exec(`INSERT INTO messages(account_id,chat_id,chat_type,sender_id,sender_name,role,content,tg_msg_id,created_at)
-		VALUES(?,?,?,?,?,?,?,?,?)`, accountID, chatID, chatType, senderID, senderName, role, content, tgMsgID, store.Now())
+	return s.RecordWithMeta(accountID, chatID, chatType, senderID, senderName, role, content, tgMsgID, 0, "", "", "")
+}
+
+func (s *Service) RecordWithMeta(accountID string, chatID int64, chatType string, senderID int64, senderName, role, content string, tgMsgID, replyToID int, replyQuote, mediaPath, mediaMIME string) error {
+	_, err := s.st.DB().Exec(`INSERT INTO messages(account_id,chat_id,chat_type,sender_id,sender_name,role,content,tg_msg_id,reply_to_id,reply_quote,media_path,media_mime,created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, accountID, chatID, chatType, senderID, senderName, role, content, tgMsgID, replyToID, replyQuote, mediaPath, mediaMIME, store.Now())
 	return err
+}
+
+// FindByTGMsgID looks up a previously recorded Telegram message in a chat.
+func (s *Service) FindByTGMsgID(accountID string, chatID int64, tgMsgID int) (*Entry, error) {
+	if tgMsgID <= 0 {
+		return nil, sql.ErrNoRows
+	}
+	var e Entry
+	err := s.st.DB().QueryRow(`SELECT id,role,sender_name,sender_id,content,tg_msg_id,reply_to_id,reply_quote,media_path,media_mime,created_at
+		FROM messages WHERE account_id=? AND chat_id=? AND tg_msg_id=? ORDER BY id DESC LIMIT 1`,
+		accountID, chatID, tgMsgID).Scan(&e.ID, &e.Role, &e.Sender, &e.SenderID, &e.Content,
+		&e.TGMsgID, &e.ReplyToID, &e.ReplyQuote, &e.MediaPath, &e.MediaMIME, &e.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &e, nil
 }
 
 // Recent returns the last n messages of a chat, oldest first.
 func (s *Service) Recent(accountID string, chatID int64, n int) ([]Entry, error) {
-	rows, err := s.st.DB().Query(`SELECT id,role,sender_name,sender_id,content,created_at FROM messages
+	rows, err := s.st.DB().Query(`SELECT id,role,sender_name,sender_id,content,tg_msg_id,reply_to_id,reply_quote,media_path,media_mime,created_at FROM messages
 		WHERE account_id=? AND chat_id=? ORDER BY id DESC LIMIT ?`, accountID, chatID, n)
 	if err != nil {
 		return nil, err
@@ -67,7 +92,8 @@ func (s *Service) Recent(accountID string, chatID int64, n int) ([]Entry, error)
 	var out []Entry
 	for rows.Next() {
 		var e Entry
-		if err := rows.Scan(&e.ID, &e.Role, &e.Sender, &e.SenderID, &e.Content, &e.CreatedAt); err != nil {
+		if err := rows.Scan(&e.ID, &e.Role, &e.Sender, &e.SenderID, &e.Content,
+			&e.TGMsgID, &e.ReplyToID, &e.ReplyQuote, &e.MediaPath, &e.MediaMIME, &e.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, e)

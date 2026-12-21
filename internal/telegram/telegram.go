@@ -23,6 +23,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -61,6 +62,9 @@ type Manager struct {
 	// account connects (login or Start) and the bio check has run.
 	// Set before Start.
 	OnConnected func(accountID string, bridge core.Bridge)
+	// DataDir is the platform data directory; incoming media is saved
+	// under <DataDir>/media/<accountID>/. Set before Start.
+	DataDir string
 
 	mu       sync.Mutex
 	accounts map[string]*account
@@ -257,9 +261,10 @@ type account struct {
 
 	cancel    context.CancelFunc
 	done      chan struct{}
-	connected atomic.Bool
-	selfID    atomic.Int64
-	runErr    atomic.Value // error
+	connected    atomic.Bool
+	selfID       atomic.Int64
+	selfUsername atomic.Value // string
+	runErr       atomic.Value // error
 }
 
 var _ core.Bridge = (*account)(nil)
@@ -280,6 +285,9 @@ func (a *account) stop() {
 func (a *account) setSelf(u *tg.User) {
 	if u != nil && u.ID != 0 {
 		a.selfID.Store(u.ID)
+		if u.Username != "" {
+			a.selfUsername.Store(u.Username)
+		}
 		a.peers.learnUser(u)
 	}
 }
@@ -290,7 +298,8 @@ func (a *account) handleMessage(e tg.Entities, msgClass tg.MessageClass) {
 	if !ok {
 		return // service messages etc. are not forwarded
 	}
-	in, ok := messageToIncoming(a.cfg.AccountID, a.cfg.OperatorUserID, msg, e)
+	selfUsername, _ := a.selfUsername.Load().(string)
+	in, ok := messageToIncomingWithSelf(a.cfg.AccountID, a.cfg.OperatorUserID, a.selfID.Load(), selfUsername, msg, e)
 	if !ok {
 		return
 	}
@@ -299,9 +308,25 @@ func (a *account) handleMessage(e tg.Entities, msgClass tg.MessageClass) {
 	if msg.Out && !in.IsOperator {
 		return
 	}
-	if a.mgr.onMessage != nil {
-		a.mgr.onMessage(in)
+	if a.mgr.onMessage == nil {
+		return
 	}
+	if img, hasImg := extractImageMedia(msg); hasImg && a.mgr.DataDir != "" && a.api != nil {
+		go func() {
+			dctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if path, err := a.downloadIncomingImage(dctx, in.ChatID, in.MsgID, img); err == nil {
+				in.MediaPath = path
+				in.MediaMIME = img.mime
+				if strings.TrimSpace(in.Text) == "" {
+					in.Text = "[圖片]"
+				}
+			}
+			a.mgr.onMessage(in)
+		}()
+		return
+	}
+	a.mgr.onMessage(in)
 }
 
 // sessionStorage is an in-memory gotd session.Storage that forwards every

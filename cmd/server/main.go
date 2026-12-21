@@ -177,6 +177,7 @@ func run() error {
 		return err
 	}
 	tgMgr := telegram.NewManager(pipe.OnMessage, saveSession)
+	tgMgr.DataDir = cfg.DataDir
 	tgMgr.BioCheck = func(accountID string) bool {
 		var v int
 		err := st.DB().QueryRow(`SELECT COALESCE(auto_bio,1) FROM accounts WHERE id=?`, accountID).Scan(&v)

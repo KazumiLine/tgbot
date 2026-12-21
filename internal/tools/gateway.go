@@ -127,6 +127,9 @@ type Spec struct {
 	// Everything not explicitly marked is treated as a write.
 	ReadOnly bool
 	Run      func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error)
+	// RunMulti optionally returns a multimodal ToolResult (e.g. text + image)
+	// via Eino's EnhancedInvokableTool interface.
+	RunMulti func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (*schema.ToolResult, error)
 }
 
 // Catalog returns all built-in tool specs (for admin permission page).
@@ -163,6 +166,112 @@ func (t *einoTool) Info(ctx context.Context) (*schema.ToolInfo, error) {
 
 func (t *einoTool) InvokableRun(ctx context.Context, argsJSON string, opts ...tool.Option) (string, error) {
 	return Execute(ctx, t.d, t.tc, t.spec, json.RawMessage(argsJSON))
+}
+
+// enhancedEinoTool implements tool.EnhancedInvokableTool for specs with RunMulti.
+type enhancedEinoTool struct {
+	spec Spec
+	d    *Deps
+	tc   core.ToolContext
+}
+
+func (t *enhancedEinoTool) Info(ctx context.Context) (*schema.ToolInfo, error) {
+	return (&einoTool{spec: t.spec, d: t.d, tc: t.tc}).Info(ctx)
+}
+
+func (t *enhancedEinoTool) InvokableRun(ctx context.Context, arg *schema.ToolArgument, opts ...tool.Option) (*schema.ToolResult, error) {
+	raw := ""
+	if arg != nil {
+		raw = arg.Text
+	}
+	return ExecuteMulti(ctx, t.d, t.tc, t.spec, json.RawMessage(raw))
+}
+
+func summarizeToolResult(tr *schema.ToolResult) string {
+	if tr == nil {
+		return ""
+	}
+	var parts []string
+	for _, p := range tr.Parts {
+		switch p.Type {
+		case schema.ToolPartTypeText:
+			if p.Text != "" {
+				parts = append(parts, p.Text)
+			}
+		case schema.ToolPartTypeImage:
+			mime := "image"
+			if p.Image != nil && p.Image.MIMEType != "" {
+				mime = p.Image.MIMEType
+			}
+			parts = append(parts, "["+mime+"]")
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+// ExecuteMulti runs a multimodal tool through the same audit-first and permission gateway as Execute.
+func ExecuteMulti(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, args json.RawMessage) (*schema.ToolResult, error) {
+	if spec.RunMulti == nil {
+		out, err := Execute(ctx, d, tc, spec, args)
+		if err != nil {
+			return nil, err
+		}
+		return &schema.ToolResult{Parts: []schema.ToolOutputPart{{Type: schema.ToolPartTypeText, Text: out}}}, nil
+	}
+	initiator := normalizeInitiator(tc.Initiator)
+	var intentID int64
+	if d.Store != nil {
+		intentID = d.Store.AuditIntent(tc.AccountID, initiator, spec.Name, string(args))
+	}
+	res, err := executeMultiInner(ctx, d, tc, spec, args)
+	if d.Store != nil {
+		errText := ""
+		if err != nil {
+			errText = err.Error()
+		}
+		d.Store.AuditFinish(intentID, summarizeToolResult(res), errText)
+	}
+	return res, err
+}
+
+func executeMultiInner(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, args json.RawMessage) (*schema.ToolResult, error) {
+	if tc.ReadOnly && !spec.ReadOnly {
+		return nil, fmt.Errorf("tool %s is not read-only; proactive/read-only runs cannot use it", spec.Name)
+	}
+	if d.Store != nil {
+		var enabled int
+		err := d.Store.DB().QueryRow(`SELECT enabled FROM tool_permissions WHERE account_id=? AND tool_name=?`,
+			tc.AccountID, spec.Name).Scan(&enabled)
+		if err == nil && enabled == 0 {
+			return nil, fmt.Errorf("tool %s is disabled", spec.Name)
+		}
+	}
+	if !categoryAllowed(tc, spec) {
+		return nil, fmt.Errorf("tool %s requires a full-access chat", spec.Name)
+	}
+	rs := d.runStateFor(tc.RunID)
+	callKey := spec.Name + "\x00" + string(args)
+	d.mu.Lock()
+	seen := rs.byCall[callKey]
+	d.mu.Unlock()
+	if seen >= 2 {
+		return nil, fmt.Errorf("重複呼叫已封鎖：%s 以相同參數已得到相同結果兩次，請用現有資料作答，不要再呼叫此工具", spec.Name)
+	}
+	res, err := spec.RunMulti(ctx, d, tc, args)
+	summary := summarizeToolResult(res)
+	errText := ""
+	if err != nil {
+		errText = err.Error()
+	}
+	sum := sha256.Sum256([]byte(summary + "\x00" + errText))
+	key := callKey + "\x00" + hex.EncodeToString(sum[:])
+	d.mu.Lock()
+	rs.counts[key]++
+	if rs.counts[key] > rs.byCall[callKey] {
+		rs.byCall[callKey] = rs.counts[key]
+	}
+	d.mu.Unlock()
+	return res, err
 }
 
 // normalizeInitiator maps tc.Initiator to the audit initiator_kind:
@@ -369,7 +478,11 @@ func BuildToolsForQuery(d *Deps, tc core.ToolContext, query string) []tool.BaseT
 	d.mu.Unlock()
 	out := make([]tool.BaseTool, 0, len(loaded))
 	for _, spec := range loaded {
-		out = append(out, &einoTool{spec: spec, d: d, tc: tc})
+		if spec.RunMulti != nil {
+			out = append(out, &enhancedEinoTool{spec: spec, d: d, tc: tc})
+		} else {
+			out = append(out, &einoTool{spec: spec, d: d, tc: tc})
+		}
 	}
 	return out
 }
