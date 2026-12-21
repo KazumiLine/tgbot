@@ -23,6 +23,7 @@ import (
 	"tgagent/internal/core"
 	"tgagent/internal/memory"
 	"tgagent/internal/store"
+	"tgagent/internal/vault"
 )
 
 // Categories gate tool access by chat full-access policy.
@@ -69,6 +70,7 @@ type Deps struct {
 	BrowserDir   string
 	CursorKey    string
 	Memory       *memory.Service
+	Vault        *vault.Service
 	Wallet       WalletIface
 	Schedule     ScheduleIface
 	WebSearchURL string // template containing {query}; empty = DuckDuckGo HTML
@@ -156,6 +158,7 @@ func Catalog() []Spec {
 	all = append(all, webSpecs()...)
 	all = append(all, memorySpecs()...)
 	all = append(all, peopleSpecs()...)
+	all = append(all, vaultSpecs()...)
 	all = append(all, scheduleSpecs()...)
 	all = append(all, walletSpecs()...)
 	all = append(all, metaSpecs()...)

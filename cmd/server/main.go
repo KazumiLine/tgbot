@@ -28,6 +28,7 @@ import (
 	"tgagent/internal/store"
 	"tgagent/internal/telegram"
 	"tgagent/internal/tools"
+	"tgagent/internal/vault"
 	"tgagent/internal/wallet"
 )
 
@@ -234,6 +235,7 @@ func run() error {
 		return err
 	}
 	mem := memory.New(st)
+	vaultSvc := vault.New(st, sec)
 	walletSvc := wallet.New(st, sec)
 	walletSvc.DataDir = cfg.DataDir
 	walletSvc.SignerMasterKeyPath = filepath.Join(cfg.DataDir, "master.key")
@@ -340,6 +342,7 @@ func run() error {
 			BrowserDir:      filepath.Join(cfg.DataDir, "browser-profile"),
 			CursorKey:       cursorKey,
 			Memory:          mem,
+			Vault:           vaultSvc,
 			Wallet:          &walletAdapter{svc: walletSvc, notify: pipe.NotifyOperator, accountID: accountID, pipe: pipe, st: st},
 			Schedule:        sched,
 			WebSearchURL:    st.GetSetting("web_search_url"),
@@ -361,7 +364,7 @@ func run() error {
 	api := &adminapi.Server{
 		Store: st, Secrets: sec, DataDir: cfg.DataDir,
 		AdminUser: cfg.AdminUser, AdminPass: cfg.AdminPass,
-		TG: tgAdapter{m: tgMgr}, Wallet: walletSvc, Scheduler: sched, Memory: mem,
+		TG: tgAdapter{m: tgMgr}, Wallet: walletSvc, Scheduler: sched, Memory: mem, Vault: vaultSvc,
 		Static: static,
 	}
 	generated, err := api.EnsureAdmin()

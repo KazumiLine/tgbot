@@ -23,6 +23,7 @@ import (
 	"tgagent/internal/secrets"
 	"tgagent/internal/store"
 	"tgagent/internal/tools"
+	"tgagent/internal/vault"
 	"tgagent/internal/wallet"
 )
 
@@ -58,6 +59,7 @@ type Server struct {
 	Wallet    *wallet.Service
 	Scheduler *scheduler.Service
 	Memory    *memory.Service
+	Vault     *vault.Service
 	Static    http.Handler
 
 	mu        sync.Mutex
@@ -133,6 +135,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/people", s.auth(s.createPerson))
 	mux.HandleFunc("PUT /api/people/{account_id}/{tg_user_id}", s.auth(s.updatePerson))
 	mux.HandleFunc("DELETE /api/people/{account_id}/{tg_user_id}", s.auth(s.deletePerson))
+	mux.HandleFunc("GET /api/vault", s.auth(s.listVault))
+	mux.HandleFunc("POST /api/vault", s.auth(s.createVault))
+	mux.HandleFunc("PUT /api/vault/{id}", s.auth(s.updateVault))
+	mux.HandleFunc("DELETE /api/vault/{id}", s.auth(s.deleteVault))
 	mux.HandleFunc("POST /api/memories/{id}/approve", s.auth(readOnly("memory review is done in Telegram; the admin backend is read-only")))
 	mux.HandleFunc("POST /api/memories/{id}/reject", s.auth(readOnly("memory review is done in Telegram; the admin backend is read-only")))
 	mux.HandleFunc("GET /api/settings", s.auth(s.getSettings))
