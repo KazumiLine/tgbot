@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -183,7 +184,47 @@ func (t *einoTool) Info(ctx context.Context) (*schema.ToolInfo, error) {
 }
 
 func (t *einoTool) InvokableRun(ctx context.Context, argsJSON string, opts ...tool.Option) (string, error) {
-	return Execute(ctx, t.d, t.tc, t.spec, json.RawMessage(argsJSON))
+	out, err := Execute(ctx, t.d, t.tc, t.spec, json.RawMessage(argsJSON))
+	return toolResultForModel(ctx, out, err)
+}
+
+// toolResultForModel converts a recoverable tool failure into a tool
+// result string handed back to the LLM, so Eino's ToolNode does not
+// abort the whole agent run (e.g. bash exit status 1 from a bad SQL
+// column). Execute/ExecuteMulti themselves keep returning the Go error,
+// so audit_logs still records status='error' with the original output
+// and error text, and direct callers keep their behaviour.
+//
+// Only run cancellation/deadline (ctx.Err() != nil, or the error itself
+// is context.Canceled / context.DeadlineExceeded) still propagates as a
+// Go error so the run stops. There is no explicit halt sentinel: sudo /
+// approval requests already return a normal result string.
+func toolResultForModel(ctx context.Context, out string, err error) (string, error) {
+	if err == nil || toolErrorAbortsRun(ctx, err) {
+		return out, err
+	}
+	msg := "[tool error: " + err.Error() + "]"
+	if strings.TrimSpace(out) != "" {
+		return strings.TrimRight(out, "\n") + "\n" + msg, nil
+	}
+	return msg, nil
+}
+
+func toolErrorAbortsRun(ctx context.Context, err error) bool {
+	return ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func toolMultiResultForModel(ctx context.Context, res *schema.ToolResult, err error) (*schema.ToolResult, error) {
+	if err == nil || toolErrorAbortsRun(ctx, err) {
+		return res, err
+	}
+	text, _ := toolResultForModel(ctx, summarizeToolResult(res), err)
+	parts := []schema.ToolOutputPart{}
+	if res != nil {
+		parts = append(parts, res.Parts...)
+	}
+	parts = append(parts, schema.ToolOutputPart{Type: schema.ToolPartTypeText, Text: text})
+	return &schema.ToolResult{Parts: parts}, nil
 }
 
 // enhancedEinoTool implements tool.EnhancedInvokableTool for specs with RunMulti.
@@ -202,7 +243,8 @@ func (t *enhancedEinoTool) InvokableRun(ctx context.Context, arg *schema.ToolArg
 	if arg != nil {
 		raw = arg.Text
 	}
-	return ExecuteMulti(ctx, t.d, t.tc, t.spec, json.RawMessage(raw))
+	res, err := ExecuteMulti(ctx, t.d, t.tc, t.spec, json.RawMessage(raw))
+	return toolMultiResultForModel(ctx, res, err)
 }
 
 func summarizeToolResult(tr *schema.ToolResult) string {
