@@ -362,6 +362,7 @@ func (r *Runner) NewAgent(ctx context.Context, p Profile, instruction string,
 		runner:                       r,
 		modelName:                    p.Model,
 		maxIterations:                maxIterations,
+		readOnlyMap:                  buildReadOnlyMap(tools),
 	}
 	ag, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
 		Name: "tgagent", Description: "Telegram agent",

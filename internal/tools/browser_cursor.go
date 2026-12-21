@@ -166,7 +166,7 @@ func browserSpecs() []Spec {
 				}
 				return imageToolResult("Screenshot saved to "+path, buf, "image/png"), nil
 			}},
-		{Name: "view_image", Category: CatHost,
+		{Name: "view_image", Category: CatHost, ConcurrentSafe: true,
 			Desc:   "Load a readable image file (e.g. screenshot or downloaded Telegram photo) so you can inspect it visually",
 			Schema: objSchema(`"path":`+strProp("image file path"), "path"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {

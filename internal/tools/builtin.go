@@ -248,7 +248,7 @@ func hostSpecs() []Spec {
 				}
 				return text, nil
 			}},
-		{Name: "file_read", Category: CatHost, Desc: "Read a local file",
+		{Name: "file_read", Category: CatHost, ConcurrentSafe: true, Desc: "Read a local file",
 			Schema: objSchema(`"path":`+strProp("file path"), "path"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
 				path, err := d.checkPath(argStr(args, "path"))
@@ -276,7 +276,7 @@ func hostSpecs() []Spec {
 				}
 				return "written", os.WriteFile(p, []byte(argStr(args, "content")), 0o644)
 			}},
-		{Name: "file_list", Category: CatHost, Desc: "List a directory",
+		{Name: "file_list", Category: CatHost, ConcurrentSafe: true, Desc: "List a directory",
 			Schema: objSchema(`"path":`+strProp("directory path"), "path"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
 				path, err := d.checkPath(argStr(args, "path"))

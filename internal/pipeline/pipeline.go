@@ -75,6 +75,10 @@ type Service struct {
 	// Debounce overrides the per-chat batching quiet window (nil =
 	// DefaultDebounce, random 10-20s, at runtime; no delay under go test).
 	Debounce *DebounceConfig
+
+	// MaxSubagentsPerAccount caps concurrent background subagents per account (default 5).
+	MaxSubagentsPerAccount int
+	subagents              *subagentManager
 }
 
 type activeRun struct {
@@ -537,6 +541,9 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	deps.HandoffDepth = depth
 	deps.Handoff = func(hctx context.Context, htc core.ToolContext, to, task, bounds, expected string) (string, error) {
 		return s.handoff(hctx, htc, to, task, bounds, expected, depth)
+	}
+	deps.SpawnSubagent = func(sctx context.Context, stc core.ToolContext, task, expected string, readOnly bool) (string, error) {
+		return s.spawnSubagent(sctx, stc, task, expected, readOnly, depth)
 	}
 	deps.ToolSelector = s.makeToolSelector(ctx, acct)
 	if deps.RequestApproval == nil {

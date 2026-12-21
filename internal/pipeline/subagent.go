@@ -1,0 +1,283 @@
+package pipeline
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"tgagent/internal/core"
+	"tgagent/internal/secrets"
+)
+
+const (
+	defaultMaxSubagentsPerAccount = 5
+	maxSubagentNestingDepth       = 3
+	subagentJobTimeout            = 5 * time.Minute
+)
+
+type subagentJob struct {
+	id         string
+	accountID  string
+	chatID     int64
+	chatType   string
+	senderID   int64
+	senderName string
+	fullAccess bool
+	readOnly   bool
+	depth      int
+	task       string
+	expected   string
+}
+
+type subagentManager struct {
+	mu      sync.Mutex
+	active  map[string]int
+	queues  map[string][]*subagentJob
+	baseCtx context.Context
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+}
+
+func (s *Service) getSubagentManager() *subagentManager {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.subagents == nil {
+		bctx, cancel := context.WithCancel(context.Background())
+		s.subagents = &subagentManager{
+			active:  map[string]int{},
+			queues:  map[string][]*subagentJob{},
+			baseCtx: bctx,
+			cancel:  cancel,
+		}
+	}
+	return s.subagents
+}
+
+func (s *Service) subagentConcurrencyCap() int {
+	if s.MaxSubagentsPerAccount > 0 {
+		return s.MaxSubagentsPerAccount
+	}
+	return defaultMaxSubagentsPerAccount
+}
+
+// WaitSubagents blocks until all launched background subagent goroutines exit.
+func (s *Service) WaitSubagents() {
+	s.mu.Lock()
+	mgr := s.subagents
+	s.mu.Unlock()
+	if mgr != nil {
+		mgr.wg.Wait()
+	}
+}
+
+// ShutdownSubagents cancels all running/queued background subagents and waits for them.
+func (s *Service) ShutdownSubagents() {
+	s.mu.Lock()
+	mgr := s.subagents
+	s.mu.Unlock()
+	if mgr != nil {
+		mgr.cancel()
+		mgr.wg.Wait()
+	}
+}
+
+// spawnSubagent queues or immediately starts a scoped background subagent and
+// returns its job_id without blocking the parent turn.
+func (s *Service) spawnSubagent(_ context.Context, tc core.ToolContext, task, expected string, readOnly bool, parentDepth int) (string, error) {
+	if parentDepth >= maxSubagentNestingDepth {
+		return "", fmt.Errorf("subagent refused: maximum nesting depth (%d) reached", maxSubagentNestingDepth)
+	}
+	effectiveReadOnly := readOnly || tc.ReadOnly
+	effectiveFullAccess := !effectiveReadOnly && tc.FullAccess
+
+	job := &subagentJob{
+		id:         "sub_" + secrets.NewID(),
+		accountID:  tc.AccountID,
+		chatID:     tc.ChatID,
+		chatType:   tc.ChatType,
+		senderID:   tc.SenderID,
+		senderName: tc.SenderName,
+		fullAccess: effectiveFullAccess,
+		readOnly:   effectiveReadOnly,
+		depth:      parentDepth + 1,
+		task:       task,
+		expected:   expected,
+	}
+
+	mgr := s.getSubagentManager()
+	capN := s.subagentConcurrencyCap()
+
+	mgr.mu.Lock()
+	status := "running"
+	if mgr.active[job.accountID] < capN {
+		mgr.active[job.accountID]++
+		mgr.wg.Add(1)
+		go s.runSubagentWorker(mgr, job)
+	} else {
+		mgr.queues[job.accountID] = append(mgr.queues[job.accountID], job)
+		status = "queued"
+	}
+	mgr.mu.Unlock()
+
+	if s.Store != nil {
+		s.Store.LogChat("info", job.accountID, job.chatID,
+			fmt.Sprintf("background subagent %s %s (depth=%d read_only=%v)", job.id, status, job.depth, job.readOnly))
+	}
+
+	resp, _ := json.Marshal(map[string]any{
+		"job_id":    job.id,
+		"status":    status,
+		"read_only": job.readOnly,
+		"depth":     job.depth,
+		"message":   "Background subagent started. Its result will be injected into this chat automatically when finished.",
+	})
+	return string(resp), nil
+}
+
+func (s *Service) runSubagentWorker(mgr *subagentManager, first *subagentJob) {
+	defer mgr.wg.Done()
+	job := first
+	for job != nil {
+		s.executeSubagentJob(mgr.baseCtx, job)
+
+		// Drain next queued job for this account under lock so concurrency cap holds.
+		mgr.mu.Lock()
+		q := mgr.queues[job.accountID]
+		if len(q) > 0 && mgr.baseCtx.Err() == nil {
+			next := q[0]
+			if len(q) == 1 {
+				delete(mgr.queues, job.accountID)
+			} else {
+				mgr.queues[job.accountID] = q[1:]
+			}
+			job = next
+		} else {
+			mgr.active[job.accountID]--
+			if mgr.active[job.accountID] <= 0 {
+				delete(mgr.active, job.accountID)
+			}
+			job = nil
+		}
+		mgr.mu.Unlock()
+	}
+}
+
+func (s *Service) executeSubagentJob(baseCtx context.Context, job *subagentJob) {
+	ctx, cancel := context.WithTimeout(baseCtx, subagentJobTimeout)
+	defer cancel()
+
+	acct, err := s.LoadAccount(job.accountID)
+	if err != nil || !acct.Enabled {
+		s.deliverSubagentResult(job, "", fmt.Errorf("account unavailable: %v", err))
+		return
+	}
+	profile, err := s.LoadProfile(acct.ModelProfileID)
+	if err != nil {
+		s.deliverSubagentResult(job, "", fmt.Errorf("model profile unavailable: %v", err))
+		return
+	}
+
+	prompt := fmt.Sprintf("Background subagent task (job_id=%s):\n%s", job.id, job.task)
+	if job.expected != "" {
+		prompt += "\nExpected deliverable:\n" + job.expected
+	}
+	if job.readOnly {
+		prompt += "\nConstraint: read-only mode (do not modify files or external state)."
+	}
+
+	chatType := job.chatType
+	if chatType == "" {
+		chatType = "private"
+	}
+	synthetic := core.IncomingMessage{
+		AccountID:  job.accountID,
+		ChatID:     job.chatID,
+		ChatType:   chatType,
+		SenderID:   job.senderID,
+		SenderName: "subagent",
+		Text:       prompt,
+		At:         time.Now(),
+	}
+	pol := chatPolicy{Found: true, Accepted: true, FullAccess: job.fullAccess}
+	out, runErr := s.runAgent(ctx, acct, profile, synthetic, pol, runOptions{
+		initiator:      "subagent",
+		overridePrompt: prompt,
+		readOnly:       job.readOnly,
+		fullAccess:     job.fullAccess,
+		suppressSend:   true,
+		skipLearning:   true,
+		handoffDepth:   job.depth,
+	})
+	s.deliverSubagentResult(job, out, runErr)
+}
+
+// deliverSubagentResult injects the completed subagent result into the parent
+// chat's mid-turn steering buffer if the parent is actively running, or wakes
+// the parent chat queue to handle it on the next turn.
+func (s *Service) deliverSubagentResult(job *subagentJob, out string, runErr error) {
+	status := "ok"
+	body := strings.TrimSpace(out)
+	if runErr != nil {
+		status = "error"
+		body = runErr.Error()
+	}
+	if body == "" {
+		body = "(empty result)"
+	}
+	notice := fmt.Sprintf("[Background subagent %s completed (status=%s)]:\n%s", job.id, status, body)
+
+	if s.Store != nil {
+		s.Store.LogChat("info", job.accountID, job.chatID,
+			fmt.Sprintf("background subagent %s finished (status=%s)", job.id, status))
+	}
+
+	pol := s.policy(job.accountID, job.chatID)
+	if !pol.Found {
+		pol = chatPolicy{Found: true, Accepted: true, FullAccess: job.fullAccess}
+	}
+	chatType := job.chatType
+	if chatType == "" {
+		chatType = "private"
+	}
+	msg := core.IncomingMessage{
+		AccountID:  job.accountID,
+		ChatID:     job.chatID,
+		ChatType:   chatType,
+		SenderID:   job.senderID,
+		SenderName: "subagent:" + job.id,
+		Text:       notice,
+		IsOperator: job.fullAccess,
+		At:         time.Now(),
+	}
+
+	key := fmt.Sprintf("%s:%d", job.accountID, job.chatID)
+	s.mu.Lock()
+	if s.queues == nil {
+		s.queues = map[string]*chatQueue{}
+	}
+	q, ok := s.queues[key]
+	if !ok {
+		q = &chatQueue{}
+		s.queues[key] = q
+	}
+	s.mu.Unlock()
+
+	q.mu.Lock()
+	if q.running && q.steerable {
+		q.steering = append(q.steering, msg)
+		q.mu.Unlock()
+		return
+	}
+	if s.Memory != nil {
+		_ = s.Memory.Record(job.accountID, job.chatID, chatType, 0, msg.SenderName, "user", notice, 0)
+	}
+	q.pending = append(q.pending, msg)
+	if q.timer != nil {
+		q.timer.Stop()
+	}
+	q.timer = time.AfterFunc(s.debounceDelay(), func() { s.flush(key, q, pol) })
+	q.mu.Unlock()
+}

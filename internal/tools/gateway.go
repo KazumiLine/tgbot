@@ -95,6 +95,9 @@ type Deps struct {
 	// run). message_bot is refused at depth >= 3; the pipeline
 	// sets depth+1 for the delegated run.
 	HandoffDepth int
+	// SpawnSubagent launches a non-blocking background subagent for this
+	// account/chat (pipeline injects). Nil = unavailable.
+	SpawnSubagent func(ctx context.Context, tc core.ToolContext, task, expected string, readOnly bool) (string, error)
 	// NotifyOperator sends a message to the operator's private chat.
 	NotifyOperator func(ctx context.Context, accountID, text string) error
 	// RequestApproval records a pending approval (sudo/memory) and notifies operator.
@@ -270,6 +273,10 @@ type Spec struct {
 	// (proactive) only gets these; Execute rejects the rest.
 	// Everything not explicitly marked is treated as a write.
 	ReadOnly bool
+	// ConcurrentSafe marks non-mutating tools (such as file_read/file_list)
+	// that are safe to run in parallel within a single model step even when
+	// not exposed to proactive ReadOnly runs.
+	ConcurrentSafe bool
 	Run      func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error)
 	// RunMulti optionally returns a multimodal ToolResult (e.g. text + image)
 	// via Eino's EnhancedInvokableTool interface.
@@ -290,6 +297,7 @@ func Catalog() []Spec {
 	all = append(all, scheduleSpecs()...)
 	all = append(all, walletSpecs()...)
 	all = append(all, metaSpecs()...)
+	all = append(all, subagentSpecs()...)
 	return all
 }
 
@@ -298,6 +306,8 @@ type einoTool struct {
 	d    *Deps
 	tc   core.ToolContext
 }
+
+func (t *einoTool) IsReadOnly() bool { return t.spec.ReadOnly || t.spec.ConcurrentSafe }
 
 func (t *einoTool) Info(ctx context.Context) (*schema.ToolInfo, error) {
 	info := &schema.ToolInfo{Name: t.spec.Name, Desc: t.spec.Desc}
@@ -434,6 +444,8 @@ type enhancedEinoTool struct {
 	d    *Deps
 	tc   core.ToolContext
 }
+
+func (t *enhancedEinoTool) IsReadOnly() bool { return t.spec.ReadOnly || t.spec.ConcurrentSafe }
 
 func (t *enhancedEinoTool) Info(ctx context.Context) (*schema.ToolInfo, error) {
 	return (&einoTool{spec: t.spec, d: t.d, tc: t.tc}).Info(ctx)

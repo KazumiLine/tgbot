@@ -61,7 +61,9 @@ func TestMidTurnSteeringAndUnreadRequeue(t *testing.T) {
 	releaseRun := make(chan struct{})
 	secondRunDone := make(chan []*agent.Message, 1)
 
+	var drainMu sync.Mutex
 	var drainedMsgs []agent.SteeringMessage
+	turn1Done := make(chan struct{})
 	fr := &steeringFakeRunner{}
 	fr.onRun = func(ctx context.Context, call int, history []*agent.Message) (*agent.Result, error) {
 		if call == 1 {
@@ -70,9 +72,11 @@ func TestMidTurnSteeringAndUnreadRequeue(t *testing.T) {
 			// Drain mid-turn steering from context hooks.
 			// Use a real DrainSteering call via a small helper:
 			if h := agent.RunHooksFromContext(ctx); h != nil && h.DrainSteering != nil {
+				drainMu.Lock()
 				drainedMsgs = h.DrainSteering()
+				drainMu.Unlock()
 			}
-			// Simulate a late message arriving AFTER draining (right before return).
+			close(turn1Done)
 			return &agent.Result{Text: "turn 1 done"}, nil
 		}
 		secondRunDone <- history
@@ -105,11 +109,17 @@ func TestMidTurnSteeringAndUnreadRequeue(t *testing.T) {
 	})
 	close(releaseRun)
 
-	// Wait briefly for turn 1 to finish.
-	time.Sleep(100 * time.Millisecond)
-
-	if len(drainedMsgs) != 1 || drainedMsgs[0].Text != "change focus to B" {
-		t.Fatalf("expected steering message to be drained mid-turn, got %+v", drainedMsgs)
+	select {
+	case <-turn1Done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for turn 1 to finish")
+	}
+	time.Sleep(20 * time.Millisecond)
+	drainMu.Lock()
+	gotDrained := append([]agent.SteeringMessage(nil), drainedMsgs...)
+	drainMu.Unlock()
+	if len(gotDrained) != 1 || gotDrained[0].Text != "change focus to B" {
+		t.Fatalf("expected steering message to be drained mid-turn, got %+v", gotDrained)
 	}
 
 	// Verify raw user text was stored cleanly in memory (no <system-reminder> wrapper).

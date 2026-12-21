@@ -84,6 +84,7 @@ type loopMiddleware struct {
 	runner        *Runner
 	modelName     string
 	maxIterations int
+	readOnlyMap   map[string]bool
 
 	mu                   sync.Mutex
 	iteration            int
@@ -92,6 +93,7 @@ type loopMiddleware struct {
 	lastPromptTokens     int
 	lastMsgCountAtReport int
 	summaryCache         tier2SummaryCache
+	currentStep          *stepCoordinator
 }
 
 func (mw *loopMiddleware) snapshot() (msgs []*schema.Message, stopReason string) {
@@ -221,6 +223,11 @@ func (mw *loopMiddleware) AfterModelRewriteState(
 	}
 	mw.lastMessages = make([]*schema.Message, len(state.Messages))
 	copy(mw.lastMessages, state.Messages)
+	if last != nil && len(last.ToolCalls) > 0 {
+		mw.currentStep = newStepCoordinator(last.ToolCalls, mw.readOnlyMap)
+	} else {
+		mw.currentStep = nil
+	}
 	mw.mu.Unlock()
 	return ctx, state, nil
 }
