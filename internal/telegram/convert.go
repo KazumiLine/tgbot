@@ -21,6 +21,16 @@ func userDisplayName(u *tg.User) string {
 	return u.Username
 }
 
+// senderUsernameOf returns the sender user's @username (without @), if any.
+func senderUsernameOf(msg *tg.Message, e tg.Entities) string {
+	if p, ok := msg.FromID.(*tg.PeerUser); ok {
+		if u := e.Users[p.UserID]; u != nil {
+			return u.Username
+		}
+	}
+	return ""
+}
+
 // senderOf extracts the sender chat-ID-convention ID and display name.
 // Channel posts report the channel itself as sender.
 func senderOf(msg *tg.Message, e tg.Entities) (int64, string) {
@@ -160,20 +170,21 @@ func messageToIncomingWithSelf(accountID string, operatorID, selfID int64, selfU
 	replyID, replyQuote := replyInfo(msg)
 	mentioned, mentions := extractMentions(msg, e, selfID, selfUsername)
 	return core.IncomingMessage{
-		AccountID:  accountID,
-		ChatID:     chatID,
-		ChatType:   chatType,
-		ChatTitle:  title,
-		SenderID:   senderID,
-		SenderName: senderName,
-		Text:       msg.Message,
-		MsgID:      msg.ID,
-		ReplyToID:  replyID,
-		ReplyQuote: replyQuote,
-		Mentioned:  mentioned,
-		Mentions:   strings.Join(mentions, ","),
-		IsOperator: operatorID != 0 && senderID == operatorID,
-		At:         time.Unix(int64(msg.Date), 0).UTC(),
+		AccountID:      accountID,
+		ChatID:         chatID,
+		ChatType:       chatType,
+		ChatTitle:      title,
+		SenderID:       senderID,
+		SenderName:     senderName,
+		SenderUsername: senderUsernameOf(msg, e),
+		Text:           msg.Message,
+		MsgID:          msg.ID,
+		ReplyToID:      replyID,
+		ReplyQuote:     replyQuote,
+		Mentioned:      mentioned,
+		Mentions:       strings.Join(mentions, ","),
+		IsOperator:     operatorID != 0 && senderID == operatorID,
+		At:             time.Unix(int64(msg.Date), 0).UTC(),
 	}, true
 }
 

@@ -8,7 +8,7 @@ package telegram
 // an "AI 助理" marker, appending it to whatever bio already exists
 // instead of overwriting it. The telegram package has no store
 // dependency: main injects Manager.BioCheck to read the per-account
-// auto_bio flag (nil means always on, matching the DB default of 1).
+// auto_bio flag (nil leaves the bio untouched).
 
 import (
 	"context"
@@ -105,13 +105,67 @@ func (a *account) ensureAIBio(ctx context.Context) {
 	}
 }
 
-// notifyConnected runs the post-connect hooks: AI bio (unless BioCheck
-// disables it for this account) and the optional OnConnected callback.
+// StripAIBioMarker removes the auto-added "AI 助理" marker from a bio,
+// preserving any user-written text. Only the exact marker (bio is just
+// "AI 助理") or the appended " | AI 助理" suffix is removed; other text
+// mentioning AI is left untouched. Returns the new bio and whether it
+// changed.
+func StripAIBioMarker(current string) (string, bool) {
+	cur := strings.TrimSpace(current)
+	if cur == AIBioMarker {
+		return "", true
+	}
+	suffix := " | " + AIBioMarker
+	if strings.HasSuffix(cur, suffix) {
+		return strings.TrimSpace(strings.TrimSuffix(cur, suffix)), true
+	}
+	return cur, false
+}
+
+// setBio sets the bio, allowing an empty value (UpdateProfile treats
+// empty as "leave unchanged").
+func (a *account) setBio(ctx context.Context, bio string) error {
+	if err := a.ready(); err != nil {
+		return err
+	}
+	_, err := withFloodRetry(ctx, realSleep, func() (tg.UserClass, error) {
+		req := &tg.AccountUpdateProfileRequest{}
+		req.SetAbout(bio)
+		return a.api.AccountUpdateProfile(ctx, req)
+	})
+	return err
+}
+
+// removeAIBio clears the auto-added AI marker when auto_bio is off.
+func (a *account) removeAIBio(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	full, err := a.api.UsersGetFullUser(ctx, &tg.InputUserSelf{})
+	if err != nil || full == nil {
+		log.Printf("telegram: account %s: get full user for bio cleanup failed: %v", a.cfg.AccountID, err)
+		return
+	}
+	next, changed := StripAIBioMarker(full.FullUser.About)
+	if !changed {
+		return
+	}
+	if err := a.setBio(ctx, next); err != nil {
+		log.Printf("telegram: account %s: remove AI bio marker failed: %v", a.cfg.AccountID, err)
+		return
+	}
+	log.Printf("telegram: account %s: AI marker removed from bio", a.cfg.AccountID)
+}
+
+// notifyConnected runs the post-connect hooks: AI bio when BioCheck
+// enables it for this account (otherwise the auto-added AI marker is
+// removed), and the optional OnConnected callback.
 // Called in its own goroutine after the account is connected; it must
 // not block the updates loop.
 func (m *Manager) notifyConnected(ctx context.Context, a *account) {
-	if m.BioCheck == nil || m.BioCheck(a.cfg.AccountID) {
+	if m.BioCheck != nil && m.BioCheck(a.cfg.AccountID) {
 		a.ensureAIBio(ctx)
+	} else if m.BioCheck != nil && a.api != nil {
+		a.removeAIBio(ctx)
 	}
 	if m.OnConnected != nil {
 		m.OnConnected(a.cfg.AccountID, a)

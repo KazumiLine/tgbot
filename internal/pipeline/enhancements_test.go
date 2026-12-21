@@ -153,8 +153,12 @@ func TestReplyContextAndMultimodalHistory(t *testing.T) {
 	hist := svc.buildHistoryCtx(context.Background(), acct, core.IncomingMessage{
 		AccountID: "a1", ChatID: -200, ChatType: "group", MsgID: 80, Mentioned: true,
 	})
-	if len(hist) != 1 {
-		t.Fatalf("len(hist) = %d, want 1", len(hist))
+	// The image message plus the volatile tail block (mention marker).
+	if len(hist) != 2 {
+		t.Fatalf("len(hist) = %d, want 2", len(hist))
+	}
+	if !strings.Contains(hist[1].Content, "[Mentioned you]") {
+		t.Fatalf("mention marker missing from tail block: %q", hist[1].Content)
 	}
 	m := hist[0]
 	if len(m.UserInputMultiContent) != 2 {
@@ -163,9 +167,6 @@ func TestReplyContextAndMultimodalHistory(t *testing.T) {
 	txt := m.UserInputMultiContent[0].Text
 	if !strings.Contains(txt, `[Replying to Bob: "live telegram message"]`) {
 		t.Fatalf("missing live reply context in %q", txt)
-	}
-	if !strings.Contains(txt, "[Mentioned you]") {
-		t.Fatalf("missing mention marker in %q", txt)
 	}
 	imgPart := m.UserInputMultiContent[1].Image
 	if imgPart == nil || imgPart.Base64Data == nil || *imgPart.Base64Data == "" || imgPart.MIMEType != "image/png" {

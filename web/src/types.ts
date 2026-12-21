@@ -128,17 +128,47 @@ export interface PaymentIntent {
 }
 
 export interface Routine {
-  id: number;
-  account_id: number;
+  id: string;
+  account_id: string;
   name: string;
-  kind: 'routine' | 'proactive' | 'heartbeat';
+  kind: 'routine' | 'proactive' | 'heartbeat' | 'goal';
   prompt: string;
   chat_id: number;
   interval_minutes: number;
+  cron_expr?: string;
+  run_at?: string;
+  timezone?: string;
+  trigger_type?: string;
+  trigger_condition?: string;
+  outcome?: string;
   enabled: boolean;
   next_run_at: string;
   last_status: string;
   fail_count: number;
+}
+
+export interface WCPaymentRequest {
+  id: string;
+  account_id: string;
+  chat_id: number;
+  chain: string;
+  chain_id: string;
+  token: string;
+  token_address?: string;
+  to_address: string;
+  amount: string;
+  memo?: string;
+  wc_uri: string;
+  qr_path?: string;
+  wallet_address?: string;
+  status: string;
+  tx_hash?: string;
+  explorer_url?: string;
+  error?: string;
+  deep_links?: Record<string, string>;
+  created_at: string;
+  updated_at: string;
+  expires_at: string;
 }
 
 export interface AuditEntry {
@@ -157,9 +187,15 @@ export interface UsageRow {
   calls: number;
   prompt_tokens: number;
   completion_tokens: number;
+  cached_tokens?: number;
+  /** 0..1 */
+  cache_hit_rate?: number;
 }
 
 export interface LogEntry {
+  id?: number;
+  account_id?: string;
+  chat_id?: number;
   level: string;
   message: string;
   created_at: string;
@@ -179,6 +215,7 @@ export interface Settings {
   tron_grid_api_key_set: boolean;
   cursor_api_key_set: boolean;
   energy_provider: string;
+  walletconnect_project_id?: string;
 }
 
 export interface Dashboard {
@@ -194,6 +231,9 @@ export interface Dashboard {
     prompt_tokens: number;
     completion_tokens: number;
     calls: number;
+    cached_tokens?: number;
+    /** 0..1 */
+    cache_hit_rate?: number;
   };
   recent_audit: AuditEntry[];
 }

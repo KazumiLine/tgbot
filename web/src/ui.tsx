@@ -141,6 +141,12 @@ export function fmtNum(v: number | string | null | undefined): string {
   return Number.isNaN(n) ? String(v) : n.toLocaleString('zh-TW');
 }
 
+/** Formats a 0..1 ratio as a percentage with one decimal (e.g. 62.5%). */
+export function fmtPct(v: number | null | undefined): string {
+  if (v === null || v === undefined || Number.isNaN(Number(v))) return '—';
+  return `${(Number(v) * 100).toFixed(1)}%`;
+}
+
 export function confirmDelete(name: string): boolean {
   return window.confirm(`確定要刪除「${name}」嗎？此動作無法復原。`);
 }

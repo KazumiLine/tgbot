@@ -49,7 +49,8 @@ func (s *Service) handleRemember(msg core.IncomingMessage) bool {
 	lt, err := s.Memory.AddApproved(msg.AccountID, scope, msg.ChatID, content, source)
 	if err != nil {
 		s.Store.AuditFinish(auditID, "", err.Error())
-		s.sendBubbles(ctx, msg.AccountID, msg.ChatID, "記住失敗："+err.Error(), 0)
+		s.Store.LogChat("error", msg.AccountID, msg.ChatID, "記住 failed: "+err.Error())
+		s.sendBubbles(ctx, msg.AccountID, msg.ChatID, "剛剛沒記成功，晚點再試一次。", 0)
 		return true
 	}
 	s.Store.AuditFinish(auditID, "approved memory "+lt.ID, "")
@@ -71,7 +72,8 @@ func (s *Service) handleOperatorCommand(msg core.IncomingMessage) bool {
 		reply := "已回答 " + id
 		errText := ""
 		if err != nil {
-			reply, errText = "回答失敗："+err.Error(), err.Error()
+			reply, errText = "剛剛沒送出成功，晚點再試一次。", err.Error()
+			s.Store.LogChat("error", msg.AccountID, msg.ChatID, "answer "+id+" failed: "+err.Error())
 		} else if n, _ := res.RowsAffected(); n == 0 {
 			reply = "找不到待回答的問題 " + id + "（可能已逾時或已回答）"
 			errText = "no pending approval"
@@ -122,7 +124,8 @@ func (s *Service) handleOperatorCommand(msg core.IncomingMessage) bool {
 			grantScope, chatID = "chat", originChat
 		}
 		if err := s.CreateGrant(accountID, grantScope, chatID, kind, pattern); err != nil {
-			return "（grant 建立失敗：" + err.Error() + "）"
+			s.Store.LogChat("error", accountID, originChat, "grant create failed: "+err.Error())
+			return "（這次授權沒存成功）"
 		}
 		if scope == "chat" {
 			return fmt.Sprintf("（已授權本對話同類自動核准 pattern=%s）", pattern)
@@ -141,7 +144,8 @@ func (s *Service) handleOperatorCommand(msg core.IncomingMessage) bool {
 			var err error
 			reply, err = s.ApprovePayment(ctx, accountID, id)
 			if err != nil {
-				reply, errText = "付款處理失敗: "+err.Error(), err.Error()
+				reply, errText = "付款沒有處理成功，詳細原因記在後台日誌。", err.Error()
+				s.Store.LogChat("error", accountID, msg.ChatID, "payment "+verb+" "+id+" failed: "+err.Error())
 			} else {
 				reply += maybeGrant("payment", PaymentPattern(asset, toAddr))
 			}
@@ -149,7 +153,8 @@ func (s *Service) handleOperatorCommand(msg core.IncomingMessage) bool {
 			var err error
 			reply, err = s.RejectPayment(ctx, accountID, id)
 			if err != nil {
-				reply, errText = "付款處理失敗: "+err.Error(), err.Error()
+				reply, errText = "付款沒有處理成功，詳細原因記在後台日誌。", err.Error()
+				s.Store.LogChat("error", accountID, msg.ChatID, "payment "+verb+" "+id+" failed: "+err.Error())
 			}
 		} else {
 			reply, errText = "付款通道未設定", "no payment handler"
@@ -189,7 +194,8 @@ func (s *Service) handleOperatorCommand(msg core.IncomingMessage) bool {
 		errText := ""
 		if approve {
 			if _, err := s.Store.DB().Exec(`UPDATE skills SET enabled=1 WHERE id=?`, id); err != nil {
-				reply, errText = "Skill 啟用失敗："+err.Error(), err.Error()
+				reply, errText = "Skill 這次沒啟用成功。", err.Error()
+				s.Store.LogChat("error", accountID, msg.ChatID, "skill approve "+id+" failed: "+err.Error())
 			} else {
 				reply = "Skill " + skillName + " 已啟用"
 			}

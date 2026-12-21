@@ -237,8 +237,14 @@ func TestBudgetGateAndApproveOverride(t *testing.T) {
 	if err != nil {
 		t.Fatalf("budget approval missing: %v", err)
 	}
-	if !strings.Contains(env.bridge.joined(), "預算已用完") {
-		t.Fatalf("operator not notified: %q", env.bridge.joined())
+	// Budget errors are logged for the admin Logs page, never sent to Telegram.
+	if env.bridge.joined() != "" {
+		t.Fatalf("budget error leaked to chat: %q", env.bridge.joined())
+	}
+	var logged int
+	_ = env.st.DB().QueryRow(`SELECT COUNT(*) FROM app_logs WHERE level='error' AND message LIKE '%預算已用完%'`).Scan(&logged)
+	if logged == 0 {
+		t.Fatal("budget error not logged to app_logs")
 	}
 	// Second run reuses the same pending approval (no spam).
 	_ = env.svc.RunRoutine(context.Background(), *r)
@@ -316,8 +322,13 @@ func TestCompactionThrashStopsRun(t *testing.T) {
 	if env.runner.runCalls != 0 {
 		t.Fatal("agent must not run on thrash")
 	}
-	if !strings.Contains(env.bridge.joined(), "compaction thrash") {
-		t.Fatalf("operator not told reason: %q", env.bridge.joined())
+	if env.bridge.joined() != "" {
+		t.Fatalf("thrash error leaked to chat: %q", env.bridge.joined())
+	}
+	var logged int
+	_ = env.st.DB().QueryRow(`SELECT COUNT(*) FROM app_logs WHERE level='error' AND message LIKE '%compaction thrash%'`).Scan(&logged)
+	if logged == 0 {
+		t.Fatal("thrash error not logged to app_logs")
 	}
 }
 

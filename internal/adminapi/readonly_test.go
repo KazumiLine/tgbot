@@ -150,7 +150,7 @@ func TestAccountAutoBioAndDailyTokenBudget(t *testing.T) {
 			accounts[0]["auto_bio"], accounts[0]["daily_token_budget"])
 	}
 
-	// Negative budget rejected; defaults on create are auto_bio=1, budget=0.
+	// Negative budget rejected; defaults on create are auto_bio=0, budget=0.
 	rec, _ = doReq(t, h, "POST", "/api/accounts", map[string]any{
 		"name": "bad", "daily_token_budget": -1,
 	}, cookie)
@@ -163,8 +163,8 @@ func TestAccountAutoBioAndDailyTokenBudget(t *testing.T) {
 	}
 	accounts = getList(t, h, "/api/accounts", cookie)
 	for _, a := range accounts {
-		if a["name"] == "agent2" && (a["auto_bio"] != float64(1) || a["daily_token_budget"] != float64(0)) {
-			t.Errorf("defaults auto_bio/budget = %v/%v, want 1/0", a["auto_bio"], a["daily_token_budget"])
+		if a["name"] == "agent2" && (a["auto_bio"] != float64(0) || a["daily_token_budget"] != float64(0)) {
+			t.Errorf("defaults auto_bio/budget = %v/%v, want 0/0", a["auto_bio"], a["daily_token_budget"])
 		}
 	}
 }

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { api, asArray, errMsg } from '../api';
 import type { ApprovalGrant, AuditEntry, LogEntry, Memory, Routine, Settings, UsageRow } from '../types';
 import type { ScopedProps } from './AccountScoped';
@@ -12,6 +12,7 @@ import {
   PageHead,
   confirmDelete,
   fmtNum,
+  fmtPct,
   fmtTime,
   statusTone,
   useLoad,
@@ -32,7 +33,16 @@ const KIND_LABEL: Record<Routine['kind'], string> = {
   routine: '例行任務',
   proactive: '主動訊息',
   heartbeat: 'Heartbeat 巡檢',
+  goal: '目標型任務',
 };
+
+function fmtSchedule(r: Routine): string {
+  if (r.trigger_type === 'event') return `事件：${r.trigger_condition || '自訂'}`;
+  if (r.trigger_type === 'webhook') return 'Webhook 觸發';
+  if (r.cron_expr) return `Cron ${r.cron_expr} (${r.timezone || 'Asia/Taipei'})`;
+  if (r.run_at) return `一次性 ${fmtTime(r.run_at)}`;
+  return `每 ${r.interval_minutes} 分鐘`;
+}
 
 // 後台只設定：排程的新增/編輯/刪除走 TG 工具/指令，後台僅唯讀檢視。
 export function RoutinesPage({ account }: ScopedProps) {
@@ -87,7 +97,7 @@ export function RoutinesPage({ account }: ScopedProps) {
                   <td>
                     <Badge tone="info">{KIND_LABEL[r.kind] ?? r.kind}</Badge>
                   </td>
-                  <td style={{ whiteSpace: 'nowrap' }}>{r.interval_minutes} 分鐘</td>
+                  <td style={{ whiteSpace: 'nowrap' }}>{fmtSchedule(r)}</td>
                   <td className="mono">{r.chat_id || '—'}</td>
                   <td style={{ whiteSpace: 'nowrap' }}>{fmtTime(r.next_run_at)}</td>
                   <td>
@@ -325,6 +335,8 @@ function UsageTab() {
                 <th>呼叫次數</th>
                 <th>Prompt tokens</th>
                 <th>Completion tokens</th>
+                <th>Cached tokens</th>
+                <th>Cache 命中率</th>
                 <th>總 tokens</th>
               </tr>
             </thead>
@@ -335,6 +347,8 @@ function UsageTab() {
                   <td>{fmtNum(u.calls)}</td>
                   <td>{fmtNum(u.prompt_tokens)}</td>
                   <td>{fmtNum(u.completion_tokens)}</td>
+                  <td>{fmtNum(u.cached_tokens)}</td>
+                  <td>{fmtPct(u.cache_hit_rate)}</td>
                   <td>{fmtNum((u.prompt_tokens ?? 0) + (u.completion_tokens ?? 0))}</td>
                 </tr>
               ))}
@@ -423,11 +437,19 @@ function AuditTab() {
 }
 
 function LogsTab() {
-  const [limit, setLimit] = useState(100);
+  const [limit, setLimit] = useState(200);
+  const [level, setLevel] = useState('');
+  const [q, setQ] = useState('');
+  const [auto, setAuto] = useState(true);
   const { data, loading, error, reload } = useLoad(
-    () => api.get<LogEntry[]>(`/api/logs?limit=${limit}`).then(asArray),
-    [limit],
+    () => api.get<LogEntry[]>(`/api/logs?limit=${limit}${level ? `&level=${level}` : ''}`).then(asArray),
+    [limit, level],
   );
+  useEffect(() => {
+    if (!auto) return;
+    const t = window.setInterval(() => void reload(), 10000);
+    return () => window.clearInterval(t);
+  }, [auto, reload]);
   const levelTone = (level: string) => {
     const l = (level || '').toLowerCase();
     if (l === 'error' || l === 'fatal') return 'err' as const;
@@ -435,9 +457,23 @@ function LogsTab() {
     if (l === 'info') return 'info' as const;
     return 'muted' as const;
   };
+  const needle = q.trim().toLowerCase();
+  const rows = (data ?? []).filter(
+    (l) => !needle || `${l.message} ${l.account_id ?? ''} ${l.chat_id ?? ''}`.toLowerCase().includes(needle),
+  );
+  const errCount = (data ?? []).filter((l) => ['error', 'fatal'].includes((l.level || '').toLowerCase())).length;
   return (
     <>
       <div className="toolbar">
+        <label className="small muted">
+          等級{' '}
+          <select value={level} onChange={(e) => setLevel(e.target.value)} style={{ width: 'auto', display: 'inline-block' }}>
+            <option value="">全部</option>
+            <option value="error">error（錯誤）</option>
+            <option value="warn">warn</option>
+            <option value="info">info</option>
+          </select>
+        </label>
         <label className="small muted">
           筆數{' '}
           <select value={limit} onChange={(e) => setLimit(Number(e.target.value))} style={{ width: 'auto', display: 'inline-block' }}>
@@ -447,15 +483,33 @@ function LogsTab() {
             <option value={500}>500</option>
           </select>
         </label>
+        <input
+          type="search"
+          placeholder="搜尋訊息 / 帳號 / chat"
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+          style={{ width: 220 }}
+        />
+        <label className="small muted">
+          <input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} /> 每 10 秒自動更新
+        </label>
+        {level !== 'error' && errCount > 0 && (
+          <button className="btn btn-sm" onClick={() => setLevel('error')}>
+            只看錯誤（{errCount}）
+          </button>
+        )}
         <span className="grow" />
         <button className="btn btn-sm" onClick={() => void reload()}>
           重新整理
         </button>
       </div>
+      <p className="muted small">
+        Telegram 聊天室不會收到內部錯誤訊息（模型、供應商、預算、工具、排程等失敗）；這些錯誤都會記在這裡，等級為 error。
+      </p>
       <ErrorBox message={error} />
       {loading && !data ? (
         <Loading />
-      ) : !data || data.length === 0 ? (
+      ) : rows.length === 0 ? (
         <Empty text="尚無日誌。" />
       ) : (
         <div className="table-wrap">
@@ -464,19 +518,29 @@ function LogsTab() {
               <tr>
                 <th>時間</th>
                 <th>等級</th>
+                <th>帳號 / Chat</th>
                 <th>訊息</th>
               </tr>
             </thead>
             <tbody>
-              {data.map((l, i) => (
-                <tr key={i}>
-                  <td style={{ whiteSpace: 'nowrap' }}>{fmtTime(l.created_at)}</td>
-                  <td>
-                    <Badge tone={levelTone(l.level)}>{l.level}</Badge>
-                  </td>
-                  <td className="pre-wrap mono small">{l.message}</td>
-                </tr>
-              ))}
+              {rows.map((l) => {
+                const isErr = ['error', 'fatal'].includes((l.level || '').toLowerCase());
+                return (
+                  <tr key={l.id ?? `${l.created_at}-${l.message}`} style={isErr ? { background: 'rgba(239, 68, 68, 0.08)' } : undefined}>
+                    <td style={{ whiteSpace: 'nowrap' }}>{fmtTime(l.created_at)}</td>
+                    <td>
+                      <Badge tone={levelTone(l.level)}>{l.level}</Badge>
+                    </td>
+                    <td className="small mono" style={{ whiteSpace: 'nowrap' }}>
+                      {l.account_id ? l.account_id : '—'}
+                      {l.chat_id ? <div className="muted">chat {l.chat_id}</div> : null}
+                    </td>
+                    <td className="pre-wrap mono small" style={isErr ? { color: 'var(--err)' } : undefined}>
+                      {l.message}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -492,6 +556,7 @@ export function SettingsPage() {
   const [globalInstructions, setGlobalInstructions] = useState<string | null>(null);
   const [webSearchUrl, setWebSearchUrl] = useState<string | null>(null);
   const [energyProvider, setEnergyProvider] = useState<string | null>(null);
+  const [wcProjectId, setWcProjectId] = useState<string | null>(null);
   const [tronKey, setTronKey] = useState('');
   const [cursorKey, setCursorKey] = useState('');
   const [saving, setSaving] = useState(false);
@@ -514,6 +579,7 @@ export function SettingsPage() {
       global_instructions: globalInstructions ?? data.global_instructions ?? '',
       web_search_url: webSearchUrl ?? data.web_search_url ?? '',
       energy_provider: energyProvider ?? data.energy_provider ?? '',
+      walletconnect_project_id: wcProjectId ?? data.walletconnect_project_id ?? '',
     };
     if (tronKey.trim()) body.tron_grid_api_key = tronKey.trim();
     if (cursorKey.trim()) body.cursor_api_key = cursorKey.trim();
@@ -621,6 +687,17 @@ export function SettingsPage() {
               />
             </Field>
           </div>
+          <Field
+            label="WalletConnect Project ID"
+            hint="用於 WalletConnect v2 付款請求（免本機熱私鑰）。可至 https://cloud.reown.com 免費建立 Project ID，或由環境變數 TGAGENT_WC_PROJECT_ID 提供。"
+          >
+            <input
+              type="text"
+              value={wcProjectId ?? data.walletconnect_project_id ?? ''}
+              onChange={(e) => setWcProjectId(e.target.value)}
+              placeholder="填入 Reown / WalletConnect Project ID"
+            />
+          </Field>
           <button className="btn btn-primary" disabled={saving} onClick={() => void save()}>
             {saving ? '儲存中…' : '儲存設定'}
           </button>

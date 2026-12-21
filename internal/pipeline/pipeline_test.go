@@ -6,17 +6,19 @@ import (
 )
 
 func TestSplitBubbles(t *testing.T) {
-	out := SplitBubbles("第一句\n第二句\n\n第三句")
+	// Blank-line separated paragraphs become separate bubbles.
+	out := SplitBubbles("第一句\n\n第二句\n\n第三句")
 	if len(out) != 3 {
 		t.Fatalf("got %v", out)
 	}
+	// Long structured text stays one message (Telegram limit permitting).
 	long := strings.Repeat("這是很長的一句話。", 60)
 	out = SplitBubbles(long)
-	if len(out) < 2 {
-		t.Fatalf("long text should split, got %d", len(out))
+	if len(out) != 1 {
+		t.Fatalf("long text should stay one message, got %d", len(out))
 	}
 	for _, b := range out {
-		if len([]rune(b)) > 300 {
+		if len([]rune(b)) > telegramMaxRune {
 			t.Fatalf("bubble too long: %d", len([]rune(b)))
 		}
 	}

@@ -190,7 +190,7 @@ function AccountForm({
   const [modelId, setModelId] = useState(account?.model_profile_id ?? 0);
   const [utilityId, setUtilityId] = useState(account?.utility_profile_id ?? 0);
   const [enabled, setEnabled] = useState(account?.enabled ?? true);
-  const [autoBio, setAutoBio] = useState(account ? Boolean(Number(account.auto_bio ?? 1)) : true);
+  const [autoBio, setAutoBio] = useState(account ? Boolean(Number(account.auto_bio ?? 0)) : false);
   const [dailyBudget, setDailyBudget] = useState(account?.daily_token_budget ? String(account.daily_token_budget) : '');
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
@@ -289,7 +289,7 @@ function AccountForm({
         <Toggle checked={enabled} onChange={setEnabled} label="啟用此帳號" />
         <Toggle checked={autoBio} onChange={setAutoBio} label="自動在 bio 標明 AI 助理" />
       </div>
-      <p className="muted small">開啟時，帳號登入/連線後會自動確保 Telegram bio 含「AI 助理」標示（附加在原有文案後，不覆蓋）。</p>
+      <p className="muted small">預設關閉。開啟時，帳號登入/連線後會自動確保 Telegram bio 含「AI 助理」標示（附加在原有文案後，不覆蓋）；關閉時，連線後會移除先前自動加上的「AI 助理」標示（保留原本自訂文字）。</p>
       <div className="modal-foot">
         <button className="btn" onClick={onClose}>
           取消

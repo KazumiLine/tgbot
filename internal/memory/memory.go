@@ -16,6 +16,7 @@ type Service struct{ st *store.Store }
 func New(st *store.Store) *Service {
 	s := &Service{st: st}
 	s.migrate()
+	s.migratePeople()
 	return s
 }
 
@@ -252,7 +253,7 @@ func (s *Service) List(accountID string) ([]LongTerm, error) {
 // Private-scope memories never enter groups (grill decision).
 func (s *Service) ApprovedFor(accountID string, chatID int64, chatType string) []string {
 	rows, err := s.st.DB().Query(`SELECT scope,chat_id,content FROM memories
-		WHERE account_id=? AND status='approved' ORDER BY created_at`, accountID)
+		WHERE account_id=? AND status='approved' ORDER BY created_at, id`, accountID)
 	if err != nil {
 		return nil
 	}

@@ -23,6 +23,7 @@ import (
 	"tgagent/internal/core"
 	"tgagent/internal/memory"
 	"tgagent/internal/store"
+	"tgagent/internal/vault"
 )
 
 // Categories gate tool access by chat full-access policy.
@@ -48,6 +49,20 @@ type ScheduleIface interface {
 	DeleteRoutineJSON(accountID, id string) (string, error)
 }
 
+type ScheduleExtIface interface {
+	CreateRoutineFullJSON(accountID, inputJSON string) (string, error)
+	UpdateRoutineJSON(accountID, id, inputJSON string) (string, error)
+	SetEnabledJSON(accountID, id string, enabled bool) (string, error)
+	TriggerRoutineJSON(ctx context.Context, accountID, id string) (string, error)
+}
+
+type WalletConnectIface interface {
+	WCRequestPaymentJSON(ctx context.Context, accountID string, chatID int64, inputJSON string) (string, error)
+	WCStatusJSON(id string) (string, error)
+	WCListJSON(limit int) (string, error)
+	WCCancelJSON(id string) (string, error)
+}
+
 type Deps struct {
 	Store        *store.Store
 	Bridge       core.Bridge // may be nil when account offline
@@ -55,6 +70,7 @@ type Deps struct {
 	BrowserDir   string
 	CursorKey    string
 	Memory       *memory.Service
+	Vault        *vault.Service
 	Wallet       WalletIface
 	Schedule     ScheduleIface
 	WebSearchURL string // template containing {query}; empty = DuckDuckGo HTML
@@ -141,6 +157,8 @@ func Catalog() []Spec {
 	all = append(all, cursorSpecs()...)
 	all = append(all, webSpecs()...)
 	all = append(all, memorySpecs()...)
+	all = append(all, peopleSpecs()...)
+	all = append(all, vaultSpecs()...)
 	all = append(all, scheduleSpecs()...)
 	all = append(all, walletSpecs()...)
 	all = append(all, metaSpecs()...)
@@ -476,6 +494,10 @@ func BuildToolsForQuery(d *Deps, tc core.ToolContext, query string) []tool.BaseT
 		d.loaded[spec.Name] = true
 	}
 	d.mu.Unlock()
+	// Deterministic tool order (narrowing may return core tools and
+	// selections in query-dependent order) keeps the request prefix
+	// stable for provider prompt caches whenever the same set loads.
+	sort.SliceStable(loaded, func(i, j int) bool { return loaded[i].Name < loaded[j].Name })
 	out := make([]tool.BaseTool, 0, len(loaded))
 	for _, spec := range loaded {
 		if spec.RunMulti != nil {

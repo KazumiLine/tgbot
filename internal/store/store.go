@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS accounts(
  persona TEXT NOT NULL DEFAULT '', operator_user_id INTEGER NOT NULL DEFAULT 0,
  model_profile_id TEXT NOT NULL DEFAULT '', utility_profile_id TEXT NOT NULL DEFAULT '',
  enabled INTEGER NOT NULL DEFAULT 1, daily_token_budget INTEGER DEFAULT 0,
- auto_bio INTEGER DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+ auto_bio INTEGER DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS model_profiles(
  id TEXT PRIMARY KEY, name TEXT NOT NULL, provider TEXT NOT NULL, base_url TEXT NOT NULL DEFAULT '',
  model TEXT NOT NULL, api_key_enc TEXT NOT NULL DEFAULT '', temperature REAL NOT NULL DEFAULT 0.7,
@@ -141,11 +141,14 @@ func (s *Store) migrate() error {
 		{"audit_logs", "status", `ALTER TABLE audit_logs ADD COLUMN status TEXT NOT NULL DEFAULT 'done'`},
 		{"approvals", "answer", `ALTER TABLE approvals ADD COLUMN answer TEXT NOT NULL DEFAULT ''`},
 		{"accounts", "daily_token_budget", `ALTER TABLE accounts ADD COLUMN daily_token_budget INTEGER DEFAULT 0`},
-		{"accounts", "auto_bio", `ALTER TABLE accounts ADD COLUMN auto_bio INTEGER DEFAULT 1`},
+		{"accounts", "auto_bio", `ALTER TABLE accounts ADD COLUMN auto_bio INTEGER DEFAULT 0`},
 		{"messages", "reply_to_id", `ALTER TABLE messages ADD COLUMN reply_to_id INTEGER NOT NULL DEFAULT 0`},
 		{"messages", "reply_quote", `ALTER TABLE messages ADD COLUMN reply_quote TEXT NOT NULL DEFAULT ''`},
 		{"messages", "media_path", `ALTER TABLE messages ADD COLUMN media_path TEXT NOT NULL DEFAULT ''`},
 		{"messages", "media_mime", `ALTER TABLE messages ADD COLUMN media_mime TEXT NOT NULL DEFAULT ''`},
+		{"app_logs", "account_id", `ALTER TABLE app_logs ADD COLUMN account_id TEXT NOT NULL DEFAULT ''`},
+		{"app_logs", "chat_id", `ALTER TABLE app_logs ADD COLUMN chat_id INTEGER NOT NULL DEFAULT 0`},
+		{"usage_logs", "cached_tokens", `ALTER TABLE usage_logs ADD COLUMN cached_tokens INTEGER NOT NULL DEFAULT 0`},
 	} {
 		if err := s.ensureColumn(c.table, c.column, c.ddl); err != nil {
 			return fmt.Errorf("migrate %s.%s: %w", c.table, c.column, err)
@@ -193,7 +196,14 @@ func (s *Store) SetSetting(key, value string) error {
 }
 
 func (s *Store) Log(level, message string) {
-	_, _ = s.db.Exec(`INSERT INTO app_logs(level,message,created_at) VALUES(?,?,?)`, level, message, Now())
+	s.LogChat(level, "", 0, message)
+}
+
+// LogChat records an app_logs entry attributed to an account/chat so the
+// admin Logs page can show where it happened. chatID 0 = not chat-scoped.
+func (s *Store) LogChat(level, accountID string, chatID int64, message string) {
+	_, _ = s.db.Exec(`INSERT INTO app_logs(level,message,account_id,chat_id,created_at) VALUES(?,?,?,?,?)`,
+		level, message, accountID, chatID, Now())
 }
 
 func truncateAudit(s string) string {
@@ -240,6 +250,11 @@ func (s *Store) AuditFinish(id int64, result, errText string) {
 }
 
 func (s *Store) Usage(accountID, profileID, model string, prompt, completion int) {
-	_, _ = s.db.Exec(`INSERT INTO usage_logs(account_id,profile_id,model,prompt_tokens,completion_tokens,created_at)
-		VALUES(?,?,?,?,?,?)`, accountID, profileID, model, prompt, completion, Now())
+	s.UsageCached(accountID, profileID, model, prompt, completion, 0)
+}
+
+// UsageCached records a model call including prompt-cache hit tokens.
+func (s *Store) UsageCached(accountID, profileID, model string, prompt, completion, cached int) {
+	_, _ = s.db.Exec(`INSERT INTO usage_logs(account_id,profile_id,model,prompt_tokens,completion_tokens,cached_tokens,created_at)
+		VALUES(?,?,?,?,?,?,?)`, accountID, profileID, model, prompt, completion, cached, Now())
 }

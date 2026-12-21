@@ -129,3 +129,22 @@ func TestNotifyConnectedBioCheckAndCallback(t *testing.T) {
 		t.Errorf("OnConnected got %q / %v", gotID, gotBridge)
 	}
 }
+
+func TestStripAIBioMarker(t *testing.T) {
+	cases := []struct {
+		in, want string
+		changed  bool
+	}{
+		{"AI 助理", "", true},
+		{"你好，我是小明 | AI 助理", "你好，我是小明", true},
+		{"你好", "你好", false},
+		{"我是 AI 助理，有事留言", "我是 AI 助理，有事留言", false},
+		{"", "", false},
+	}
+	for _, c := range cases {
+		got, changed := StripAIBioMarker(c.in)
+		if got != c.want || changed != c.changed {
+			t.Errorf("StripAIBioMarker(%q) = %q, %v; want %q, %v", c.in, got, changed, c.want, c.changed)
+		}
+	}
+}

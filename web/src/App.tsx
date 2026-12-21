@@ -7,6 +7,8 @@ import AccountsPage from './pages/Accounts';
 import ModelsPage from './pages/Models';
 import { ChatsPage, McpPage, SkillsPage, ToolsPage } from './pages/AccountScoped';
 import WalletsPage from './pages/Wallets';
+import { PeoplePage } from './pages/People';
+import { VaultPage } from './pages/Vault';
 import { ApprovalGrantsPage, MemoriesPage, ObservabilityPage, RoutinesPage, SettingsPage } from './pages/Ops';
 
 const NAV = [
@@ -20,6 +22,8 @@ const NAV = [
   { key: 'wallets', label: '錢包', icon: '◈' },
   { key: 'routines', label: '排程', icon: '◷' },
   { key: 'memories', label: '記憶（TG 審核）', icon: '▤' },
+  { key: 'people', label: '人物身分', icon: '◉' },
+  { key: 'vault', label: '密碼庫', icon: '⚷' },
   { key: 'grants', label: '授權 Grants', icon: '⚿' },
   { key: 'observability', label: '用量 / Audit / 日誌', icon: '≣' },
   { key: 'settings', label: '設定', icon: '☰' },
@@ -177,6 +181,8 @@ export default function App() {
           {page === 'wallets' && <WalletsPage />}
           {page === 'routines' && <RoutinesPage {...scoped} />}
           {page === 'memories' && <MemoriesPage {...scoped} />}
+          {page === 'people' && <PeoplePage {...scoped} />}
+          {page === 'vault' && <VaultPage accounts={accounts} />}
           {page === 'grants' && <ApprovalGrantsPage />}
           {page === 'observability' && <ObservabilityPage />}
           {page === 'settings' && <SettingsPage />}

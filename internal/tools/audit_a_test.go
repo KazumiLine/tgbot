@@ -552,7 +552,9 @@ func TestReadOnlyMarkingAndGate(t *testing.T) {
 		"web_fetch": true, "web_search": true, "tg_dialogs": true, "tg_history": true,
 		"tg_search": true, "memory_search": true, "skill_read": true, "search_tools": true,
 		"wallet_list": true, "wallet_balances": true, "schedule_list": true,
+		"wallet_connect_status": true, "wallet_connect_list": true,
 		"tool_result_read": true,
+		"person_get":       true, "person_list": true, "vault_list": true,
 	}
 	for _, s := range Catalog() {
 		if s.ReadOnly != wantRO[s.Name] {
@@ -753,7 +755,7 @@ INSERT INTO audit_logs(tool,created_at) VALUES('old-tool','t');`)
 	// Migrated columns + defaults.
 	var budget, autoBio int
 	if err := st.DB().QueryRow(`SELECT daily_token_budget,auto_bio FROM accounts WHERE id='a1'`).
-		Scan(&budget, &autoBio); err != nil || budget != 0 || autoBio != 1 {
+		Scan(&budget, &autoBio); err != nil || budget != 0 || autoBio != 0 {
 		t.Errorf("accounts defaults = %d/%d %v", budget, autoBio, err)
 	}
 	var status string

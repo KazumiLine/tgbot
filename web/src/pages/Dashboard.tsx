@@ -1,6 +1,6 @@
 import { api, asArray } from '../api';
 import type { Dashboard as DashboardData } from '../types';
-import { Badge, Empty, ErrorBox, Loading, PageHead, fmtNum, fmtTime, statusTone, useLoad } from '../ui';
+import { Badge, Empty, ErrorBox, Loading, PageHead, fmtNum, fmtPct, fmtTime, statusTone, useLoad } from '../ui';
 
 export default function DashboardPage({ go }: { go: (page: string) => void }) {
   const { data, loading, error, reload } = useLoad(() => api.get<DashboardData>('/api/dashboard'));
@@ -67,6 +67,14 @@ export default function DashboardPage({ go }: { go: (page: string) => void }) {
               <div className="stat">
                 <div className="stat-label">Completion tokens</div>
                 <div className="stat-value">{fmtNum(data.usage_today?.completion_tokens)}</div>
+              </div>
+              <div className="stat">
+                <div className="stat-label">Cached tokens</div>
+                <div className="stat-value">{fmtNum(data.usage_today?.cached_tokens)}</div>
+              </div>
+              <div className="stat">
+                <div className="stat-label">Cache 命中率</div>
+                <div className="stat-value">{fmtPct(data.usage_today?.cache_hit_rate)}</div>
               </div>
             </div>
           </div>

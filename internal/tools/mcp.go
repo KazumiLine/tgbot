@@ -47,7 +47,7 @@ func loadMCPServers(d *Deps, accountID string) []mcpServer {
 		return nil
 	}
 	rows, err := d.Store.DB().Query(`SELECT id,name,transport,command,args,url FROM mcp_servers
-		WHERE account_id=? AND enabled=1`, accountID)
+		WHERE account_id=? AND enabled=1 ORDER BY id`, accountID)
 	if err != nil {
 		return nil
 	}

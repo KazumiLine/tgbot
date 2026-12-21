@@ -23,6 +23,7 @@ import (
 	"tgagent/internal/secrets"
 	"tgagent/internal/store"
 	"tgagent/internal/tools"
+	"tgagent/internal/vault"
 	"tgagent/internal/wallet"
 )
 
@@ -58,6 +59,7 @@ type Server struct {
 	Wallet    *wallet.Service
 	Scheduler *scheduler.Service
 	Memory    *memory.Service
+	Vault     *vault.Service
 	Static    http.Handler
 
 	mu        sync.Mutex
@@ -109,6 +111,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/address-book", s.auth(s.createAddressBook))
 	mux.HandleFunc("DELETE /api/address-book/{id}", s.auth(s.deleteAddressBook))
 	mux.HandleFunc("GET /api/payment-intents", s.auth(s.listIntents))
+	mux.HandleFunc("GET /api/wc-payments", s.auth(s.listWCPayments))
+	mux.HandleFunc("POST /api/wc-payments", s.auth(s.createWCPayment))
+	mux.HandleFunc("GET /api/wc-payments/{id}", s.auth(s.getWCPayment))
+	mux.HandleFunc("POST /api/wc-payments/{id}/cancel", s.auth(s.cancelWCPayment))
+	mux.HandleFunc("GET /api/wc-payments/{id}/qr", s.auth(s.wcPaymentQR))
 	// Routines are read-only in the admin backend: creating/editing/
 	// deleting schedules happens through Telegram tools/commands.
 	mux.HandleFunc("GET /api/routines", s.auth(s.listRoutines))
@@ -124,6 +131,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/logs", s.auth(s.logs))
 	// Memories are read-only here: approve/reject happens in Telegram.
 	mux.HandleFunc("GET /api/memories", s.auth(s.listMemories))
+	mux.HandleFunc("GET /api/people", s.auth(s.listPeople))
+	mux.HandleFunc("POST /api/people", s.auth(s.createPerson))
+	mux.HandleFunc("PUT /api/people/{account_id}/{tg_user_id}", s.auth(s.updatePerson))
+	mux.HandleFunc("DELETE /api/people/{account_id}/{tg_user_id}", s.auth(s.deletePerson))
+	mux.HandleFunc("GET /api/vault", s.auth(s.listVault))
+	mux.HandleFunc("POST /api/vault", s.auth(s.createVault))
+	mux.HandleFunc("PUT /api/vault/{id}", s.auth(s.updateVault))
+	mux.HandleFunc("DELETE /api/vault/{id}", s.auth(s.deleteVault))
 	mux.HandleFunc("POST /api/memories/{id}/approve", s.auth(readOnly("memory review is done in Telegram; the admin backend is read-only")))
 	mux.HandleFunc("POST /api/memories/{id}/reject", s.auth(readOnly("memory review is done in Telegram; the admin backend is read-only")))
 	mux.HandleFunc("GET /api/settings", s.auth(s.getSettings))

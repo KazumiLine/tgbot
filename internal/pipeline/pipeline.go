@@ -67,6 +67,14 @@ type Service struct {
 	eventMu    sync.Mutex
 	eventTimes map[string][]time.Time
 	lastEvent  map[string]time.Time
+
+	// Pacing overrides human-like delays (nil = DefaultPacing at runtime,
+	// no delays under go test). Set explicitly in pacing tests.
+	Pacing *PacingConfig
+
+	// Debounce overrides the per-chat batching quiet window (nil =
+	// DefaultDebounce, random 10-20s, at runtime; no delay under go test).
+	Debounce *DebounceConfig
 }
 
 type activeRun struct {
@@ -180,6 +188,11 @@ func (s *Service) OnMessage(msg core.IncomingMessage) {
 	}
 	_ = s.Memory.RecordWithMeta(msg.AccountID, msg.ChatID, msg.ChatType, msg.SenderID, msg.SenderName,
 		"user", msg.Text, msg.MsgID, msg.ReplyToID, msg.ReplyQuote, msg.MediaPath, msg.MediaMIME)
+	// Per-person identity memory: remember who was seen (never
+	// overwrites operator-curated role/trust/notes).
+	if s.Memory != nil && msg.SenderID > 0 {
+		_ = s.Memory.TouchPersonSeen(msg.AccountID, msg.SenderID, msg.SenderName, msg.SenderUsername)
+	}
 
 	// Operator explicitly saying 「記住 X」: approved memory, no review.
 	if msg.IsOperator && s.handleRemember(msg) {
@@ -214,12 +227,10 @@ func (s *Service) enqueue(msg core.IncomingMessage, pol chatPolicy) {
 	if q.timer != nil {
 		q.timer.Stop()
 	}
-	// Debounce: groups batch 1.5s, private/operator near-immediate.
-	delay := 1500 * time.Millisecond
-	if msg.ChatType == "private" || msg.IsOperator {
-		delay = 300 * time.Millisecond
-	}
-	q.timer = time.AfterFunc(delay, func() { s.flush(key, q, pol) })
+	// Debounce: wait a random 10-20s of quiet (private and group alike)
+	// so multi-part / multi-person bursts are handled as one batch.
+	// Each new message resets the window.
+	q.timer = time.AfterFunc(s.debounceDelay(), func() { s.flush(key, q, pol) })
 	q.mu.Unlock()
 }
 
@@ -255,14 +266,13 @@ func (s *Service) process(msgs []core.IncomingMessage, pol chatPolicy) {
 	}
 	profile, err := s.LoadProfile(acct.ModelProfileID)
 	if err != nil {
-		s.Store.Log("warn", "account "+acct.ID+" has no model profile: "+err.Error())
-		if last.IsOperator {
-			s.sendBubbles(ctx, last.AccountID, last.ChatID, "尚未設定模型 profile，請到後台設定。", 0)
-		}
+		s.Store.LogChat("error", acct.ID, last.ChatID, "no model profile configured for account "+acct.ID+": "+err.Error()+" (not sent to chat)")
 		return
 	}
-	// Selective reply judgment (skip for operator, @mentions, or direct replies to our own messages).
-	if pol.Selective && !last.IsOperator && !s.isDirectlyAddressed(acct.ID, last.ChatID, msgs) {
+	// Selective reply judgment (skip when the operator spoke anywhere in
+	// the batch, on @mentions, or direct replies to our own messages).
+	anyOperator := batchHasOperator(msgs)
+	if pol.Selective && !anyOperator && !s.isDirectlyAddressed(acct.ID, last.ChatID, msgs) {
 		decision := s.judgeReply(ctx, acct, msgs)
 		if decision == "ignore" {
 			return
@@ -277,12 +287,21 @@ func (s *Service) process(msgs []core.IncomingMessage, pol chatPolicy) {
 	// Initiator: pipeline passes the actual source; the tool gateway
 	// normalizes member/operator to "person" for permission purposes.
 	initiator := "member"
-	if last.IsOperator {
+	if anyOperator {
 		initiator = "operator"
 	}
+	// Human-like presence: short reading pause, then mark as read.
+	maxID := 0
+	for _, m := range msgs {
+		if m.MsgID > maxID {
+			maxID = m.MsgID
+		}
+	}
+	s.humanPresence(ctx, last.AccountID, last.ChatID, maxID)
 	_, _ = s.runAgent(ctx, acct, profile, last, pol, runOptions{
 		initiator:  initiator,
-		fullAccess: pol.FullAccess || last.IsOperator,
+		fullAccess: pol.FullAccess || anyOperator,
+		batch:      msgs,
 	})
 }
 
@@ -388,6 +407,10 @@ type runOptions struct {
 	skipLearning    bool
 	handoffDepth    int
 	historyOverride []*agent.Message
+	// batch holds every message flushed together for this turn (nil for
+	// single-message / unattended runs) so all speakers' identity cards
+	// can be injected.
+	batch []core.IncomingMessage
 }
 
 // toolRegistry adapts tools.BuildToolsForQuery to agent.ToolRegistry.
@@ -415,9 +438,9 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	}
 	// Budget gate before any model spend.
 	if err := s.checkBudget(ctx, acct); err != nil {
-		if msg.IsOperator && !opts.suppressSend {
-			s.sendBubbles(ctx, acct.ID, msg.ChatID, "每日 token 預算已用完，run 暫停中（已通知操作者放行）。", 0)
-		}
+		// Budget pause is an internal condition: logged for the admin
+		// Logs page, never posted into the chat.
+		s.Store.LogChat("error", acct.ID, msg.ChatID, "run paused: "+err.Error()+" (not sent to chat)")
 		return "", err
 	}
 	instruction := s.buildInstruction(acct, msg, pol)
@@ -426,7 +449,7 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		if opts.historyOverride != nil {
 			history = append(history, opts.historyOverride...)
 		} else {
-			history = s.buildHistoryCtx(ctx, acct, msg)
+			history = s.buildHistoryBatch(ctx, acct, msg, opts.batch)
 			if opts.overridePrompt != "" {
 				history = append(history, agent.UserMessage(opts.overridePrompt))
 			}
@@ -445,9 +468,8 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 			reason := fmt.Sprintf(
 				"context compaction thrash: estimated %d tokens > limit %d after compaction (estimate=runes/2); run stopped",
 				est2, limit)
-			s.Store.Log("error", reason+" account="+acct.ID)
+			s.Store.LogChat("error", acct.ID, msg.ChatID, "run stopped: "+reason+" (not sent to chat)")
 			s.Store.Audit(acct.ID, initiator, "compaction_thrash", "", "", reason)
-			_ = s.NotifyOperator(ctx, acct.ID, "執行已停止："+reason)
 			return "", fmt.Errorf("%s", reason)
 		}
 	}
@@ -494,10 +516,10 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 
 	res, err := s.Runner.Run(ctx, acct.ID, *profile, instruction, history, toolList, 25)
 	if err != nil {
-		s.Store.Log("error", "agent run: "+err.Error())
-		if (msg.IsOperator || isUnattended(initiator)) && !opts.suppressSend {
-			s.sendBubbles(ctx, acct.ID, msg.ChatID, "執行失敗: "+err.Error(), 0)
-		}
+		// LLM/provider/runtime failures (e.g. HTTP 402) are recorded in
+		// app_logs for the admin Logs page and never sent to Telegram.
+		s.Store.LogChat("error", acct.ID, msg.ChatID,
+			fmt.Sprintf("agent run failed (initiator=%s, not sent to chat): %v", initiator, err))
 		return "", err
 	}
 	text := strings.TrimSpace(res.Text)
@@ -536,7 +558,10 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		if msg.MsgID > 0 && (msg.ChatType != "private" || msg.ReplyToID > 0 || msg.Mentioned) {
 			replyTo = msg.MsgID
 		}
-		sentID := s.sendBubbles(ctx, acct.ID, msg.ChatID, text, replyTo)
+		// Agent replies to incoming chat messages are paced like a
+		// person typing; routine/scheduled posts are not.
+		paced := msg.MsgID > 0 && !isUnattended(initiator)
+		sentID := s.sendBubblesPaced(ctx, acct.ID, msg.ChatID, text, replyTo, paced)
 		_ = s.Memory.Record(acct.ID, msg.ChatID, msg.ChatType, 0, acct.Name, "assistant", text, sentID)
 	}
 	s.maybeCompact(ctx, acct, msg.ChatID)
@@ -636,7 +661,21 @@ func (s *Service) buildHistory(acct *Account, msg core.IncomingMessage) []*agent
 	return s.buildHistoryCtx(context.Background(), acct, msg)
 }
 
+// batchHasOperator reports whether any message in the batch was sent by the operator.
+func batchHasOperator(msgs []core.IncomingMessage) bool {
+	for _, m := range msgs {
+		if m.IsOperator {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) buildHistoryCtx(ctx context.Context, acct *Account, msg core.IncomingMessage) []*agent.Message {
+	return s.buildHistoryBatch(ctx, acct, msg, nil)
+}
+
+func (s *Service) buildHistoryBatch(ctx context.Context, acct *Account, msg core.IncomingMessage, batch []core.IncomingMessage) []*agent.Message {
 	var out []*agent.Message
 	sum, upTo := s.Memory.GetSummary(acct.ID, msg.ChatID)
 	if sum != "" {
@@ -668,14 +707,13 @@ func (s *Service) buildHistoryCtx(ctx context.Context, acct *Account, msg core.I
 			name = "user"
 		}
 		var prefix strings.Builder
-		isLatest := msg.MsgID > 0 && e.TGMsgID == msg.MsgID
-		if rc := s.resolveReplyContext(ctx, acct.ID, msg.ChatID, e.ReplyToID, e.ReplyQuote, isLatest); rc != "" {
+		// Reply context is rendered the same way whether or not the
+		// message is the current turn, so a message's rendered form does
+		// not change once it becomes history (prompt-cache stability).
+		// Turn-specific markers ([Mentioned you]) go into the volatile
+		// tail block below instead of the message itself.
+		if rc := s.resolveReplyContext(ctx, acct.ID, msg.ChatID, e.ReplyToID, e.ReplyQuote, true); rc != "" {
 			prefix.WriteString(rc + " ")
-		}
-		if isLatest && msg.Mentioned {
-			prefix.WriteString("[Mentioned you] ")
-		} else if isLatest && msg.Mentions != "" {
-			prefix.WriteString("[Mentions: " + msg.Mentions + "] ")
 		}
 		body := fmt.Sprintf("%s[%s] %s", prefix.String(), name, e.Content)
 		if e.MediaPath != "" {
@@ -696,7 +734,40 @@ func (s *Service) buildHistoryCtx(ctx context.Context, acct *Account, msg core.I
 	if len(out) == 0 {
 		out = append(out, agent.UserMessage(msg.Text))
 	}
+	// Volatile tail: the [發話者身分記憶] block (changes with who speaks)
+	// and current-turn mention markers are appended AFTER all history,
+	// so the prefix [system, summary, memories, history incl. the
+	// previous turns] stays byte-identical across turns and providers'
+	// automatic prefix caches keep hitting.
+	if tail := s.turnTailContext(acct, msg, batch); tail != "" {
+		out = append(out, agent.UserMessage(tail))
+	}
 	return out
+}
+
+// turnTailContext renders the per-turn volatile context: mention markers
+// for the current batch followed by the speaker identity block.
+func (s *Service) turnTailContext(acct *Account, msg core.IncomingMessage, batch []core.IncomingMessage) string {
+	var parts []string
+	cur := batch
+	if len(cur) == 0 {
+		cur = []core.IncomingMessage{msg}
+	}
+	for _, m := range cur {
+		who := m.SenderName
+		if who == "" {
+			who = "user"
+		}
+		if m.Mentioned {
+			parts = append(parts, fmt.Sprintf("[Mentioned you] %s 這則訊息有 @ 你", who))
+		} else if m.Mentions != "" {
+			parts = append(parts, fmt.Sprintf("[Mentions: %s] %s 這則訊息有提及", m.Mentions, who))
+		}
+	}
+	if pc := s.personContextBatch(acct, msg, batch); pc != "" {
+		parts = append(parts, pc)
+	}
+	return strings.Join(parts, "\n")
 }
 
 // maybeCompact summarizes old history when a chat grows long.
@@ -736,9 +807,18 @@ func (s *Service) compact(ctx context.Context, acct *Account, chatID int64, keep
 	_ = s.Memory.SetSummary(acct.ID, chatID, toSummarize[len(toSummarize)-1].ID, out)
 }
 
-// sendBubbles splits text into GrokBot-style consecutive short messages
-// and returns the Telegram message ID of the first sent bubble (0 on error).
+// sendBubbles splits text into natural consecutive short messages and
+// returns the Telegram message ID of the first sent bubble (0 on error).
+// Raw technical error lines are stripped and logged, never sent.
 func (s *Service) sendBubbles(ctx context.Context, accountID string, chatID int64, text string, replyTo int) int {
+	return s.sendBubblesPaced(ctx, accountID, chatID, text, replyTo, false)
+}
+
+// sendBubblesPaced sends bubbles with human-like typing. When paced is
+// true (agent replies to chat messages) a typing indicator precedes the
+// first bubble for a realistic duration; otherwise only later bubbles
+// get a short typing pause.
+func (s *Service) sendBubblesPaced(ctx context.Context, accountID string, chatID int64, text string, replyTo int, paced bool) int {
 	if s.BridgeFor == nil {
 		return 0
 	}
@@ -746,18 +826,27 @@ func (s *Service) sendBubbles(ctx context.Context, accountID string, chatID int6
 	if !ok || text == "" {
 		return 0
 	}
-	firstID := 0
-	for i, bubble := range SplitBubbles(text) {
-		_ = b.SendTyping(ctx, chatID)
-		delay := time.Duration(400+len([]rune(bubble))*35) * time.Millisecond
-		if delay > 3500*time.Millisecond {
-			delay = 3500 * time.Millisecond
+	if clean, removed := stripInternalErrors(text); len(removed) > 0 {
+		s.Store.LogChat("error", accountID, chatID,
+			"suppressed internal error text from chat output: "+strings.Join(removed, " | "))
+		text = clean
+		if text == "" {
+			return 0
 		}
-		if i > 0 {
-			select {
-			case <-ctx.Done():
+	}
+	p := s.pacing()
+	firstID := 0
+	bubbles := SplitBubbles(text)
+	for i, bubble := range bubbles {
+		sendTyping := func() { _ = b.SendTyping(ctx, chatID) }
+		switch {
+		case i == 0 && paced:
+			if !typingFor(ctx, sendTyping, typingDuration(p, len([]rune(text)))) {
 				return firstID
-			case <-time.After(delay):
+			}
+		case i > 0:
+			if !typingFor(ctx, sendTyping, jitter(p.BubbleMin, p.BubbleMax)) {
+				return firstID
 			}
 		}
 		rt := 0
@@ -766,7 +855,7 @@ func (s *Service) sendBubbles(ctx context.Context, accountID string, chatID int6
 		}
 		sentID, err := b.SendText(ctx, chatID, bubble, rt)
 		if err != nil {
-			s.Store.Log("warn", "send bubble: "+err.Error())
+			s.Store.LogChat("error", accountID, chatID, "send bubble: "+err.Error())
 			return firstID
 		}
 		if i == 0 {
@@ -844,35 +933,4 @@ func (s *Service) RequestApproval(ctx context.Context, accountID, kind, payload 
 	s.SetApprovalMeta(id, accountID, chatID, "")
 	_ = s.NotifyOperator(ctx, accountID, confirmationCard(kind, id, payload))
 	return id, nil
-}
-
-// SplitBubbles splits agent text into short chat bubbles.
-func SplitBubbles(text string) []string {
-	var out []string
-	for _, para := range strings.Split(text, "\n") {
-		para = strings.TrimSpace(para)
-		if para == "" {
-			continue
-		}
-		// Split very long paragraphs by sentence-ish boundaries.
-		for len([]rune(para)) > 280 {
-			r := []rune(para)
-			cut := 280
-			for i := 280; i > 120; i-- {
-				if r[i] == '。' || r[i] == '.' || r[i] == '!' || r[i] == '?' || r[i] == ' ' {
-					cut = i + 1
-					break
-				}
-			}
-			out = append(out, strings.TrimSpace(string(r[:cut])))
-			para = strings.TrimSpace(string(r[cut:]))
-		}
-		if para != "" {
-			out = append(out, para)
-		}
-	}
-	if len(out) == 0 && strings.TrimSpace(text) != "" {
-		out = []string{strings.TrimSpace(text)}
-	}
-	return out
 }

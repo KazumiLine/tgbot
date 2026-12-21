@@ -11,6 +11,7 @@ import (
 	"tgagent/internal/secrets"
 	"tgagent/internal/store"
 	"tgagent/internal/tools"
+	"tgagent/internal/wallet"
 )
 
 func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
@@ -28,9 +29,9 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 		_ = s.Store.DB().QueryRow(q).Scan(&n)
 		return n
 	}
-	var calls, pt, ct int64
-	_ = s.Store.DB().QueryRow(`SELECT COUNT(*),COALESCE(SUM(prompt_tokens),0),COALESCE(SUM(completion_tokens),0)
-		FROM usage_logs WHERE date(created_at)=date('now')`).Scan(&calls, &pt, &ct)
+	var calls, pt, ct, cached int64
+	_ = s.Store.DB().QueryRow(`SELECT COUNT(*),COALESCE(SUM(prompt_tokens),0),COALESCE(SUM(completion_tokens),0),COALESCE(SUM(cached_tokens),0)
+		FROM usage_logs WHERE date(created_at)=date('now')`).Scan(&calls, &pt, &ct, &cached)
 	audit, _ := queryMaps(s.Store.DB(),
 		`SELECT id,account_id,initiator,tool,error,created_at FROM audit_logs ORDER BY id DESC LIMIT 20`)
 	writeJSON(w, 200, map[string]any{
@@ -42,7 +43,8 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 			"pending_payments": count(`SELECT COUNT(*) FROM payment_intents WHERE status='proposed'`),
 			"pending_memories": count(`SELECT COUNT(*) FROM memories WHERE status='pending'`),
 		},
-		"usage_today":  map[string]any{"calls": calls, "prompt_tokens": pt, "completion_tokens": ct},
+		"usage_today": map[string]any{"calls": calls, "prompt_tokens": pt, "completion_tokens": ct,
+			"cached_tokens": cached, "cache_hit_rate": cacheHitRate(cached, pt)},
 		"recent_audit": audit,
 	})
 }
@@ -57,7 +59,8 @@ type accountIn struct {
 	ModelProfileID   flexString `json:"model_profile_id"`
 	UtilityProfileID flexString `json:"utility_profile_id"`
 	Enabled          *bool      `json:"enabled"`
-	// AutoBio: ensure the "AI 助理" bio marker on connect (default on).
+	// AutoBio: ensure the "AI 助理" bio marker on connect (default off;
+	// when off, a previously added marker is removed on connect).
 	AutoBio *bool `json:"auto_bio"`
 	// DailyTokenBudget: per-account daily token cap, 0 = unset/unlimited.
 	DailyTokenBudget *int64 `json:"daily_token_budget"`
@@ -66,7 +69,7 @@ type accountIn struct {
 func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) {
 	rows, err := queryMaps(s.Store.DB(), `SELECT id,name,phone,tg_user_id,api_id,status,persona,
 		operator_user_id,model_profile_id,utility_profile_id,enabled,
-		COALESCE(auto_bio,1) AS auto_bio,COALESCE(daily_token_budget,0) AS daily_token_budget,
+		COALESCE(auto_bio,0) AS auto_bio,COALESCE(daily_token_budget,0) AS daily_token_budget,
 		(session_enc!='') AS has_session,created_at FROM accounts ORDER BY created_at`)
 	if err != nil {
 		writeErr(w, err)
@@ -97,7 +100,7 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) {
 		model_profile_id,utility_profile_id,enabled,auto_bio,daily_token_budget,created_at,updated_at)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
 		id, in.Name, in.Phone, in.Persona, in.OperatorUserID, string(in.ModelProfileID), string(in.UtilityProfileID),
-		boolInt(in.Enabled, 1), boolInt(in.AutoBio, 1), int64Or(in.DailyTokenBudget, 0), now, now)
+		boolInt(in.Enabled, 1), boolInt(in.AutoBio, 0), int64Or(in.DailyTokenBudget, 0), now, now)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -840,17 +843,31 @@ func (s *Server) audit(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) usage(w http.ResponseWriter, r *http.Request) {
 	rows, err := queryMaps(s.Store.DB(), `SELECT model,COUNT(*) AS calls,
-		SUM(prompt_tokens) AS prompt_tokens,SUM(completion_tokens) AS completion_tokens
+		SUM(prompt_tokens) AS prompt_tokens,SUM(completion_tokens) AS completion_tokens,
+		COALESCE(SUM(cached_tokens),0) AS cached_tokens
 		FROM usage_logs GROUP BY model ORDER BY calls DESC`)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
+	for _, row := range rows {
+		row["cache_hit_rate"] = cacheHitRate(toInt64(row["cached_tokens"]), toInt64(row["prompt_tokens"]))
+	}
 	writeJSON(w, 200, rows)
 }
+
+// logs lists app_logs entries (newest first). Optional ?level=error|warn|info
+// filters by level; account_id/chat_id attribute chat-scoped errors.
 func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
-	rows, err := queryMaps(s.Store.DB(), `SELECT id,level,message,created_at FROM app_logs ORDER BY id DESC LIMIT ?`,
-		limitParam(r, 100))
+	q := `SELECT id,level,message,COALESCE(account_id,'') AS account_id,COALESCE(chat_id,0) AS chat_id,created_at FROM app_logs`
+	args := []any{}
+	if lvl := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("level"))); lvl != "" {
+		q += ` WHERE level=?`
+		args = append(args, lvl)
+	}
+	q += ` ORDER BY id DESC LIMIT ?`
+	args = append(args, limitParam(r, 100))
+	rows, err := queryMaps(s.Store.DB(), q, args...)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -870,17 +887,97 @@ func (s *Server) listMemories(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, ms)
 }
 
+// WalletConnect payment requests
+func (s *Server) listWCPayments(w http.ResponseWriter, r *http.Request) {
+	if s.Wallet == nil {
+		writeJSON(w, 200, []any{})
+		return
+	}
+	list, err := s.Wallet.ListWCPayments(limitParam(r, 50))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if list == nil {
+		writeJSON(w, 200, []any{})
+		return
+	}
+	writeJSON(w, 200, list)
+}
+
+func (s *Server) createWCPayment(w http.ResponseWriter, r *http.Request) {
+	if s.Wallet == nil {
+		writeJSON(w, 503, map[string]any{"error": "wallet service unavailable"})
+		return
+	}
+	var in wallet.WCRequestInput
+	if !readJSON(w, r, &in) {
+		return
+	}
+	req, err := s.Wallet.RequestWCPayment(r.Context(), in)
+	if err != nil {
+		writeJSON(w, 400, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 201, req)
+}
+
+func (s *Server) getWCPayment(w http.ResponseWriter, r *http.Request) {
+	if s.Wallet == nil {
+		writeJSON(w, 503, map[string]any{"error": "wallet service unavailable"})
+		return
+	}
+	req, err := s.Wallet.GetWCPayment(r.PathValue("id"))
+	if err != nil {
+		writeJSON(w, 404, map[string]any{"error": "payment request not found"})
+		return
+	}
+	writeJSON(w, 200, req)
+}
+
+func (s *Server) cancelWCPayment(w http.ResponseWriter, r *http.Request) {
+	if s.Wallet == nil {
+		writeJSON(w, 503, map[string]any{"error": "wallet service unavailable"})
+		return
+	}
+	req, err := s.Wallet.CancelWCPayment(r.PathValue("id"))
+	if err != nil {
+		writeJSON(w, 400, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, req)
+}
+
+func (s *Server) wcPaymentQR(w http.ResponseWriter, r *http.Request) {
+	if s.Wallet == nil {
+		http.NotFound(w, r)
+		return
+	}
+	req, err := s.Wallet.GetWCPayment(r.PathValue("id"))
+	if err != nil || req.QRPath == "" {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	http.ServeFile(w, r, req.QRPath)
+}
+
 // settings
 func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
+	wcPID := s.Store.GetSetting("walletconnect_project_id")
+	if wcPID == "" && s.Wallet != nil {
+		wcPID = s.Wallet.WCProjectID()
+	}
 	writeJSON(w, 200, map[string]any{
-		"global_instructions":   s.Store.GetSetting("global_instructions"),
-		"web_search_url":        s.Store.GetSetting("web_search_url"),
-		"energy_provider":       s.Store.GetSetting("energy_provider"),
-		"eth_rpc_url":           s.Store.GetSetting("eth_rpc_url"),
-		"tron_grid_api_key_set": s.Store.GetSetting("tron_grid_api_key_enc") != "",
-		"cursor_api_key_set":    s.Store.GetSetting("cursor_api_key_enc") != "",
-		"tronsave_api_key_set":  s.Store.GetSetting("tronsave_api_key_enc") != "",
-		"catfee_api_key_set":    s.Store.GetSetting("catfee_api_key_enc") != "",
+		"global_instructions":      s.Store.GetSetting("global_instructions"),
+		"web_search_url":           s.Store.GetSetting("web_search_url"),
+		"energy_provider":          s.Store.GetSetting("energy_provider"),
+		"eth_rpc_url":              s.Store.GetSetting("eth_rpc_url"),
+		"walletconnect_project_id": wcPID,
+		"tron_grid_api_key_set":    s.Store.GetSetting("tron_grid_api_key_enc") != "",
+		"cursor_api_key_set":       s.Store.GetSetting("cursor_api_key_enc") != "",
+		"tronsave_api_key_set":     s.Store.GetSetting("tronsave_api_key_enc") != "",
+		"catfee_api_key_set":       s.Store.GetSetting("catfee_api_key_enc") != "",
 	})
 }
 
@@ -889,9 +986,9 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
-	for _, k := range []string{"global_instructions", "web_search_url", "energy_provider", "eth_rpc_url"} {
+	for _, k := range []string{"global_instructions", "web_search_url", "energy_provider", "eth_rpc_url", "walletconnect_project_id"} {
 		if v, ok := in[k]; ok {
-			_ = s.Store.SetSetting(k, v)
+			_ = s.Store.SetSetting(k, strings.TrimSpace(v))
 		}
 	}
 	for _, k := range []string{"tron_grid_api_key", "cursor_api_key", "tronsave_api_key", "catfee_api_key", "catfee_secret"} {
@@ -905,4 +1002,29 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// cacheHitRate is cached prompt tokens / prompt tokens (0..1); 0 when
+// there are no prompt tokens.
+func cacheHitRate(cached, prompt int64) float64 {
+	if prompt <= 0 {
+		return 0
+	}
+	r := float64(cached) / float64(prompt)
+	if r > 1 {
+		r = 1
+	}
+	return r
+}
+
+func toInt64(v any) int64 {
+	switch n := v.(type) {
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	case float64:
+		return int64(n)
+	}
+	return 0
 }

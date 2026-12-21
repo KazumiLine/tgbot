@@ -28,6 +28,7 @@ import (
 	"tgagent/internal/store"
 	"tgagent/internal/telegram"
 	"tgagent/internal/tools"
+	"tgagent/internal/vault"
 	"tgagent/internal/wallet"
 )
 
@@ -132,6 +133,87 @@ func (w *walletAdapter) ProposeJSON(ctx context.Context, walletID, asset, to, am
 	return string(b) + "\nConfirmation sent to operator; payment executes only after operator approves.", nil
 }
 
+func (w *walletAdapter) WCRequestPaymentJSON(ctx context.Context, accountID string, chatID int64, inputJSON string) (string, error) {
+	var in wallet.WCRequestInput
+	if err := json.Unmarshal([]byte(inputJSON), &in); err != nil {
+		return "", fmt.Errorf("invalid WalletConnect payment input: %w", err)
+	}
+	in.AccountID = accountID
+	in.ChatID = chatID
+	req, err := w.svc.RequestWCPayment(ctx, in)
+	if err != nil {
+		return "", err
+	}
+	targetChat := chatID
+	if targetChat == 0 && w.pipe != nil {
+		if acct, aerr := w.pipe.LoadAccount(accountID); aerr == nil && acct.OperatorUserID != 0 {
+			targetChat = acct.OperatorUserID
+		}
+	}
+	deliveredTG := false
+	if targetChat != 0 && w.pipe != nil && w.pipe.BridgeFor != nil {
+		if br, ok := w.pipe.BridgeFor(accountID); ok && br != nil {
+			caption := fmt.Sprintf("💳 WalletConnect 付款請求（ID: %s）\n鏈：%s (%s)\n金額：%s %s\n收款地址：%s",
+				req.ID, strings.ToUpper(req.Chain), req.ChainID, req.Amount, req.Token, req.ToAddress)
+			if req.Memo != "" {
+				caption += "\n備註：" + req.Memo
+			}
+			if req.QRPath != "" {
+				if err := br.SendPhoto(ctx, targetChat, req.QRPath, caption); err == nil {
+					deliveredTG = true
+				}
+			}
+			linksMsg := fmt.Sprintf(
+				"請用手機錢包掃描上方 QR Code，或直接點擊以下連結授權付款（10 分鐘內有效）：\n\n"+
+					"• MetaMask: %s\n"+
+					"• Trust Wallet: %s\n"+
+					"• OKX Wallet: %s\n"+
+					"• TokenPocket: %s\n\n"+
+					"WalletConnect URI:\n%s",
+				req.DeepLinks["metamask"], req.DeepLinks["trust"], req.DeepLinks["okx"], req.DeepLinks["tokenpocket"], req.WCURI,
+			)
+			if _, err := br.SendText(ctx, targetChat, linksMsg, 0); err == nil {
+				deliveredTG = true
+			}
+		}
+	}
+	b, _ := json.Marshal(req)
+	if deliveredTG {
+		return string(b) + "\nWalletConnect QR code and deep links sent to Telegram chat. Waiting for user wallet approval.", nil
+	}
+	return string(b) + "\nWalletConnect payment request created. Share the QR code or deep links with the user.", nil
+}
+
+func (w *walletAdapter) WCStatusJSON(id string) (string, error) {
+	req, err := w.svc.GetWCPayment(id)
+	if err != nil {
+		return "", err
+	}
+	b, _ := json.Marshal(req)
+	return string(b), nil
+}
+
+func (w *walletAdapter) WCListJSON(limit int) (string, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	list, err := w.svc.ListWCPayments(limit)
+	if err != nil {
+		return "", err
+	}
+	b, _ := json.Marshal(list)
+	return string(b), nil
+}
+
+func (w *walletAdapter) WCCancelJSON(id string) (string, error) {
+	req, err := w.svc.CancelWCPayment(id)
+	if err != nil {
+		return "", err
+	}
+	b, _ := json.Marshal(req)
+	return string(b), nil
+}
+
 func main() {
 	if err := run(); err != nil {
 		log.Fatalf("tgagent: %v", err)
@@ -153,14 +235,16 @@ func run() error {
 		return err
 	}
 	mem := memory.New(st)
+	vaultSvc := vault.New(st, sec)
 	walletSvc := wallet.New(st, sec)
+	walletSvc.DataDir = cfg.DataDir
 	walletSvc.SignerMasterKeyPath = filepath.Join(cfg.DataDir, "master.key")
 	sched := scheduler.New(st)
 
 	runner := &agent.Runner{}
 	// Usage rows carry the owning account (daily budget accounting).
 	runner.OnUsage = func(accountID string, p agent.Profile, u agent.Usage) {
-		st.Usage(accountID, p.ID, p.Model, u.Prompt, u.Completion)
+		st.UsageCached(accountID, p.ID, p.Model, u.Prompt, u.Completion, u.Cached)
 	}
 	// EventSink: run lifecycle events land in app_logs.
 	runner.Sink = eventSink{st: st}
@@ -180,10 +264,55 @@ func run() error {
 	tgMgr.DataDir = cfg.DataDir
 	tgMgr.BioCheck = func(accountID string) bool {
 		var v int
-		err := st.DB().QueryRow(`SELECT COALESCE(auto_bio,1) FROM accounts WHERE id=?`, accountID).Scan(&v)
-		return err != nil || v != 0
+		err := st.DB().QueryRow(`SELECT COALESCE(auto_bio,0) FROM accounts WHERE id=?`, accountID).Scan(&v)
+		return err == nil && v != 0
 	}
 	pipe.BridgeFor = tgMgr.Bridge
+	walletSvc.WCOnUpdate = func(req *wallet.WCPaymentRequest) {
+		if req == nil || req.AccountID == "" {
+			return
+		}
+		targetChat := req.ChatID
+		if targetChat == 0 {
+			if acct, err := pipe.LoadAccount(req.AccountID); err == nil && acct.OperatorUserID != 0 {
+				targetChat = acct.OperatorUserID
+			}
+		}
+		if targetChat == 0 {
+			return
+		}
+		br, ok := tgMgr.Bridge(req.AccountID)
+		if !ok || br == nil {
+			return
+		}
+		var text string
+		switch req.Status {
+		case "connected":
+			text = fmt.Sprintf("🔗 WalletConnect 已連線（ID: %s）\n錢包地址：%s\n已送出 %s %s 付款交易請求，請在手機錢包確認簽署。",
+				req.ID, req.WalletAddress, req.Amount, req.Token)
+		case "submitted", "confirmed":
+			text = fmt.Sprintf("✅ WalletConnect 付款已送出（ID: %s）\n金額：%s %s（%s）\nTx Hash: %s",
+				req.ID, req.Amount, req.Token, strings.ToUpper(req.Chain), req.TxHash)
+			if req.ExplorerURL != "" {
+				text += "\n瀏覽器：" + req.ExplorerURL
+			}
+		case "rejected":
+			if req.Error != "" {
+				st.LogChat("warn", req.AccountID, targetChat, "walletconnect "+req.ID+" rejected: "+req.Error)
+			}
+			text = fmt.Sprintf("❌ WalletConnect 付款已被拒絕（ID: %s）", req.ID)
+		case "expired":
+			text = fmt.Sprintf("⏰ WalletConnect 付款請求已過期（ID: %s）", req.ID)
+		case "failed":
+			st.LogChat("error", req.AccountID, targetChat, "walletconnect "+req.ID+" failed: "+req.Error)
+			text = fmt.Sprintf("❌ WalletConnect 付款失敗（ID: %s）", req.ID)
+		default:
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_, _ = br.SendText(ctx, targetChat, text, 0)
+	}
 
 	pipe.ApprovePayment = func(ctx context.Context, accountID, intentID string) (string, error) {
 		intent, err := walletSvc.ApprovePayment(ctx, intentID)
@@ -217,6 +346,7 @@ func run() error {
 			BrowserDir:      filepath.Join(cfg.DataDir, "browser-profile"),
 			CursorKey:       cursorKey,
 			Memory:          mem,
+			Vault:           vaultSvc,
 			Wallet:          &walletAdapter{svc: walletSvc, notify: pipe.NotifyOperator, accountID: accountID, pipe: pipe, st: st},
 			Schedule:        sched,
 			WebSearchURL:    st.GetSetting("web_search_url"),
@@ -238,7 +368,7 @@ func run() error {
 	api := &adminapi.Server{
 		Store: st, Secrets: sec, DataDir: cfg.DataDir,
 		AdminUser: cfg.AdminUser, AdminPass: cfg.AdminPass,
-		TG: tgAdapter{m: tgMgr}, Wallet: walletSvc, Scheduler: sched, Memory: mem,
+		TG: tgAdapter{m: tgMgr}, Wallet: walletSvc, Scheduler: sched, Memory: mem, Vault: vaultSvc,
 		Static: static,
 	}
 	generated, err := api.EnsureAdmin()

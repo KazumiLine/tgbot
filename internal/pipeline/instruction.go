@@ -46,7 +46,7 @@ func (s *Service) buildInstruction(acct *Account, msg core.IncomingMessage, pol 
 	}
 	persona := acct.Persona
 	if strings.TrimSpace(persona) == "" {
-		persona = "你是一個 AI 助理，透過 Telegram 與人對話。被問身分時坦承是 AI。"
+		persona = "你透過 Telegram 與人對話，用自然口語的方式聊天，不自稱 AI、機器人或助理。"
 	}
 	sb.WriteString("\n" +
 		s.truncateLayer("persona", persona, PersonaInstructionLimit) + "\n\n")
