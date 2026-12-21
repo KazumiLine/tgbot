@@ -392,7 +392,7 @@ func (s *Service) processWithSteering(msgs []core.IncomingMessage, pol chatPolic
 // this account or replies directly to one of our own assistant messages.
 func (s *Service) isDirectlyAddressed(accountID string, chatID int64, msgs []core.IncomingMessage) bool {
 	for _, m := range msgs {
-		if m.Mentioned {
+		if m.Mentioned || m.IsButtonCallback || strings.HasPrefix(m.Text, "[按鈕選擇]") {
 			return true
 		}
 		if m.ReplyToID > 0 && s.Memory != nil {

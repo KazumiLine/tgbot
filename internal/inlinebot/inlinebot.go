@@ -539,14 +539,15 @@ func (s *Service) handleCallback(ctx context.Context, token string, u update) {
 		value = label
 	}
 	s.OnClick(core.IncomingMessage{
-		AccountID:      accountID,
-		ChatID:         chatID,
-		ChatType:       chatType,
-		ChatTitle:      title,
-		SenderID:       cq.From.ID,
-		SenderName:     displayName(cq.From),
-		SenderUsername: cq.From.Username,
-		Text:           "[按鈕選擇] " + value,
-		At:             time.Now(),
+		AccountID:        accountID,
+		ChatID:           chatID,
+		ChatType:         chatType,
+		ChatTitle:        title,
+		SenderID:         cq.From.ID,
+		SenderName:       displayName(cq.From),
+		SenderUsername:   cq.From.Username,
+		Text:             "[按鈕選擇] " + value,
+		IsButtonCallback: true,
+		At:               time.Now(),
 	})
 }
