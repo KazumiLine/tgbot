@@ -129,6 +129,11 @@ type chatQueue struct {
 	timer     *time.Timer
 	running   bool
 	steerable bool
+	firstAt   time.Time // arrival of the first message of the pending batch
+	fast      bool      // pending batch contains a message addressing the bot
+	// activeSender is the sender the running turn is answering (the
+	// turn target's sender), used to filter mid-turn steering.
+	activeSender int64
 }
 
 func (s *Service) LoadAccount(id string) (*Account, error) {
@@ -237,7 +242,8 @@ func (s *Service) enqueue(msg core.IncomingMessage, pol chatPolicy) {
 	s.mu.Unlock()
 
 	q.mu.Lock()
-	if q.running && q.steerable && strings.TrimSpace(msg.Text) != "" && msg.MediaPath == "" {
+	if q.running && q.steerable && strings.TrimSpace(msg.Text) != "" && msg.MediaPath == "" &&
+		s.steeringAllowed(q, pol, msg) {
 		// Mid-turn steering: buffer plain-text message so the active turn picks
 		// it up right after tool results and before the next model call.
 		// Raw text was already recorded cleanly in OnMessage.
@@ -245,14 +251,12 @@ func (s *Service) enqueue(msg core.IncomingMessage, pol chatPolicy) {
 		q.mu.Unlock()
 		return
 	}
-	q.pending = append(q.pending, msg)
-	if q.timer != nil {
-		q.timer.Stop()
-	}
 	// Debounce: wait a random 10-20s of quiet (private and group alike)
 	// so multi-part / multi-person bursts are handled as one batch.
-	// Each new message resets the window.
-	q.timer = time.AfterFunc(s.debounceDelay(), func() { s.flush(key, q, pol) })
+	// Each new message resets the window, except that messages addressing
+	// the bot fast-track (~2s) and unrelated chatter cannot reset that,
+	// and a max-wait cap bounds the total wait.
+	s.enqueuePendingLocked(key, q, pol, msg)
 	q.mu.Unlock()
 }
 
@@ -265,13 +269,36 @@ func (s *Service) flush(key string, q *chatQueue, pol chatPolicy) {
 	}
 	msgs := q.pending
 	q.pending = nil
+	q.firstAt = time.Time{}
+	q.fast = false
 	q.running = true
 	q.steerable = true
+	if len(msgs) > 0 {
+		q.activeSender = s.pickTurnTarget(msgs).SenderID
+	}
 	q.mu.Unlock()
 	defer func() {
 		q.mu.Lock()
 		q.running = false
 		q.steerable = false
+		q.activeSender = 0
+		if len(q.pending) > 0 && len(q.steering) == 0 {
+			// Messages buffered (not steered) while the turn ran get
+			// their own next turn.
+			for _, m := range q.pending {
+				if s.addressesBot(m) {
+					q.fast = true
+				}
+			}
+			if q.firstAt.IsZero() {
+				q.firstAt = time.Now()
+			}
+			delay := s.debounceDelay()
+			if q.fast {
+				delay = s.fastTrackDelay()
+			}
+			s.schedulePendingLocked(key, q, pol, delay)
+		}
 		if len(q.steering) > 0 {
 			// Unread steering messages left when the turn finishes must never
 			// be dropped: prepend them to pending and schedule the next turn.
@@ -309,6 +336,9 @@ func (s *Service) process(msgs []core.IncomingMessage, pol chatPolicy) {
 
 func (s *Service) processWithSteering(msgs []core.IncomingMessage, pol chatPolicy, drainSteering func() []agent.SteeringMessage) {
 	last := msgs[len(msgs)-1]
+	// In groups answer (and reply to) the message that addressed the bot
+	// rather than whoever happened to speak last.
+	target := s.pickTurnTarget(msgs)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	acct, err := s.LoadAccount(last.AccountID)
@@ -350,7 +380,7 @@ func (s *Service) processWithSteering(msgs []core.IncomingMessage, pol chatPolic
 		}
 	}
 	s.humanPresence(ctx, last.AccountID, last.ChatID, maxID)
-	_, _ = s.runAgent(ctx, acct, profile, last, pol, runOptions{
+	_, _ = s.runAgent(ctx, acct, profile, target, pol, runOptions{
 		initiator:     initiator,
 		fullAccess:    pol.FullAccess || anyOperator,
 		batch:         msgs,
@@ -378,7 +408,7 @@ func (s *Service) isDirectlyAddressed(accountID string, chatID int64, msgs []cor
 func (s *Service) judgeReply(ctx context.Context, acct *Account, msgs []core.IncomingMessage) string {
 	var sb strings.Builder
 	for _, m := range msgs {
-		who := m.SenderName
+		who := s.speakerName(m.AccountID, m.SenderID, m.SenderName)
 		if m.IsOperator {
 			who += " (operator)"
 		}
@@ -389,15 +419,22 @@ func (s *Service) judgeReply(ctx context.Context, acct *Account, msgs []core.Inc
 		sb.WriteString("\n")
 	}
 	out, err := s.generateUtility(ctx, acct,
-		"You decide whether an AI assistant in a chat should respond. "+
+		"You decide whether an AI assistant in a selective group chat should respond. "+
 			"Answer exactly one of: reply, ignore, react:<emoji>. "+
-			"Reply when addressed, asked something, or you can genuinely help. Ignore small talk between others. "+
+			"The strong default is ignore: whenever there is any doubt, answer ignore. "+
+			"Do NOT chime in on human-to-human back-and-forth, casual banter, jokes, status updates between teammates, "+
+			"short reactions (好, 對, 😂, 收到), or discussions where nobody is asking the assistant. "+
+			"Answer reply ONLY when someone is clearly asking the assistant, or asks the whole group a question that "+
+			"requires the assistant's help or technical verification and nobody else is already answering it, "+
+			"or explicitly mentions/calls the assistant. "+
 			"If a message replies to ANOTHER member's message (not the assistant's own) and does not mention the assistant, "+
 			"answer ignore unless it is clearly asking the assistant. "+
-			"Messages from the operator follow the same rules: the operator talking to other members is not talking to the assistant.",
+			"Messages from the operator follow the same rules: the operator talking to other members is not talking to the assistant. "+
+			"Use react:<emoji> rarely, only for brief lighthearted moments, never for every message.",
 		sb.String())
 	if err != nil {
-		return "reply"
+		// Selective groups: when in doubt, stay quiet.
+		return "ignore"
 	}
 	out = strings.TrimSpace(strings.ToLower(out))
 	if out == "ignore" || strings.HasPrefix(out, "react:") {
@@ -835,10 +872,7 @@ func (s *Service) buildHistoryBatch(ctx context.Context, acct *Account, msg core
 			out = append(out, agent.AssistantMessage(e.Content))
 			continue
 		}
-		name := e.Sender
-		if name == "" {
-			name = "user"
-		}
+		name := s.speakerName(acct.ID, e.SenderID, e.Sender)
 		var prefix strings.Builder
 		// Reply context is rendered the same way whether or not the
 		// message is the current turn, so a message's rendered form does
@@ -899,6 +933,11 @@ func (s *Service) turnTailContext(acct *Account, msg core.IncomingMessage, batch
 	}
 	if pc := s.personContextBatch(acct, msg, batch); pc != "" {
 		parts = append(parts, pc)
+	}
+	// Focus block goes last so the tail still starts with the identity
+	// block (prompt-cache tests and layout rely on that marker).
+	if focus := s.groupTurnFocus(msg, batch); focus != "" {
+		parts = append(parts, focus)
 	}
 	return strings.Join(parts, "\n")
 }

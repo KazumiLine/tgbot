@@ -715,6 +715,7 @@ func visibleSpecs(tc core.ToolContext, specs []Spec) []Spec {
 var coreToolNames = []string{
 	"search_tools", "skill_read", "ask_person", "memory_search",
 	"web_search", "web_fetch", "tg_history", "tg_search",
+	"send_buttons",
 }
 
 // BuildTools returns Eino tools for one run. Compatible wrapper:

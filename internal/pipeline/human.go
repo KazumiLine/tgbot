@@ -35,6 +35,12 @@ type PacingConfig struct {
 // are flushed as one batch (private and group chats alike).
 type DebounceConfig struct {
 	Min, Max time.Duration
+	// FastTrack is the short quiet window after a message that directly
+	// addresses the bot (0 = default 2s at runtime, 0 under go test).
+	FastTrack time.Duration
+	// MaxWait caps the wait from the first buffered message (0 = default
+	// 30s at runtime, no cap under go test; negative = disabled).
+	MaxWait time.Duration
 }
 
 // DefaultDebounce is used by the real runtime: random 10-20s.
