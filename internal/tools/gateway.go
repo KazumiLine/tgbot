@@ -113,6 +113,9 @@ type Deps struct {
 	catalog []Spec               // visible catalog from BuildToolsForQuery (incl. MCP)
 	loaded  map[string]bool      // tool names loaded into the model
 	askPoll time.Duration        // ask_person poll interval (tests shrink it)
+	// InlineButtons sends Telegram inline keyboards via the helper bot
+	// (send_buttons tool). Nil = not available.
+	InlineButtons InlineButtonsIface
 }
 
 type callRecord struct {
@@ -298,6 +301,7 @@ func Catalog() []Spec {
 	all = append(all, walletSpecs()...)
 	all = append(all, metaSpecs()...)
 	all = append(all, subagentSpecs()...)
+	all = append(all, inlineButtonSpecs()...)
 	return all
 }
 

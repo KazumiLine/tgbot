@@ -72,6 +72,11 @@ type Service struct {
 	// no delays under go test). Set explicitly in pacing tests.
 	Pacing *PacingConfig
 
+	// ReadReceipt overrides the prompt read-receipt delay on incoming
+	// messages (nil = DefaultReadReceipt at runtime, zero delay under go test).
+	ReadReceipt  *ReadReceiptConfig
+	readReceipts readReceiptState
+
 	// Debounce overrides the per-chat batching quiet window (nil =
 	// DefaultDebounce, random 10-20s, at runtime; no delay under go test).
 	Debounce *DebounceConfig
@@ -192,6 +197,9 @@ func (s *Service) OnMessage(msg core.IncomingMessage) {
 	if !msg.IsOperator && (!pol.Found || !pol.Accepted) {
 		return // not an accepted chat: ignore entirely
 	}
+	// Prompt read receipt (✓✓) shortly after receipt; never waits for
+	// the debounce window or the agent run.
+	s.scheduleReadReceipt(msg)
 	_ = s.Memory.RecordWithMeta(msg.AccountID, msg.ChatID, msg.ChatType, msg.SenderID, msg.SenderName,
 		"user", msg.Text, msg.MsgID, msg.ReplyToID, msg.ReplyQuote, msg.MediaPath, msg.MediaMIME)
 	// Per-person identity memory: remember who was seen (never

@@ -978,6 +978,8 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 		"cursor_api_key_set":       s.Store.GetSetting("cursor_api_key_enc") != "",
 		"tronsave_api_key_set":     s.Store.GetSetting("tronsave_api_key_enc") != "",
 		"catfee_api_key_set":       s.Store.GetSetting("catfee_api_key_enc") != "",
+		"helper_bot_token_set":     s.Store.GetSetting("helper_bot_token_enc") != "",
+		"helper_bot_username":      s.helperBotUsername(),
 	})
 }
 
@@ -1001,7 +1003,33 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			_ = s.Store.SetSetting(k+"_enc", enc)
 		}
 	}
+	if v, ok := in["helper_bot_token"]; ok {
+		v = strings.TrimSpace(v)
+		switch v {
+		case "":
+			// blank = unchanged
+		case "-", "clear":
+			_ = s.Store.SetSetting("helper_bot_token_enc", "")
+		default:
+			enc, err := s.Secrets.EncryptString(v)
+			if err != nil {
+				writeErr(w, err)
+				return
+			}
+			_ = s.Store.SetSetting("helper_bot_token_enc", enc)
+		}
+		if s.OnSettingsChanged != nil {
+			s.OnSettingsChanged()
+		}
+	}
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) helperBotUsername() string {
+	if s.HelperBotUsername == nil {
+		return ""
+	}
+	return s.HelperBotUsername()
 }
 
 // cacheHitRate is cached prompt tokens / prompt tokens (0..1); 0 when

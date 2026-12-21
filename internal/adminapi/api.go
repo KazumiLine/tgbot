@@ -64,6 +64,12 @@ type Server struct {
 
 	mu        sync.Mutex
 	restarted map[string]int64
+
+	// OnSettingsChanged is called after helper_bot_token is saved or
+	// cleared so the inline button helper bot poller can restart.
+	OnSettingsChanged func()
+	// HelperBotUsername reports the helper bot @username (optional).
+	HelperBotUsername func() string
 }
 
 func (s *Server) Handler() http.Handler {

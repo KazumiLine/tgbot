@@ -643,6 +643,7 @@ export function SettingsPage() {
   const [wcProjectId, setWcProjectId] = useState<string | null>(null);
   const [tronKey, setTronKey] = useState('');
   const [cursorKey, setCursorKey] = useState('');
+  const [helperToken, setHelperToken] = useState('');
   const [saving, setSaving] = useState(false);
   const [actionError, setActionError] = useState('');
   const [ok, setOk] = useState('');
@@ -667,10 +668,12 @@ export function SettingsPage() {
     };
     if (tronKey.trim()) body.tron_grid_api_key = tronKey.trim();
     if (cursorKey.trim()) body.cursor_api_key = cursorKey.trim();
+    if (helperToken.trim()) body.helper_bot_token = helperToken.trim();
     try {
       await api.put('/api/settings', body);
       setTronKey('');
       setCursorKey('');
+      setHelperToken('');
       setOk('設定已儲存。');
       await reload();
     } catch (e) {
@@ -771,6 +774,43 @@ export function SettingsPage() {
               />
             </Field>
           </div>
+          <Field
+            label={`Telegram Inline 按鈕 Helper Bot Token ${data.helper_bot_token_set ? `（已設定${data.helper_bot_username ? `：@${data.helper_bot_username}` : ''}）` : '（未設定）'}`}
+            hint="讓助理能送出可點擊的 Inline 按鈕：到 @BotFather 建立一個 Bot 並複製 Token 貼在這裡。要在群組使用，請把這個 Bot 加進該群組；私訊使用時，請先用你的帳號對這個 Bot 按 /start。只寫不回顯，留空表示不變更。"
+          >
+            <div style={{ display: 'flex', gap: 8 }}>
+              <input
+                type="password"
+                style={{ flex: 1 }}
+                value={helperToken}
+                onChange={(e) => setHelperToken(e.target.value)}
+                placeholder={data.helper_bot_token_set ? '••••••••（留空不變更）' : '例如：123456789:AA...'}
+                autoComplete="off"
+              />
+              {data.helper_bot_token_set ? (
+                <button
+                  className="btn"
+                  disabled={saving}
+                  onClick={() => {
+                    if (!window.confirm('確定要清除 Helper Bot Token？清除後助理將無法送出 Inline 按鈕。')) return;
+                    setSaving(true);
+                    setActionError('');
+                    api
+                      .put('/api/settings', { helper_bot_token: '-' })
+                      .then(async () => {
+                        setHelperToken('');
+                        setOk('Helper Bot Token 已清除。');
+                        await reload();
+                      })
+                      .catch((e) => setActionError(errMsg(e)))
+                      .finally(() => setSaving(false));
+                  }}
+                >
+                  清除
+                </button>
+              ) : null}
+            </div>
+          </Field>
           <Field
             label="WalletConnect Project ID"
             hint="用於 WalletConnect v2 付款請求（免本機熱私鑰）。可至 https://cloud.reown.com 免費建立 Project ID，或由環境變數 TGAGENT_WC_PROJECT_ID 提供。"

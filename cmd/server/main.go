@@ -21,6 +21,7 @@ import (
 	"tgagent/internal/agent"
 	"tgagent/internal/config"
 	"tgagent/internal/core"
+	"tgagent/internal/inlinebot"
 	"tgagent/internal/memory"
 	"tgagent/internal/pipeline"
 	"tgagent/internal/scheduler"
@@ -260,6 +261,11 @@ func run() error {
 			enc, store.Now(), accountID)
 		return err
 	}
+	// Inline button helper bot (Bot API): sends inline keyboards and
+	// routes button presses back into the pipeline immediately.
+	inlineSvc := inlinebot.New(st, sec, pipe.OnButtonClick)
+	inlineSvc.Start(context.Background())
+
 	tgMgr := telegram.NewManager(pipe.OnMessage, saveSession)
 	tgMgr.DataDir = cfg.DataDir
 	tgMgr.BioCheck = func(accountID string) bool {
@@ -352,6 +358,7 @@ func run() error {
 			WebSearchURL:    st.GetSetting("web_search_url"),
 			NotifyOperator:  pipe.NotifyOperator,
 			RequestApproval: pipe.RequestApproval,
+			InlineButtons:   inlineSvc,
 			MemoryGrant: func(accountID string, chatID int64, scope string) bool {
 				return pipe.CheckGrant(accountID, chatID, "memory", pipeline.MemoryPattern(scope))
 			},
@@ -370,6 +377,8 @@ func run() error {
 		AdminUser: cfg.AdminUser, AdminPass: cfg.AdminPass,
 		TG: tgAdapter{m: tgMgr}, Wallet: walletSvc, Scheduler: sched, Memory: mem, Vault: vaultSvc,
 		Static: static,
+		OnSettingsChanged: inlineSvc.Reload,
+		HelperBotUsername: inlineSvc.BotUsername,
 	}
 	generated, err := api.EnsureAdmin()
 	if err != nil {

@@ -216,6 +216,8 @@ export interface Settings {
   cursor_api_key_set: boolean;
   energy_provider: string;
   walletconnect_project_id?: string;
+  helper_bot_token_set?: boolean;
+  helper_bot_username?: string;
 }
 
 export interface Dashboard {
