@@ -112,12 +112,24 @@ type Deps struct {
 	askPoll time.Duration        // ask_person poll interval (tests shrink it)
 }
 
-// runState is per-RunID gateway state: loop detection counts and
-// the handoff quota. Different RunIDs never affect each other.
+type callRecord struct {
+	toolName   string
+	callSig    string
+	resultHash string
+	isError    bool
+}
+
+// runState is per-RunID gateway state: advanced loop/no-progress/cycle
+// detection and handoff quota. Different RunIDs never affect each other.
 type runState struct {
-	counts       map[string]int // tool+args+resultHash -> occurrences
-	byCall       map[string]int // tool+args -> max identical-result count seen
-	handoffCount int
+	counts           map[string]int  // tool+normArgs+resultHash -> occurrences
+	byCall           map[string]int  // tool+normArgs -> max identical-result count seen
+	seenResults      map[string]bool // distinct resultHashes seen in this run
+	recentCalls      []callRecord
+	noProgressStreak int
+	warnings         int
+	stopReason       string // "", "repeating", "no_progress", "cycle"
+	handoffCount     int
 }
 
 func (d *Deps) runStateFor(runID string) *runState {
@@ -128,10 +140,125 @@ func (d *Deps) runStateFor(runID string) *runState {
 	}
 	rs, ok := d.runs[runID]
 	if !ok {
-		rs = &runState{counts: map[string]int{}, byCall: map[string]int{}}
+		rs = &runState{
+			counts:      map[string]int{},
+			byCall:      map[string]int{},
+			seenResults: map[string]bool{},
+		}
 		d.runs[runID] = rs
 	}
 	return rs
+}
+
+// LoopStopReason returns the loop-guard stop reason for runID
+// ("repeating", "no_progress", "cycle"), or "" if the run may continue.
+func (d *Deps) LoopStopReason(runID string) string {
+	if d == nil || runID == "" {
+		return ""
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if rs, ok := d.runs[runID]; ok {
+		return rs.stopReason
+	}
+	return ""
+}
+
+// canonicalJSON normalizes a JSON object so key ordering and whitespace
+// do not defeat loop-detection fingerprinting.
+func canonicalJSON(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return "{}"
+	}
+	var v any
+	if err := json.Unmarshal([]byte(trimmed), &v); err != nil {
+		return trimmed
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return trimmed
+	}
+	return string(b)
+}
+
+// recordToolCallOutcome updates exact-repeat, A->B->A->B cycle, and
+// no_progress streak trackers, returning any warning to append to tool output.
+func (d *Deps) recordToolCallOutcome(rs *runState, toolName, callKey, out string, err error) string {
+	errText := ""
+	isErr := err != nil
+	if isErr {
+		errText = err.Error()
+	}
+	sum := sha256.Sum256([]byte(out + "\x00" + errText))
+	resHash := hex.EncodeToString(sum[:])
+	key := callKey + "\x00" + resHash
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	rs.counts[key]++
+	repeat := rs.counts[key]
+	if repeat > rs.byCall[callKey] {
+		rs.byCall[callKey] = repeat
+	}
+
+	var warns []string
+	if repeat == 2 {
+		rs.warnings++
+		warns = append(warns, fmt.Sprintf("⚠ 重複呼叫警告：此工具（%s）以相同參數已得到相同結果兩次，請換做法或用現有資料作答，不要再重複呼叫。", toolName))
+	} else if repeat >= 3 {
+		rs.stopReason = "repeating"
+	}
+
+	// Track no_progress: consecutive calls that either errored or produced an already-seen result.
+	if isErr || rs.seenResults[resHash] {
+		rs.noProgressStreak++
+	} else {
+		rs.seenResults[resHash] = true
+		rs.noProgressStreak = 0
+	}
+	if rs.noProgressStreak == 5 {
+		rs.warnings++
+		warns = append(warns, "⚠ 無進展警告（no_progress）：已連續 5 次工具呼叫未獲得新進展或持續失敗，請立即切換做法，或整理現有資料直接回覆。")
+	} else if rs.noProgressStreak >= 7 {
+		rs.stopReason = "no_progress"
+	}
+
+	// Track A -> B -> A -> B call cycles.
+	rs.recentCalls = append(rs.recentCalls, callRecord{
+		toolName:   toolName,
+		callSig:    callKey,
+		resultHash: resHash,
+		isError:    isErr,
+	})
+	if len(rs.recentCalls) > 12 {
+		rs.recentCalls = rs.recentCalls[len(rs.recentCalls)-12:]
+	}
+	if n := len(rs.recentCalls); n >= 4 {
+		a1, b1, a2, b2 := rs.recentCalls[n-4], rs.recentCalls[n-3], rs.recentCalls[n-2], rs.recentCalls[n-1]
+		if a1.callSig == a2.callSig && b1.callSig == b2.callSig && a1.callSig != b1.callSig {
+			rs.warnings++
+			warns = append(warns, fmt.Sprintf("⚠ 循環呼叫警告（cycle）：偵測到 %s → %s → %s → %s 交替循環，請立即換做法或直接作答。",
+				a1.toolName, b1.toolName, a2.toolName, b2.toolName))
+			if rs.warnings >= 3 && rs.stopReason == "" {
+				rs.stopReason = "cycle"
+			}
+		}
+	}
+
+	if rs.warnings >= 3 && rs.stopReason == "" {
+		if rs.noProgressStreak >= 5 {
+			rs.stopReason = "no_progress"
+		} else {
+			rs.stopReason = "repeating"
+		}
+	}
+
+	if len(warns) == 0 {
+		return ""
+	}
+	return "\n" + strings.Join(warns, "\n")
 }
 
 type Spec struct {
@@ -387,7 +514,7 @@ func executeMultiInner(ctx context.Context, d *Deps, tc core.ToolContext, spec S
 		return nil, err
 	}
 	rs := d.runStateFor(tc.RunID)
-	callKey := spec.Name + "\x00" + string(args)
+	callKey := spec.Name + "\x00" + canonicalJSON(args)
 	d.mu.Lock()
 	seen := rs.byCall[callKey]
 	d.mu.Unlock()
@@ -490,36 +617,26 @@ func executeInner(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, 
 		return "", err
 	}
 	// Loop detection: the same tool+args already produced the same
-	// result twice in this run -> refuse a third execution and
-	// tell the model to answer from what it has. call_tool is a
+	// result twice in this run -> refuse a third execution, flag repeating,
+	// and tell the model to answer from what it has. call_tool is a
 	// dispatcher; the inner call is tracked instead.
 	rs := d.runStateFor(tc.RunID)
-	callKey := spec.Name + "\x00" + string(args)
+	callKey := spec.Name + "\x00" + canonicalJSON(args)
 	if spec.Name != "call_tool" {
 		d.mu.Lock()
 		seen := rs.byCall[callKey]
+		if seen >= 2 && rs.stopReason == "" {
+			rs.stopReason = "repeating"
+		}
 		d.mu.Unlock()
 		if seen >= 2 {
 			return "", fmt.Errorf("重複呼叫已封鎖：%s 以相同參數已得到相同結果兩次，請用現有資料作答，不要再呼叫此工具", spec.Name)
 		}
 	}
 	out, err := spec.Run(ctx, d, tc, args)
-	// Count identical (tool,args,result) occurrences.
-	repeat := 0
+	warn := ""
 	if spec.Name != "call_tool" {
-		errText := ""
-		if err != nil {
-			errText = err.Error()
-		}
-		sum := sha256.Sum256([]byte(out + "\x00" + errText))
-		key := callKey + "\x00" + hex.EncodeToString(sum[:])
-		d.mu.Lock()
-		rs.counts[key]++
-		repeat = rs.counts[key]
-		if repeat > rs.byCall[callKey] {
-			rs.byCall[callKey] = repeat
-		}
-		d.mu.Unlock()
+		warn = d.recordToolCallOutcome(rs, spec.Name, callKey, out, err)
 	}
 	// Observation masking: long results are stored in tool_results
 	// and truncated with a result_id the model can read back via
@@ -530,8 +647,8 @@ func executeInner(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, 
 		spec.Name != "tool_result_read" && spec.Name != "skill_read" && spec.Name != "call_tool" {
 		out = d.maskResult(tc, spec.Name, args, out)
 	}
-	if repeat == 2 {
-		out += "\n⚠ 重複呼叫警告：此工具以相同參數已得到相同結果兩次，請用現有資料作答，不要再重複呼叫。"
+	if warn != "" {
+		out += warn
 	}
 	return out, err
 }

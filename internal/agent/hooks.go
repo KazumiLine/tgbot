@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/schema"
@@ -25,6 +26,15 @@ type RunHooks struct {
 	DrainSteering func() []SteeringMessage
 	// Background marks unattended/routine runs (e.g. allows up to 300s Retry-After).
 	Background bool
+	// CheckLoopStop returns a non-empty stop reason ("repeating", "no_progress", "cycle")
+	// when the tool gateway's loop guard decides this run should gracefully wrap up.
+	CheckLoopStop func() string
+	// ContextTokenLimit sets the provider context window budget for tiered
+	// context management (0 = default 100k).
+	ContextTokenLimit int
+	// Summarize optionally summarizes older dialogue turns during Tier 2
+	// context compaction.
+	Summarize func(ctx context.Context, text string) (string, error)
 }
 
 type runHooksKey struct{}
@@ -66,11 +76,30 @@ func FormatSteeringReminder(msgs []SteeringMessage) string {
 	return sb.String()
 }
 
-// loopMiddleware integrates mid-turn steering (and later P1 features)
+// loopMiddleware integrates mid-turn steering, graceful wrap-up on
+// max iterations / loop guard stops, and tiered context management
 // into Eino's ChatModelAgent lifecycle.
 type loopMiddleware struct {
 	*adk.BaseChatModelAgentMiddleware
-	runner *Runner
+	runner        *Runner
+	modelName     string
+	maxIterations int
+
+	mu                   sync.Mutex
+	iteration            int
+	stopReason           string
+	lastMessages         []*schema.Message
+	lastPromptTokens     int
+	lastMsgCountAtReport int
+	summaryCache         tier2SummaryCache
+}
+
+func (mw *loopMiddleware) snapshot() (msgs []*schema.Message, stopReason string) {
+	mw.mu.Lock()
+	defer mw.mu.Unlock()
+	cp := make([]*schema.Message, len(mw.lastMessages))
+	copy(cp, mw.lastMessages)
+	return cp, mw.stopReason
 }
 
 func (mw *loopMiddleware) BeforeModelRewriteState(
@@ -81,19 +110,117 @@ func (mw *loopMiddleware) BeforeModelRewriteState(
 	if state == nil || len(state.Messages) == 0 {
 		return ctx, state, nil
 	}
-	// Inject mid-turn steering right after tool results are collected
-	// and before the next model call.
+	hooks := runHooksFromContext(ctx)
+	acctID := accountIDFromContext(ctx)
+
+	mw.mu.Lock()
+	mw.iteration++
+	iter := mw.iteration
+	lastReportedPrompt := mw.lastPromptTokens
+	lastReportedCount := mw.lastMsgCountAtReport
+	mw.mu.Unlock()
+
+	// 1. Mid-turn steering: inject new user messages right after tool results.
 	last := state.Messages[len(state.Messages)-1]
-	if last != nil && last.Role == schema.Tool {
-		if hooks := runHooksFromContext(ctx); hooks != nil && hooks.DrainSteering != nil {
-			if steered := hooks.DrainSteering(); len(steered) > 0 {
-				reminder := FormatSteeringReminder(steered)
-				state.Messages = append(state.Messages, schema.UserMessage(reminder))
+	if last != nil && last.Role == schema.Tool && hooks != nil && hooks.DrainSteering != nil {
+		if steered := hooks.DrainSteering(); len(steered) > 0 {
+			reminder := FormatSteeringReminder(steered)
+			state.Messages = append(state.Messages, schema.UserMessage(reminder))
+			if mw.runner != nil {
+				mw.runner.emit(acctID, "mid_turn_steering", fmt.Sprintf("count=%d", len(steered)))
+			}
+		}
+	}
+
+	// 2. Tiered context overflow management using provider-reported prompt tokens.
+	limit := defaultContextTokenLimit
+	if hooks != nil && hooks.ContextTokenLimit > 0 {
+		limit = hooks.ContextTokenLimit
+	}
+	threshold := contextBudgetThreshold(limit, mw.modelName)
+	currentTokens := 0
+	if lastReportedPrompt > 0 {
+		currentTokens = lastReportedPrompt
+		if len(state.Messages) > lastReportedCount {
+			currentTokens += estimateMessagesTokens(state.Messages[lastReportedCount:])
+		}
+	} else {
+		currentTokens = estimateMessagesTokens(state.Messages)
+	}
+	if currentTokens > threshold {
+		evicted, saved := evictOlderToolResults(state.Messages, keepRecentToolMessages)
+		if evicted > 0 {
+			currentTokens -= saved
+			if mw.runner != nil {
+				mw.runner.emit(acctID, "context_tier1_evict", fmt.Sprintf("evicted=%d saved_est=%d", evicted, saved))
+			}
+		}
+		if currentTokens > threshold {
+			var summarizeFn func(context.Context, string) (string, error)
+			if hooks != nil {
+				summarizeFn = hooks.Summarize
+			}
+			mw.mu.Lock()
+			compacted, ok := summarizeOlderDialogue(ctx, state.Messages, &mw.summaryCache, summarizeFn)
+			mw.mu.Unlock()
+			if ok {
+				state.Messages = compacted
 				if mw.runner != nil {
-					mw.runner.emit(accountIDFromContext(ctx), "mid_turn_steering", fmt.Sprintf("count=%d", len(steered)))
+					mw.runner.emit(acctID, "context_tier2_summarize", fmt.Sprintf("messages=%d", len(compacted)))
 				}
 			}
 		}
 	}
+
+	// 3. Graceful wrap-up: before hitting maxIterations OR when the loop guard
+	//    flags repeating / no_progress / cycle, strip tools and force one final answer.
+	wrapReason := ""
+	if hooks != nil && hooks.CheckLoopStop != nil {
+		if r := hooks.CheckLoopStop(); r != "" {
+			wrapReason = r
+		}
+	}
+	if wrapReason == "" && mw.maxIterations > 1 && iter >= mw.maxIterations && len(state.ToolInfos) > 0 {
+		wrapReason = "step_limit"
+	}
+	if wrapReason != "" {
+		state.ToolInfos = nil
+		state.Messages = append(state.Messages, schema.UserMessage(
+			fmt.Sprintf("<system-reminder>Stop calling tools (reason: %s). "+
+				"Do NOT request any more tool calls. Summarize your findings and answer the user directly "+
+				"using all the information you have gathered so far.</system-reminder>", wrapReason)))
+		mw.mu.Lock()
+		mw.stopReason = wrapReason
+		mw.mu.Unlock()
+		if mw.runner != nil {
+			mw.runner.emit(acctID, "graceful_wrapup", fmt.Sprintf("reason=%s iter=%d", wrapReason, iter))
+		}
+	}
+
+	mw.mu.Lock()
+	mw.lastMessages = make([]*schema.Message, len(state.Messages))
+	copy(mw.lastMessages, state.Messages)
+	mw.mu.Unlock()
+
+	return ctx, state, nil
+}
+
+func (mw *loopMiddleware) AfterModelRewriteState(
+	ctx context.Context,
+	state *adk.ChatModelAgentState,
+	mc *adk.ModelContext,
+) (context.Context, *adk.ChatModelAgentState, error) {
+	if state == nil || len(state.Messages) == 0 {
+		return ctx, state, nil
+	}
+	last := state.Messages[len(state.Messages)-1]
+	mw.mu.Lock()
+	if last != nil && last.ResponseMeta != nil && last.ResponseMeta.Usage != nil && last.ResponseMeta.Usage.PromptTokens > 0 {
+		mw.lastPromptTokens = last.ResponseMeta.Usage.PromptTokens
+		mw.lastMsgCountAtReport = len(state.Messages)
+	}
+	mw.lastMessages = make([]*schema.Message, len(state.Messages))
+	copy(mw.lastMessages, state.Messages)
+	mw.mu.Unlock()
 	return ctx, state, nil
 }

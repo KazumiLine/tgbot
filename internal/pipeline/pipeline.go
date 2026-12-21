@@ -556,16 +556,27 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	defer s.clearActive(acct.ID, runID)
 
 	runCtx := agent.WithRunHooks(ctx, &agent.RunHooks{
-		DrainSteering: opts.drainSteering,
-		Background:    isUnattended(initiator),
+		DrainSteering:     opts.drainSteering,
+		Background:        isUnattended(initiator),
+		CheckLoopStop:     func() string { return deps.LoopStopReason(runID) },
+		ContextTokenLimit: limit,
+		Summarize: func(sctx context.Context, text string) (string, error) {
+			return s.generateUtility(sctx, acct,
+				"Summarize these earlier conversation turns concisely, preserving key facts, IDs, errors, and decisions.",
+				text)
+		},
 	})
-	res, err := s.Runner.Run(runCtx, acct.ID, *profile, instruction, history, toolList, 25)
+	res, err := s.Runner.Run(runCtx, acct.ID, *profile, instruction, history, toolList, agent.DefaultMaxIterations)
 	if err != nil {
 		// LLM/provider/runtime failures (e.g. HTTP 402) are recorded in
 		// app_logs for the admin Logs page and never sent to Telegram.
 		s.Store.LogChat("error", acct.ID, msg.ChatID,
 			fmt.Sprintf("agent run failed (initiator=%s, not sent to chat): %v", initiator, err))
 		return "", err
+	}
+	if res.StopReason != "" {
+		s.Store.LogChat("warn", acct.ID, msg.ChatID,
+			fmt.Sprintf("agent run wrapped up early (stop_reason=%s, tool_calls=%d)", res.StopReason, res.ToolCalls))
 	}
 	text := strings.TrimSpace(res.Text)
 
@@ -584,7 +595,7 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 				agent.AssistantMessage(text),
 				agent.UserMessage("你剛才把事項丟回給人處理，但這是無人看守的排程執行，沒有人會接手。"+
 					"請自己用工具把未竟事項做完；真的做不到就明確回報卡在哪裡、已嘗試什麼。"))
-			res2, err2 := s.Runner.Run(ctx, acct.ID, *profile, instruction, nudgeHist, toolList, 25)
+			res2, err2 := s.Runner.Run(runCtx, acct.ID, *profile, instruction, nudgeHist, toolList, agent.DefaultMaxIterations)
 			if err2 != nil {
 				break
 			}

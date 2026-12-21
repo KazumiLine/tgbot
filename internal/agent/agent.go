@@ -3,6 +3,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -157,8 +158,9 @@ type Result struct {
 	// ToolCalls counts tool invocations made during the run (used by
 	// the pipeline stop-check: a hand-back reply that used no tools
 	// gets pushed back on unattended runs).
-	ToolCalls int
-	Usage     Usage
+	ToolCalls  int
+	Usage      Usage
+	StopReason string
 }
 
 // Runner executes one agent turn with tools. It implements AgentFactory.
@@ -227,14 +229,28 @@ func (r *Runner) buildModel(ctx context.Context, accountID string, p Profile) (m
 			r.emit(accountID, "model_failover", fmt.Sprintf("from=%s to=%s err=%v", p.Model, fbModel, err))
 		}
 	}
-	return newRetryingChatModel(primary, fallback, cfg), nil
+	rm := newRetryingChatModel(primary, fallback, cfg)
+	return newContinuationChatModel(rm, func(acct, kind, detail string) {
+		r.emit(acct, kind, detail)
+	}), nil
 }
 
 // chatAgent is the Agent produced by Runner.NewAgent.
 type chatAgent struct {
-	runner  *Runner
-	profile Profile
-	adk     *adk.ChatModelAgent
+	runner      *Runner
+	profile     Profile
+	instruction string
+	baseModel   model.ToolCallingChatModel
+	mw          *loopMiddleware
+	adk         *adk.ChatModelAgent
+}
+
+func isMaxIterationsErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, adk.ErrExceedMaxIterations) ||
+		strings.Contains(strings.ToLower(err.Error()), "exceeds max iterations")
 }
 
 func (a *chatAgent) Run(ctx context.Context, accountID string, history []*Message) (*Result, error) {
@@ -246,12 +262,44 @@ func (a *chatAgent) Run(ctx context.Context, accountID string, history []*Messag
 	var last string
 	var usage Usage
 	toolCalls := 0
+	var stopReason string
 	for {
 		ev, ok := iter.Next()
 		if !ok {
 			break
 		}
 		if ev.Err != nil {
+			if isMaxIterationsErr(ev.Err) && a.baseModel != nil {
+				// Belt-and-suspenders graceful finish: never fail silently on
+				// max iterations. Run one final tool-less model call over the
+				// captured trace so the user gets a direct answer.
+				trace, _ := a.mw.snapshot()
+				if len(trace) == 0 {
+					trace = make([]*schema.Message, 0, len(history)+1)
+					if strings.TrimSpace(a.instruction) != "" {
+						trace = append(trace, schema.SystemMessage(a.instruction))
+					}
+					trace = append(trace, history...)
+				}
+				trace = append(trace, schema.UserMessage(
+					"<system-reminder>You have reached the maximum tool-call iterations for this turn. "+
+						"Do NOT call any tools. Summarize your findings and answer the user directly "+
+						"with all the information you have gathered so far.</system-reminder>"))
+				r.emit(accountID, "graceful_wrapup", "reason=step_limit fallback=final_generate")
+				out, ferr := a.baseModel.Generate(ctx, trace)
+				if ferr == nil && out != nil {
+					if out.ResponseMeta != nil && out.ResponseMeta.Usage != nil {
+						usage.Prompt += out.ResponseMeta.Usage.PromptTokens
+						usage.Completion += out.ResponseMeta.Usage.CompletionTokens
+						usage.Cached += out.ResponseMeta.Usage.PromptTokenDetails.CachedTokens
+					}
+					if strings.TrimSpace(out.Content) != "" {
+						last = out.Content
+					}
+					stopReason = "step_limit"
+					break
+				}
+			}
 			r.emit(accountID, "run_error", ev.Err.Error())
 			return nil, ev.Err
 		}
@@ -274,12 +322,19 @@ func (a *chatAgent) Run(ctx context.Context, accountID string, history []*Messag
 			last = msg.Content
 		}
 	}
+	if stopReason == "" && a.mw != nil {
+		_, stopReason = a.mw.snapshot()
+	}
 	if r.OnUsage != nil {
 		r.OnUsage(accountID, a.profile, usage)
 	}
-	r.emit(accountID, "run_finish", fmt.Sprintf("model=%s prompt_tokens=%d cached_tokens=%d completion_tokens=%d tool_calls=%d",
-		a.profile.Model, usage.Prompt, usage.Cached, usage.Completion, toolCalls))
-	return &Result{Text: last, ToolCalls: toolCalls, Usage: usage}, nil
+	finishDetail := fmt.Sprintf("model=%s prompt_tokens=%d cached_tokens=%d completion_tokens=%d tool_calls=%d",
+		a.profile.Model, usage.Prompt, usage.Cached, usage.Completion, toolCalls)
+	if stopReason != "" {
+		finishDetail += " stop_reason=" + stopReason
+	}
+	r.emit(accountID, "run_finish", finishDetail)
+	return &Result{Text: last, ToolCalls: toolCalls, Usage: usage, StopReason: stopReason}, nil
 }
 
 // unknownToolHandler returns a clear model-readable refusal instead of
@@ -287,6 +342,9 @@ func (a *chatAgent) Run(ctx context.Context, accountID string, history []*Messag
 func unknownToolHandler(_ context.Context, name, _ string) (string, error) {
 	return fmt.Sprintf("Refused: you hold no tool named %q. Use search_tools to find available tools.", name), nil
 }
+
+// DefaultMaxIterations is the generous default step ceiling for agent runs.
+const DefaultMaxIterations = 40
 
 // NewAgent builds a ChatModelAgent (ReAct) with the given tools.
 // maxIterations bounds the loop (budget/loop guard); ctx timeout bounds time.
@@ -297,11 +355,13 @@ func (r *Runner) NewAgent(ctx context.Context, p Profile, instruction string,
 		return nil, err
 	}
 	if maxIterations <= 0 {
-		maxIterations = 25
+		maxIterations = DefaultMaxIterations
 	}
 	mw := &loopMiddleware{
 		BaseChatModelAgentMiddleware: &adk.BaseChatModelAgentMiddleware{},
 		runner:                       r,
+		modelName:                    p.Model,
+		maxIterations:                maxIterations,
 	}
 	ag, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
 		Name: "tgagent", Description: "Telegram agent",
@@ -315,7 +375,7 @@ func (r *Runner) NewAgent(ctx context.Context, p Profile, instruction string,
 	if err != nil {
 		return nil, err
 	}
-	return &chatAgent{runner: r, profile: p, adk: ag}, nil
+	return &chatAgent{runner: r, profile: p, instruction: instruction, baseModel: m, mw: mw, adk: ag}, nil
 }
 
 // Run is NewAgent + Agent.Run in one call.
