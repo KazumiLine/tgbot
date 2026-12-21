@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { api, asArray, errMsg } from '../api';
 import type { ApprovalGrant, AuditEntry, LogEntry, Memory, Routine, Settings, UsageRow } from '../types';
 import type { ScopedProps } from './AccountScoped';
@@ -432,11 +432,19 @@ function AuditTab() {
 }
 
 function LogsTab() {
-  const [limit, setLimit] = useState(100);
+  const [limit, setLimit] = useState(200);
+  const [level, setLevel] = useState('');
+  const [q, setQ] = useState('');
+  const [auto, setAuto] = useState(true);
   const { data, loading, error, reload } = useLoad(
-    () => api.get<LogEntry[]>(`/api/logs?limit=${limit}`).then(asArray),
-    [limit],
+    () => api.get<LogEntry[]>(`/api/logs?limit=${limit}${level ? `&level=${level}` : ''}`).then(asArray),
+    [limit, level],
   );
+  useEffect(() => {
+    if (!auto) return;
+    const t = window.setInterval(() => void reload(), 10000);
+    return () => window.clearInterval(t);
+  }, [auto, reload]);
   const levelTone = (level: string) => {
     const l = (level || '').toLowerCase();
     if (l === 'error' || l === 'fatal') return 'err' as const;
@@ -444,9 +452,23 @@ function LogsTab() {
     if (l === 'info') return 'info' as const;
     return 'muted' as const;
   };
+  const needle = q.trim().toLowerCase();
+  const rows = (data ?? []).filter(
+    (l) => !needle || `${l.message} ${l.account_id ?? ''} ${l.chat_id ?? ''}`.toLowerCase().includes(needle),
+  );
+  const errCount = (data ?? []).filter((l) => ['error', 'fatal'].includes((l.level || '').toLowerCase())).length;
   return (
     <>
       <div className="toolbar">
+        <label className="small muted">
+          等級{' '}
+          <select value={level} onChange={(e) => setLevel(e.target.value)} style={{ width: 'auto', display: 'inline-block' }}>
+            <option value="">全部</option>
+            <option value="error">error（錯誤）</option>
+            <option value="warn">warn</option>
+            <option value="info">info</option>
+          </select>
+        </label>
         <label className="small muted">
           筆數{' '}
           <select value={limit} onChange={(e) => setLimit(Number(e.target.value))} style={{ width: 'auto', display: 'inline-block' }}>
@@ -456,15 +478,33 @@ function LogsTab() {
             <option value={500}>500</option>
           </select>
         </label>
+        <input
+          type="search"
+          placeholder="搜尋訊息 / 帳號 / chat"
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+          style={{ width: 220 }}
+        />
+        <label className="small muted">
+          <input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} /> 每 10 秒自動更新
+        </label>
+        {level !== 'error' && errCount > 0 && (
+          <button className="btn btn-sm" onClick={() => setLevel('error')}>
+            只看錯誤（{errCount}）
+          </button>
+        )}
         <span className="grow" />
         <button className="btn btn-sm" onClick={() => void reload()}>
           重新整理
         </button>
       </div>
+      <p className="muted small">
+        Telegram 聊天室不會收到內部錯誤訊息（模型、供應商、預算、工具、排程等失敗）；這些錯誤都會記在這裡，等級為 error。
+      </p>
       <ErrorBox message={error} />
       {loading && !data ? (
         <Loading />
-      ) : !data || data.length === 0 ? (
+      ) : rows.length === 0 ? (
         <Empty text="尚無日誌。" />
       ) : (
         <div className="table-wrap">
@@ -473,19 +513,29 @@ function LogsTab() {
               <tr>
                 <th>時間</th>
                 <th>等級</th>
+                <th>帳號 / Chat</th>
                 <th>訊息</th>
               </tr>
             </thead>
             <tbody>
-              {data.map((l, i) => (
-                <tr key={i}>
-                  <td style={{ whiteSpace: 'nowrap' }}>{fmtTime(l.created_at)}</td>
-                  <td>
-                    <Badge tone={levelTone(l.level)}>{l.level}</Badge>
-                  </td>
-                  <td className="pre-wrap mono small">{l.message}</td>
-                </tr>
-              ))}
+              {rows.map((l) => {
+                const isErr = ['error', 'fatal'].includes((l.level || '').toLowerCase());
+                return (
+                  <tr key={l.id ?? `${l.created_at}-${l.message}`} style={isErr ? { background: 'rgba(239, 68, 68, 0.08)' } : undefined}>
+                    <td style={{ whiteSpace: 'nowrap' }}>{fmtTime(l.created_at)}</td>
+                    <td>
+                      <Badge tone={levelTone(l.level)}>{l.level}</Badge>
+                    </td>
+                    <td className="small mono" style={{ whiteSpace: 'nowrap' }}>
+                      {l.account_id ? l.account_id : '—'}
+                      {l.chat_id ? <div className="muted">chat {l.chat_id}</div> : null}
+                    </td>
+                    <td className="pre-wrap mono small" style={isErr ? { color: 'var(--err)' } : undefined}>
+                      {l.message}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

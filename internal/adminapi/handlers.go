@@ -58,7 +58,8 @@ type accountIn struct {
 	ModelProfileID   flexString `json:"model_profile_id"`
 	UtilityProfileID flexString `json:"utility_profile_id"`
 	Enabled          *bool      `json:"enabled"`
-	// AutoBio: ensure the "AI 助理" bio marker on connect (default on).
+	// AutoBio: ensure the "AI 助理" bio marker on connect (default off;
+	// when off, a previously added marker is removed on connect).
 	AutoBio *bool `json:"auto_bio"`
 	// DailyTokenBudget: per-account daily token cap, 0 = unset/unlimited.
 	DailyTokenBudget *int64 `json:"daily_token_budget"`
@@ -67,7 +68,7 @@ type accountIn struct {
 func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) {
 	rows, err := queryMaps(s.Store.DB(), `SELECT id,name,phone,tg_user_id,api_id,status,persona,
 		operator_user_id,model_profile_id,utility_profile_id,enabled,
-		COALESCE(auto_bio,1) AS auto_bio,COALESCE(daily_token_budget,0) AS daily_token_budget,
+		COALESCE(auto_bio,0) AS auto_bio,COALESCE(daily_token_budget,0) AS daily_token_budget,
 		(session_enc!='') AS has_session,created_at FROM accounts ORDER BY created_at`)
 	if err != nil {
 		writeErr(w, err)
@@ -98,7 +99,7 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) {
 		model_profile_id,utility_profile_id,enabled,auto_bio,daily_token_budget,created_at,updated_at)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
 		id, in.Name, in.Phone, in.Persona, in.OperatorUserID, string(in.ModelProfileID), string(in.UtilityProfileID),
-		boolInt(in.Enabled, 1), boolInt(in.AutoBio, 1), int64Or(in.DailyTokenBudget, 0), now, now)
+		boolInt(in.Enabled, 1), boolInt(in.AutoBio, 0), int64Or(in.DailyTokenBudget, 0), now, now)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -849,9 +850,19 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, rows)
 }
+
+// logs lists app_logs entries (newest first). Optional ?level=error|warn|info
+// filters by level; account_id/chat_id attribute chat-scoped errors.
 func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
-	rows, err := queryMaps(s.Store.DB(), `SELECT id,level,message,created_at FROM app_logs ORDER BY id DESC LIMIT ?`,
-		limitParam(r, 100))
+	q := `SELECT id,level,message,COALESCE(account_id,'') AS account_id,COALESCE(chat_id,0) AS chat_id,created_at FROM app_logs`
+	args := []any{}
+	if lvl := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("level"))); lvl != "" {
+		q += ` WHERE level=?`
+		args = append(args, lvl)
+	}
+	q += ` ORDER BY id DESC LIMIT ?`
+	args = append(args, limitParam(r, 100))
+	rows, err := queryMaps(s.Store.DB(), q, args...)
 	if err != nil {
 		writeErr(w, err)
 		return

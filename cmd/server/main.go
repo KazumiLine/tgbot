@@ -264,8 +264,8 @@ func run() error {
 	tgMgr.DataDir = cfg.DataDir
 	tgMgr.BioCheck = func(accountID string) bool {
 		var v int
-		err := st.DB().QueryRow(`SELECT COALESCE(auto_bio,1) FROM accounts WHERE id=?`, accountID).Scan(&v)
-		return err != nil || v != 0
+		err := st.DB().QueryRow(`SELECT COALESCE(auto_bio,0) FROM accounts WHERE id=?`, accountID).Scan(&v)
+		return err == nil && v != 0
 	}
 	pipe.BridgeFor = tgMgr.Bridge
 	walletSvc.WCOnUpdate = func(req *wallet.WCPaymentRequest) {
@@ -297,11 +297,15 @@ func run() error {
 				text += "\n瀏覽器：" + req.ExplorerURL
 			}
 		case "rejected":
-			text = fmt.Sprintf("❌ WalletConnect 付款已被拒絕（ID: %s）：%s", req.ID, req.Error)
+			if req.Error != "" {
+				st.LogChat("warn", req.AccountID, targetChat, "walletconnect "+req.ID+" rejected: "+req.Error)
+			}
+			text = fmt.Sprintf("❌ WalletConnect 付款已被拒絕（ID: %s）", req.ID)
 		case "expired":
 			text = fmt.Sprintf("⏰ WalletConnect 付款請求已過期（ID: %s）", req.ID)
 		case "failed":
-			text = fmt.Sprintf("⚠️ WalletConnect 付款失敗（ID: %s）：%s", req.ID, req.Error)
+			st.LogChat("error", req.AccountID, targetChat, "walletconnect "+req.ID+" failed: "+req.Error)
+			text = fmt.Sprintf("❌ WalletConnect 付款失敗（ID: %s）", req.ID)
 		default:
 			return
 		}

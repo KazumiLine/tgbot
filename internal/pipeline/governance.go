@@ -188,12 +188,14 @@ func (s *Service) checkBudget(ctx context.Context, acct *Account) error {
 		if _, err := s.Store.DB().Exec(`INSERT INTO approvals(id,kind,payload,status,created_at)
 			VALUES(?,'budget',?,'pending',?)`, id, payload, store.Now()); err == nil {
 			s.SetApprovalMeta(id, acct.ID, acct.OperatorUserID, "budget")
-			_ = s.NotifyOperator(ctx, acct.ID, fmt.Sprintf(
-				"每日 token 預算已用完（%d/%d），run 已暫停。\n放行今日：approve %s\n拒絕（今日維持暫停）：deny %s",
-				used, acct.DailyTokenBudget, id, id))
+			// Budget notices stay in the admin UI (approvals + logs),
+			// never in Telegram chats.
+			s.Store.LogChat("error", acct.ID, 0, fmt.Sprintf(
+				"每日 token 預算已用完（%d/%d），run 已暫停；待審 budget approval id=%s（後台核准後放行今日）",
+				used, acct.DailyTokenBudget, id))
 		}
 	}
-	s.Store.Log("warn", fmt.Sprintf("budget exceeded account=%s used=%d budget=%d",
+	s.Store.Log("error", fmt.Sprintf("budget exceeded account=%s used=%d budget=%d",
 		acct.ID, used, acct.DailyTokenBudget))
 	return fmt.Errorf("daily token budget exceeded (%d/%d); paused pending operator approval",
 		used, acct.DailyTokenBudget)

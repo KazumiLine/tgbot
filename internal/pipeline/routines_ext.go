@@ -291,11 +291,13 @@ func validateNLSchedule(spec *nlSchedule) error {
 
 func (s *Service) createRoutineNL(ctx context.Context, msg core.IncomingMessage, description string) string {
 	if s.Scheduler == nil {
-		return "排程失敗：scheduler 未啟用"
+		s.Store.LogChat("error", msg.AccountID, msg.ChatID, "schedule: scheduler not enabled")
+		return "排程失敗：排程功能目前沒開"
 	}
 	acct, err := s.LoadAccount(msg.AccountID)
 	if err != nil {
-		return "排程失敗：" + err.Error()
+		s.Store.LogChat("error", msg.AccountID, msg.ChatID, "schedule: load account: "+err.Error())
+		return "排程失敗：沒有寫入"
 	}
 	loc, _ := scheduler.LoadLocation(scheduler.DefaultTimezone)
 	nowTaipei := time.Now().In(loc).Format("2006-01-02 15:04 (MST)")
@@ -307,11 +309,13 @@ func (s *Service) createRoutineNL(ctx context.Context, msg core.IncomingMessage,
 			"若是固定每天/每週幾點執行請填 5 欄 cron_expr（如 '0 9 * * *'）；若是一次性提醒請填 run_at（如 '2026-12-22 09:00' 或 '+30m'）；若為固定間隔則填 interval_minutes（至少15）。",
 		description)
 	if err != nil {
-		return "排程失敗（解析模型錯誤，未寫入）：" + err.Error()
+		s.Store.LogChat("error", msg.AccountID, msg.ChatID, "schedule: parse model error: "+err.Error())
+		return "排程失敗：我這邊剛剛沒處理好，沒有寫入，晚點再試一次。"
 	}
 	spec, err := parseNLSchedule(out)
 	if err != nil {
-		return "排程失敗（解析/驗證未通過，未寫入）：" + err.Error()
+		s.Store.LogChat("error", msg.AccountID, msg.ChatID, "schedule: parse/validate failed: "+err.Error())
+		return "排程失敗：我沒辦法確定時間或內容，沒有寫入，可以再說清楚一點嗎？"
 	}
 	chatID := spec.ChatID
 	if chatID == 0 {
@@ -321,11 +325,12 @@ func (s *Service) createRoutineNL(ctx context.Context, msg core.IncomingMessage,
 		AccountID: msg.AccountID, Name: spec.Name, Kind: spec.Kind, Prompt: spec.Prompt,
 		ChatID: chatID, IntervalMinutes: spec.IntervalMinutes,
 		CronExpr: spec.CronExpr, RunAt: spec.RunAt, Timezone: spec.Timezone,
-		Enabled: true,
+		Enabled:     true,
 		TriggerType: spec.TriggerType, TriggerCondition: spec.TriggerCondition, Outcome: spec.Outcome,
 	})
 	if err != nil {
-		return "排程失敗（未寫入）：" + err.Error()
+		s.Store.LogChat("error", msg.AccountID, msg.ChatID, "schedule: create failed: "+err.Error())
+		return "排程失敗：沒有寫入"
 	}
 	schedDesc := fmt.Sprintf("interval=%dm", r.IntervalMinutes)
 	if r.CronExpr != "" {

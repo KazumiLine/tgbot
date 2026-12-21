@@ -755,7 +755,7 @@ INSERT INTO audit_logs(tool,created_at) VALUES('old-tool','t');`)
 	// Migrated columns + defaults.
 	var budget, autoBio int
 	if err := st.DB().QueryRow(`SELECT daily_token_budget,auto_bio FROM accounts WHERE id='a1'`).
-		Scan(&budget, &autoBio); err != nil || budget != 0 || autoBio != 1 {
+		Scan(&budget, &autoBio); err != nil || budget != 0 || autoBio != 0 {
 		t.Errorf("accounts defaults = %d/%d %v", budget, autoBio, err)
 	}
 	var status string

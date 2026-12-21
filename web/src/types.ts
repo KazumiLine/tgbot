@@ -190,6 +190,9 @@ export interface UsageRow {
 }
 
 export interface LogEntry {
+  id?: number;
+  account_id?: string;
+  chat_id?: number;
   level: string;
   message: string;
   created_at: string;

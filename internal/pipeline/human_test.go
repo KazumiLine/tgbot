@@ -1,0 +1,216 @@
+package pipeline
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"tgagent/internal/agent"
+	"tgagent/internal/core"
+)
+
+// eventBridge records sends, typing and read receipts with timestamps.
+type eventBridge struct {
+	fakeBridge
+	emu    sync.Mutex
+	events []string
+	texts  []string
+	reads  []int
+}
+
+func (b *eventBridge) SendText(ctx context.Context, chatID int64, text string, replyTo int) (int, error) {
+	b.emu.Lock()
+	b.events = append(b.events, "send")
+	b.texts = append(b.texts, text)
+	b.emu.Unlock()
+	return b.fakeBridge.SendText(ctx, chatID, text, replyTo)
+}
+
+func (b *eventBridge) SendTyping(context.Context, int64) error {
+	b.emu.Lock()
+	b.events = append(b.events, "typing")
+	b.emu.Unlock()
+	return nil
+}
+
+func (b *eventBridge) MarkRead(ctx context.Context, chatID int64, maxID int) error {
+	b.emu.Lock()
+	b.events = append(b.events, "read")
+	b.reads = append(b.reads, maxID)
+	b.emu.Unlock()
+	return nil
+}
+
+func useBridge(env *testEnv, b core.Bridge) {
+	env.svc.BridgeFor = func(string) (core.Bridge, bool) { return b, true }
+}
+
+func errorLogs(t *testing.T, env *testEnv, like string) int {
+	t.Helper()
+	var n int
+	_ = env.st.DB().QueryRow(`SELECT COUNT(*) FROM app_logs WHERE level='error' AND message LIKE ?`, "%"+like+"%").Scan(&n)
+	return n
+}
+
+func TestAgentRunErrorLoggedNotSentToChat(t *testing.T) {
+	env := newTestEnv(t)
+	eb := &eventBridge{}
+	useBridge(env, eb)
+	env.runner.runFunc = func(call int, history []*agent.Message) (*agent.Result, error) {
+		return nil, errors.New("[NodeRunError] error, status code: 402, status: 402 Payment Required, message: Estimated max cost $0.0057 exceeds balance $0.00.")
+	}
+	acct, _ := env.svc.LoadAccount("a1")
+	profile, _ := env.svc.LoadProfile("p1")
+	// Operator message in a group chat (the reported case).
+	msg := core.IncomingMessage{AccountID: "a1", ChatID: -5147910407, ChatType: "group",
+		SenderID: 7, SenderName: "op", Text: "推送中", MsgID: 113, IsOperator: true}
+	_, err := env.svc.runAgent(context.Background(), acct, profile, msg, chatPolicy{Found: true, Accepted: true}, runOptions{initiator: "operator"})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if len(eb.texts) != 0 {
+		t.Fatalf("error leaked to chat: %v", eb.texts)
+	}
+	var acctID string
+	var chatID int64
+	var message string
+	if err := env.st.DB().QueryRow(`SELECT account_id, chat_id, message FROM app_logs WHERE level='error' ORDER BY id DESC LIMIT 1`).
+		Scan(&acctID, &chatID, &message); err != nil {
+		t.Fatalf("no error log: %v", err)
+	}
+	if acctID != "a1" || chatID != -5147910407 || !strings.Contains(message, "402") {
+		t.Fatalf("log attribution wrong: %s %d %s", acctID, chatID, message)
+	}
+
+	// Unattended routine failure: also only logged.
+	r, _ := env.sched.Create("a1", "job", "routine", "do", 7, 60)
+	if err := env.svc.RunRoutine(context.Background(), *r); err == nil {
+		t.Fatal("expected routine error")
+	}
+	if len(eb.texts) != 0 {
+		t.Fatalf("routine error leaked to chat: %v", eb.texts)
+	}
+	if errorLogs(t, env, "agent run failed") < 2 {
+		t.Fatal("routine failure not logged")
+	}
+}
+
+func TestModelEchoedProviderErrorNotSent(t *testing.T) {
+	env := newTestEnv(t)
+	eb := &eventBridge{}
+	useBridge(env, eb)
+	env.runner.runFunc = func(call int, history []*agent.Message) (*agent.Result, error) {
+		return &agent.Result{Text: "抱歉\n[NodeRunError] status code: 402 Payment Required\nnode path: [node_1, ChatModel]"}, nil
+	}
+	acct, _ := env.svc.LoadAccount("a1")
+	profile, _ := env.svc.LoadProfile("p1")
+	msg := operatorMsg("在嗎")
+	_, _ = env.svc.runAgent(context.Background(), acct, profile, msg, chatPolicy{}, runOptions{initiator: "operator"})
+	joined := strings.Join(eb.texts, "\n")
+	if strings.Contains(joined, "402") || strings.Contains(joined, "NodeRunError") {
+		t.Fatalf("provider error echoed to chat: %q", joined)
+	}
+	if errorLogs(t, env, "suppressed internal error") == 0 {
+		t.Fatal("suppressed error not logged")
+	}
+}
+
+func TestNoModelProfileLoggedNotSent(t *testing.T) {
+	env := newTestEnv(t)
+	eb := &eventBridge{}
+	useBridge(env, eb)
+	_, _ = env.st.DB().Exec(`UPDATE accounts SET model_profile_id='' WHERE id='a1'`)
+	msg := operatorMsg("hi")
+	msg.MsgID = 5
+	env.svc.process([]core.IncomingMessage{msg}, chatPolicy{Found: true, Accepted: true})
+	if len(eb.texts) != 0 {
+		t.Fatalf("config error leaked to chat: %v", eb.texts)
+	}
+	if errorLogs(t, env, "no model profile") == 0 {
+		t.Fatal("missing profile not logged")
+	}
+}
+
+func TestSplitBubblesCasualAndStructured(t *testing.T) {
+	got := SplitBubbles("今天有點忙\n\n晚點再跟你說\n\n先這樣")
+	if len(got) != 3 || got[1] != "晚點再跟你說" {
+		t.Fatalf("casual paragraphs: %v", got)
+	}
+	got = SplitBubbles("一\n\n二\n\n三\n\n四\n\n五")
+	if len(got) != 3 || !strings.Contains(got[2], "五") {
+		t.Fatalf("cap at 3: %v", got)
+	}
+	code := "這樣寫：\n\nBBB\nfmt.Println(1)\nBBB\n\n再看看"
+	code = strings.ReplaceAll(code, "BBB", strings.Repeat(string(rune(96)), 3))
+	if got := SplitBubbles(code); len(got) != 1 {
+		t.Fatalf("code block should stay one message: %v", got)
+	}
+	report := "進度：\n- api 正常\n- game 正常\n- table 正常"
+	if got := SplitBubbles(report); len(got) != 1 {
+		t.Fatalf("list report should stay one message: %v", got)
+	}
+	if got := SplitBubbles("第一句\n第二句\n\n第三句"); len(got) != 2 {
+		t.Fatalf("paragraph grouping: %v", got)
+	}
+}
+
+func TestHumanPacingReadTypingAndBubbles(t *testing.T) {
+	env := newTestEnv(t)
+	eb := &eventBridge{}
+	useBridge(env, eb)
+	env.svc.Pacing = &PacingConfig{
+		ReadMin: 5 * time.Millisecond, ReadMax: 10 * time.Millisecond,
+		TypeMin: 20 * time.Millisecond, TypeMax: 40 * time.Millisecond,
+		TypePerRune: time.Millisecond,
+		BubbleMin:   5 * time.Millisecond, BubbleMax: 10 * time.Millisecond,
+	}
+	env.runner.runFunc = func(call int, history []*agent.Message) (*agent.Result, error) {
+		return &agent.Result{Text: "好啊\n\n等等我看一下\n\n晚點回你"}, nil
+	}
+	msg := operatorMsg("在嗎")
+	msg.MsgID = 42
+	start := time.Now()
+	env.svc.process([]core.IncomingMessage{msg}, chatPolicy{Found: true, Accepted: true})
+	elapsed := time.Since(start)
+	if len(eb.texts) != 3 {
+		t.Fatalf("want 3 bubbles, got %v", eb.texts)
+	}
+	if len(eb.reads) != 1 || eb.reads[0] != 42 {
+		t.Fatalf("read receipts: %v", eb.reads)
+	}
+	ev := strings.Join(eb.events, ",")
+	if !strings.HasPrefix(ev, "read,typing,") || !strings.Contains(ev, "typing,send") {
+		t.Fatalf("event order: %s", ev)
+	}
+	if strings.Index(ev, "read") > strings.Index(ev, "send") {
+		t.Fatalf("read must precede send: %s", ev)
+	}
+	// read pause (>=5ms) + typing (>=20ms) + 2 bubble pauses (>=5ms each)
+	if elapsed < 35*time.Millisecond {
+		t.Fatalf("reply too fast: %v (%s)", elapsed, ev)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("pacing test too slow: %v", elapsed)
+	}
+}
+
+func TestDefaultPacingZeroInTests(t *testing.T) {
+	env := newTestEnv(t)
+	p := env.svc.pacing()
+	if p != (PacingConfig{}) {
+		t.Fatalf("tests must not sleep by default: %+v", p)
+	}
+	d := DefaultPacing
+	if d.ReadMin < 800*time.Millisecond || d.ReadMax > 2*time.Second ||
+		d.TypeMin < 1200*time.Millisecond || d.TypeMax > 4500*time.Millisecond {
+		t.Fatalf("default pacing out of spec: %+v", d)
+	}
+	for _, n := range []int{1, 30, 500} {
+		if x := typingDuration(d, n); x < d.TypeMin || x > d.TypeMax {
+			t.Fatalf("typingDuration(%d)=%v", n, x)
+		}
+	}
+}

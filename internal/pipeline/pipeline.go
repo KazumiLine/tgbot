@@ -67,6 +67,10 @@ type Service struct {
 	eventMu    sync.Mutex
 	eventTimes map[string][]time.Time
 	lastEvent  map[string]time.Time
+
+	// Pacing overrides human-like delays (nil = DefaultPacing at runtime,
+	// no delays under go test). Set explicitly in pacing tests.
+	Pacing *PacingConfig
 }
 
 type activeRun struct {
@@ -260,10 +264,7 @@ func (s *Service) process(msgs []core.IncomingMessage, pol chatPolicy) {
 	}
 	profile, err := s.LoadProfile(acct.ModelProfileID)
 	if err != nil {
-		s.Store.Log("warn", "account "+acct.ID+" has no model profile: "+err.Error())
-		if last.IsOperator {
-			s.sendBubbles(ctx, last.AccountID, last.ChatID, "尚未設定模型 profile，請到後台設定。", 0)
-		}
+		s.Store.LogChat("error", acct.ID, last.ChatID, "no model profile configured for account "+acct.ID+": "+err.Error()+" (not sent to chat)")
 		return
 	}
 	// Selective reply judgment (skip for operator, @mentions, or direct replies to our own messages).
@@ -285,6 +286,14 @@ func (s *Service) process(msgs []core.IncomingMessage, pol chatPolicy) {
 	if last.IsOperator {
 		initiator = "operator"
 	}
+	// Human-like presence: short reading pause, then mark as read.
+	maxID := 0
+	for _, m := range msgs {
+		if m.MsgID > maxID {
+			maxID = m.MsgID
+		}
+	}
+	s.humanPresence(ctx, last.AccountID, last.ChatID, maxID)
 	_, _ = s.runAgent(ctx, acct, profile, last, pol, runOptions{
 		initiator:  initiator,
 		fullAccess: pol.FullAccess || last.IsOperator,
@@ -420,9 +429,9 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	}
 	// Budget gate before any model spend.
 	if err := s.checkBudget(ctx, acct); err != nil {
-		if msg.IsOperator && !opts.suppressSend {
-			s.sendBubbles(ctx, acct.ID, msg.ChatID, "每日 token 預算已用完，run 暫停中（已通知操作者放行）。", 0)
-		}
+		// Budget pause is an internal condition: logged for the admin
+		// Logs page, never posted into the chat.
+		s.Store.LogChat("error", acct.ID, msg.ChatID, "run paused: "+err.Error()+" (not sent to chat)")
 		return "", err
 	}
 	instruction := s.buildInstruction(acct, msg, pol)
@@ -450,9 +459,8 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 			reason := fmt.Sprintf(
 				"context compaction thrash: estimated %d tokens > limit %d after compaction (estimate=runes/2); run stopped",
 				est2, limit)
-			s.Store.Log("error", reason+" account="+acct.ID)
+			s.Store.LogChat("error", acct.ID, msg.ChatID, "run stopped: "+reason+" (not sent to chat)")
 			s.Store.Audit(acct.ID, initiator, "compaction_thrash", "", "", reason)
-			_ = s.NotifyOperator(ctx, acct.ID, "執行已停止："+reason)
 			return "", fmt.Errorf("%s", reason)
 		}
 	}
@@ -499,10 +507,10 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 
 	res, err := s.Runner.Run(ctx, acct.ID, *profile, instruction, history, toolList, 25)
 	if err != nil {
-		s.Store.Log("error", "agent run: "+err.Error())
-		if (msg.IsOperator || isUnattended(initiator)) && !opts.suppressSend {
-			s.sendBubbles(ctx, acct.ID, msg.ChatID, "執行失敗: "+err.Error(), 0)
-		}
+		// LLM/provider/runtime failures (e.g. HTTP 402) are recorded in
+		// app_logs for the admin Logs page and never sent to Telegram.
+		s.Store.LogChat("error", acct.ID, msg.ChatID,
+			fmt.Sprintf("agent run failed (initiator=%s, not sent to chat): %v", initiator, err))
 		return "", err
 	}
 	text := strings.TrimSpace(res.Text)
@@ -541,7 +549,10 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		if msg.MsgID > 0 && (msg.ChatType != "private" || msg.ReplyToID > 0 || msg.Mentioned) {
 			replyTo = msg.MsgID
 		}
-		sentID := s.sendBubbles(ctx, acct.ID, msg.ChatID, text, replyTo)
+		// Agent replies to incoming chat messages are paced like a
+		// person typing; routine/scheduled posts are not.
+		paced := msg.MsgID > 0 && !isUnattended(initiator)
+		sentID := s.sendBubblesPaced(ctx, acct.ID, msg.ChatID, text, replyTo, paced)
 		_ = s.Memory.Record(acct.ID, msg.ChatID, msg.ChatType, 0, acct.Name, "assistant", text, sentID)
 	}
 	s.maybeCompact(ctx, acct, msg.ChatID)
@@ -744,9 +755,18 @@ func (s *Service) compact(ctx context.Context, acct *Account, chatID int64, keep
 	_ = s.Memory.SetSummary(acct.ID, chatID, toSummarize[len(toSummarize)-1].ID, out)
 }
 
-// sendBubbles splits text into GrokBot-style consecutive short messages
-// and returns the Telegram message ID of the first sent bubble (0 on error).
+// sendBubbles splits text into natural consecutive short messages and
+// returns the Telegram message ID of the first sent bubble (0 on error).
+// Raw technical error lines are stripped and logged, never sent.
 func (s *Service) sendBubbles(ctx context.Context, accountID string, chatID int64, text string, replyTo int) int {
+	return s.sendBubblesPaced(ctx, accountID, chatID, text, replyTo, false)
+}
+
+// sendBubblesPaced sends bubbles with human-like typing. When paced is
+// true (agent replies to chat messages) a typing indicator precedes the
+// first bubble for a realistic duration; otherwise only later bubbles
+// get a short typing pause.
+func (s *Service) sendBubblesPaced(ctx context.Context, accountID string, chatID int64, text string, replyTo int, paced bool) int {
 	if s.BridgeFor == nil {
 		return 0
 	}
@@ -754,18 +774,27 @@ func (s *Service) sendBubbles(ctx context.Context, accountID string, chatID int6
 	if !ok || text == "" {
 		return 0
 	}
-	firstID := 0
-	for i, bubble := range SplitBubbles(text) {
-		_ = b.SendTyping(ctx, chatID)
-		delay := time.Duration(400+len([]rune(bubble))*35) * time.Millisecond
-		if delay > 3500*time.Millisecond {
-			delay = 3500 * time.Millisecond
+	if clean, removed := stripInternalErrors(text); len(removed) > 0 {
+		s.Store.LogChat("error", accountID, chatID,
+			"suppressed internal error text from chat output: "+strings.Join(removed, " | "))
+		text = clean
+		if text == "" {
+			return 0
 		}
-		if i > 0 {
-			select {
-			case <-ctx.Done():
+	}
+	p := s.pacing()
+	firstID := 0
+	bubbles := SplitBubbles(text)
+	for i, bubble := range bubbles {
+		sendTyping := func() { _ = b.SendTyping(ctx, chatID) }
+		switch {
+		case i == 0 && paced:
+			if !typingFor(ctx, sendTyping, typingDuration(p, len([]rune(text)))) {
 				return firstID
-			case <-time.After(delay):
+			}
+		case i > 0:
+			if !typingFor(ctx, sendTyping, jitter(p.BubbleMin, p.BubbleMax)) {
+				return firstID
 			}
 		}
 		rt := 0
@@ -774,7 +803,7 @@ func (s *Service) sendBubbles(ctx context.Context, accountID string, chatID int6
 		}
 		sentID, err := b.SendText(ctx, chatID, bubble, rt)
 		if err != nil {
-			s.Store.Log("warn", "send bubble: "+err.Error())
+			s.Store.LogChat("error", accountID, chatID, "send bubble: "+err.Error())
 			return firstID
 		}
 		if i == 0 {
@@ -852,35 +881,4 @@ func (s *Service) RequestApproval(ctx context.Context, accountID, kind, payload 
 	s.SetApprovalMeta(id, accountID, chatID, "")
 	_ = s.NotifyOperator(ctx, accountID, confirmationCard(kind, id, payload))
 	return id, nil
-}
-
-// SplitBubbles splits agent text into short chat bubbles.
-func SplitBubbles(text string) []string {
-	var out []string
-	for _, para := range strings.Split(text, "\n") {
-		para = strings.TrimSpace(para)
-		if para == "" {
-			continue
-		}
-		// Split very long paragraphs by sentence-ish boundaries.
-		for len([]rune(para)) > 280 {
-			r := []rune(para)
-			cut := 280
-			for i := 280; i > 120; i-- {
-				if r[i] == '。' || r[i] == '.' || r[i] == '!' || r[i] == '?' || r[i] == ' ' {
-					cut = i + 1
-					break
-				}
-			}
-			out = append(out, strings.TrimSpace(string(r[:cut])))
-			para = strings.TrimSpace(string(r[cut:]))
-		}
-		if para != "" {
-			out = append(out, para)
-		}
-	}
-	if len(out) == 0 && strings.TrimSpace(text) != "" {
-		out = []string{strings.TrimSpace(text)}
-	}
-	return out
 }
