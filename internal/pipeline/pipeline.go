@@ -114,10 +114,12 @@ func (s *Service) clearActive(accountID, runID string) {
 }
 
 type chatQueue struct {
-	mu      sync.Mutex
-	pending []core.IncomingMessage
-	timer   *time.Timer
-	running bool
+	mu        sync.Mutex
+	pending   []core.IncomingMessage
+	steering  []core.IncomingMessage
+	timer     *time.Timer
+	running   bool
+	steerable bool
 }
 
 func (s *Service) LoadAccount(id string) (*Account, error) {
@@ -223,6 +225,14 @@ func (s *Service) enqueue(msg core.IncomingMessage, pol chatPolicy) {
 	s.mu.Unlock()
 
 	q.mu.Lock()
+	if q.running && q.steerable && strings.TrimSpace(msg.Text) != "" && msg.MediaPath == "" {
+		// Mid-turn steering: buffer plain-text message so the active turn picks
+		// it up right after tool results and before the next model call.
+		// Raw text was already recorded cleanly in OnMessage.
+		q.steering = append(q.steering, msg)
+		q.mu.Unlock()
+		return
+	}
 	q.pending = append(q.pending, msg)
 	if q.timer != nil {
 		q.timer.Stop()
@@ -244,19 +254,48 @@ func (s *Service) flush(key string, q *chatQueue, pol chatPolicy) {
 	msgs := q.pending
 	q.pending = nil
 	q.running = true
+	q.steerable = true
 	q.mu.Unlock()
 	defer func() {
 		q.mu.Lock()
 		q.running = false
+		q.steerable = false
+		if len(q.steering) > 0 {
+			// Unread steering messages left when the turn finishes must never
+			// be dropped: prepend them to pending and schedule the next turn.
+			q.pending = append(q.steering, q.pending...)
+			q.steering = nil
+			if q.timer != nil {
+				q.timer.Stop()
+			}
+			q.timer = time.AfterFunc(s.debounceDelay(), func() { s.flush(key, q, pol) })
+		}
 		q.mu.Unlock()
 	}()
 	if len(msgs) == 0 {
 		return
 	}
-	s.process(msgs, pol)
+	drainSteering := func() []agent.SteeringMessage {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		if len(q.steering) == 0 {
+			return nil
+		}
+		out := make([]agent.SteeringMessage, 0, len(q.steering))
+		for _, m := range q.steering {
+			out = append(out, agent.SteeringMessage{Sender: m.SenderName, Text: m.Text})
+		}
+		q.steering = nil
+		return out
+	}
+	s.processWithSteering(msgs, pol, drainSteering)
 }
 
 func (s *Service) process(msgs []core.IncomingMessage, pol chatPolicy) {
+	s.processWithSteering(msgs, pol, nil)
+}
+
+func (s *Service) processWithSteering(msgs []core.IncomingMessage, pol chatPolicy, drainSteering func() []agent.SteeringMessage) {
 	last := msgs[len(msgs)-1]
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
@@ -299,9 +338,10 @@ func (s *Service) process(msgs []core.IncomingMessage, pol chatPolicy) {
 	}
 	s.humanPresence(ctx, last.AccountID, last.ChatID, maxID)
 	_, _ = s.runAgent(ctx, acct, profile, last, pol, runOptions{
-		initiator:  initiator,
-		fullAccess: pol.FullAccess || anyOperator,
-		batch:      msgs,
+		initiator:     initiator,
+		fullAccess:    pol.FullAccess || anyOperator,
+		batch:         msgs,
+		drainSteering: drainSteering,
 	})
 }
 
@@ -410,7 +450,8 @@ type runOptions struct {
 	// batch holds every message flushed together for this turn (nil for
 	// single-message / unattended runs) so all speakers' identity cards
 	// can be injected.
-	batch []core.IncomingMessage
+	batch         []core.IncomingMessage
+	drainSteering func() []agent.SteeringMessage
 }
 
 // toolRegistry adapts tools.BuildToolsForQuery to agent.ToolRegistry.
@@ -514,7 +555,11 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	s.setActive(acct.ID, activeRun{ChatID: msg.ChatID, Initiator: initiator, RunID: runID})
 	defer s.clearActive(acct.ID, runID)
 
-	res, err := s.Runner.Run(ctx, acct.ID, *profile, instruction, history, toolList, 25)
+	runCtx := agent.WithRunHooks(ctx, &agent.RunHooks{
+		DrainSteering: opts.drainSteering,
+		Background:    isUnattended(initiator),
+	})
+	res, err := s.Runner.Run(runCtx, acct.ID, *profile, instruction, history, toolList, 25)
 	if err != nil {
 		// LLM/provider/runtime failures (e.g. HTTP 402) are recorded in
 		// app_logs for the admin Logs page and never sent to Telegram.

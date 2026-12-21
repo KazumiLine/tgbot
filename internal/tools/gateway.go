@@ -203,11 +203,85 @@ func toolResultForModel(ctx context.Context, out string, err error) (string, err
 	if err == nil || toolErrorAbortsRun(ctx, err) {
 		return out, err
 	}
-	msg := "[tool error: " + err.Error() + "]"
+	errStr := err.Error()
+	msg := "[tool error: " + errStr + "]"
+	if strings.HasPrefix(errStr, "InputValidationError:") {
+		msg = errStr
+	}
 	if strings.TrimSpace(out) != "" {
 		return strings.TrimRight(out, "\n") + "\n" + msg, nil
 	}
 	return msg, nil
+}
+
+// validateToolArgs ensures tool arguments are a valid JSON object and
+// satisfy any required parameters declared in spec.Schema.
+func validateToolArgs(spec Spec, raw json.RawMessage) error {
+	var parsedSchema struct {
+		Properties map[string]json.RawMessage `json:"properties"`
+		Required   []string                   `json:"required"`
+	}
+	hasSchema := false
+	if strings.TrimSpace(spec.Schema) != "" {
+		if err := json.Unmarshal([]byte(spec.Schema), &parsedSchema); err == nil {
+			hasSchema = true
+		}
+	}
+	acceptedHint := func() string {
+		if !hasSchema || len(parsedSchema.Properties) == 0 {
+			return ""
+		}
+		names := make([]string, 0, len(parsedSchema.Properties))
+		for k := range parsedSchema.Properties {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		return " Accepted parameters: " + strings.Join(names, ", ") + "."
+	}
+
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		if hasSchema && len(parsedSchema.Required) > 0 {
+			return fmt.Errorf("InputValidationError: tool %q missing required parameter(s): %s.%s",
+				spec.Name, strings.Join(parsedSchema.Required, ", "), acceptedHint())
+		}
+		return nil
+	}
+	if !strings.HasPrefix(trimmed, "{") {
+		return fmt.Errorf("InputValidationError: tool %q arguments must be a valid JSON object (got %q).%s",
+			spec.Name, truncatePreview(trimmed, 80), acceptedHint())
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+		return fmt.Errorf("InputValidationError: tool %q arguments are not valid JSON object (%v).%s",
+			spec.Name, err, acceptedHint())
+	}
+	if obj == nil {
+		return fmt.Errorf("InputValidationError: tool %q arguments must be a non-null JSON object.%s",
+			spec.Name, acceptedHint())
+	}
+	if hasSchema && len(parsedSchema.Required) > 0 {
+		var missing []string
+		for _, req := range parsedSchema.Required {
+			v, ok := obj[req]
+			if !ok || v == nil {
+				missing = append(missing, req)
+			}
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("InputValidationError: tool %q missing required parameter(s): %s.%s",
+				spec.Name, strings.Join(missing, ", "), acceptedHint())
+		}
+	}
+	return nil
+}
+
+func truncatePreview(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "..."
 }
 
 func toolErrorAbortsRun(ctx context.Context, err error) bool {
@@ -309,6 +383,9 @@ func executeMultiInner(ctx context.Context, d *Deps, tc core.ToolContext, spec S
 	if !categoryAllowed(tc, spec) {
 		return nil, fmt.Errorf("tool %s requires a full-access chat", spec.Name)
 	}
+	if err := validateToolArgs(spec, args); err != nil {
+		return nil, err
+	}
 	rs := d.runStateFor(tc.RunID)
 	callKey := spec.Name + "\x00" + string(args)
 	d.mu.Lock()
@@ -408,6 +485,9 @@ func executeInner(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, 
 	}
 	if spec.Run == nil {
 		return "", fmt.Errorf("tool %s has no implementation", spec.Name)
+	}
+	if err := validateToolArgs(spec, args); err != nil {
+		return "", err
 	}
 	// Loop detection: the same tool+args already produced the same
 	// result twice in this run -> refuse a third execution and

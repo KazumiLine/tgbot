@@ -29,6 +29,9 @@ func (t cacheUsageTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if err != nil || resp == nil || resp.Body == nil {
 		return resp, err
 	}
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		recordRetryAfter(req.Context(), resp.Header.Get("Retry-After"))
+	}
 	ct := resp.Header.Get("Content-Type")
 	if !strings.Contains(ct, "json") || strings.Contains(ct, "event-stream") ||
 		resp.Header.Get("Content-Encoding") != "" {

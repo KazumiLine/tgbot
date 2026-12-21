@@ -90,8 +90,9 @@ type Profile struct {
 	BaseURL     string
 	Model       string
 	APIKey      string
-	Temperature float32
-	MaxTokens   int
+	Temperature     float32
+	MaxTokens       int
+	FallbackProfile *Profile
 }
 
 // ModelFactory builds Eino chat models from profiles.
@@ -170,6 +171,8 @@ type Runner struct {
 	// Sink, if set, receives run lifecycle events (run_start,
 	// run_finish, run_error, generate_finish) for app_logs/observability.
 	Sink core.EventSink
+	// RetryConfig optionally overrides model retry/backoff/failover defaults.
+	RetryConfig *RetryConfig
 }
 
 func (r *Runner) emit(accountID, kind, detail string) {
@@ -180,6 +183,53 @@ func (r *Runner) emit(accountID, kind, detail string) {
 
 var _ AgentFactory = (*Runner)(nil)
 
+type accountIDCtxKey struct{}
+
+func withAccountID(ctx context.Context, accountID string) context.Context {
+	return context.WithValue(ctx, accountIDCtxKey{}, accountID)
+}
+
+func accountIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	id, _ := ctx.Value(accountIDCtxKey{}).(string)
+	return id
+}
+
+func (r *Runner) buildModel(ctx context.Context, accountID string, p Profile) (model.ToolCallingChatModel, error) {
+	primary, err := r.Factory.Build(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	var fallback model.ToolCallingChatModel
+	if p.FallbackProfile != nil {
+		if fb, ferr := r.Factory.Build(ctx, *p.FallbackProfile); ferr == nil {
+			fallback = fb
+		}
+	}
+	var cfg RetryConfig
+	if r.RetryConfig != nil {
+		cfg = *r.RetryConfig
+	}
+	if cfg.OnRetry == nil {
+		cfg.OnRetry = func(attempt int, class ErrorClass, wait time.Duration, err error) {
+			r.emit(accountID, "model_retry", fmt.Sprintf("model=%s attempt=%d class=%s wait=%s err=%v",
+				p.Model, attempt, class.String(), wait.Round(time.Millisecond), err))
+		}
+	}
+	if cfg.OnFailover == nil {
+		cfg.OnFailover = func(err error) {
+			fbModel := ""
+			if p.FallbackProfile != nil {
+				fbModel = p.FallbackProfile.Model
+			}
+			r.emit(accountID, "model_failover", fmt.Sprintf("from=%s to=%s err=%v", p.Model, fbModel, err))
+		}
+	}
+	return newRetryingChatModel(primary, fallback, cfg), nil
+}
+
 // chatAgent is the Agent produced by Runner.NewAgent.
 type chatAgent struct {
 	runner  *Runner
@@ -189,6 +239,7 @@ type chatAgent struct {
 
 func (a *chatAgent) Run(ctx context.Context, accountID string, history []*Message) (*Result, error) {
 	r := a.runner
+	ctx = withAccountID(ctx, accountID)
 	r.emit(accountID, "run_start", fmt.Sprintf("model=%s history=%d", a.profile.Model, len(history)))
 	runner := adk.NewRunner(ctx, adk.RunnerConfig{Agent: a.adk, EnableStreaming: false})
 	iter := runner.Run(ctx, history)
@@ -231,21 +282,35 @@ func (a *chatAgent) Run(ctx context.Context, accountID string, history []*Messag
 	return &Result{Text: last, ToolCalls: toolCalls, Usage: usage}, nil
 }
 
+// unknownToolHandler returns a clear model-readable refusal instead of
+// aborting the agent graph when the LLM hallucinates or calls an unloaded tool.
+func unknownToolHandler(_ context.Context, name, _ string) (string, error) {
+	return fmt.Sprintf("Refused: you hold no tool named %q. Use search_tools to find available tools.", name), nil
+}
+
 // NewAgent builds a ChatModelAgent (ReAct) with the given tools.
 // maxIterations bounds the loop (budget/loop guard); ctx timeout bounds time.
 func (r *Runner) NewAgent(ctx context.Context, p Profile, instruction string,
 	tools []Tool, maxIterations int) (Agent, error) {
-	m, err := r.Factory.Build(ctx, p)
+	m, err := r.buildModel(ctx, accountIDFromContext(ctx), p)
 	if err != nil {
 		return nil, err
 	}
 	if maxIterations <= 0 {
 		maxIterations = 25
 	}
+	mw := &loopMiddleware{
+		BaseChatModelAgentMiddleware: &adk.BaseChatModelAgentMiddleware{},
+		runner:                       r,
+	}
 	ag, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
 		Name: "tgagent", Description: "Telegram agent",
 		Instruction: instruction, Model: m, MaxIterations: maxIterations,
-		ToolsConfig: adk.ToolsConfig{ToolsNodeConfig: compose.ToolsNodeConfig{Tools: tools}},
+		ToolsConfig: adk.ToolsConfig{ToolsNodeConfig: compose.ToolsNodeConfig{
+			Tools:               tools,
+			UnknownToolsHandler: unknownToolHandler,
+		}},
+		Handlers: []adk.ChatModelAgentMiddleware{mw},
 	})
 	if err != nil {
 		return nil, err
@@ -256,6 +321,7 @@ func (r *Runner) NewAgent(ctx context.Context, p Profile, instruction string,
 // Run is NewAgent + Agent.Run in one call.
 func (r *Runner) Run(ctx context.Context, accountID string, p Profile, instruction string,
 	history []*Message, tools []Tool, maxIterations int) (*Result, error) {
+	ctx = withAccountID(ctx, accountID)
 	ag, err := r.NewAgent(ctx, p, instruction, tools, maxIterations)
 	if err != nil {
 		r.emit(accountID, "run_error", err.Error())
@@ -267,7 +333,7 @@ func (r *Runner) Run(ctx context.Context, accountID string, p Profile, instructi
 // Generate is a plain utility-model call (selective reply, summaries,
 // learning proposals, condition checks). accountID attributes usage.
 func (r *Runner) Generate(ctx context.Context, accountID string, p Profile, system, user string) (string, error) {
-	m, err := r.Factory.Build(ctx, p)
+	m, err := r.buildModel(ctx, accountID, p)
 	if err != nil {
 		return "", err
 	}
