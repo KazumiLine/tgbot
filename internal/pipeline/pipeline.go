@@ -71,6 +71,10 @@ type Service struct {
 	// Pacing overrides human-like delays (nil = DefaultPacing at runtime,
 	// no delays under go test). Set explicitly in pacing tests.
 	Pacing *PacingConfig
+
+	// Debounce overrides the per-chat batching quiet window (nil =
+	// DefaultDebounce, random 10-20s, at runtime; no delay under go test).
+	Debounce *DebounceConfig
 }
 
 type activeRun struct {
@@ -223,12 +227,10 @@ func (s *Service) enqueue(msg core.IncomingMessage, pol chatPolicy) {
 	if q.timer != nil {
 		q.timer.Stop()
 	}
-	// Debounce: groups batch 1.5s, private/operator near-immediate.
-	delay := 1500 * time.Millisecond
-	if msg.ChatType == "private" || msg.IsOperator {
-		delay = 300 * time.Millisecond
-	}
-	q.timer = time.AfterFunc(delay, func() { s.flush(key, q, pol) })
+	// Debounce: wait a random 10-20s of quiet (private and group alike)
+	// so multi-part / multi-person bursts are handled as one batch.
+	// Each new message resets the window.
+	q.timer = time.AfterFunc(s.debounceDelay(), func() { s.flush(key, q, pol) })
 	q.mu.Unlock()
 }
 
@@ -267,8 +269,10 @@ func (s *Service) process(msgs []core.IncomingMessage, pol chatPolicy) {
 		s.Store.LogChat("error", acct.ID, last.ChatID, "no model profile configured for account "+acct.ID+": "+err.Error()+" (not sent to chat)")
 		return
 	}
-	// Selective reply judgment (skip for operator, @mentions, or direct replies to our own messages).
-	if pol.Selective && !last.IsOperator && !s.isDirectlyAddressed(acct.ID, last.ChatID, msgs) {
+	// Selective reply judgment (skip when the operator spoke anywhere in
+	// the batch, on @mentions, or direct replies to our own messages).
+	anyOperator := batchHasOperator(msgs)
+	if pol.Selective && !anyOperator && !s.isDirectlyAddressed(acct.ID, last.ChatID, msgs) {
 		decision := s.judgeReply(ctx, acct, msgs)
 		if decision == "ignore" {
 			return
@@ -283,7 +287,7 @@ func (s *Service) process(msgs []core.IncomingMessage, pol chatPolicy) {
 	// Initiator: pipeline passes the actual source; the tool gateway
 	// normalizes member/operator to "person" for permission purposes.
 	initiator := "member"
-	if last.IsOperator {
+	if anyOperator {
 		initiator = "operator"
 	}
 	// Human-like presence: short reading pause, then mark as read.
@@ -296,7 +300,8 @@ func (s *Service) process(msgs []core.IncomingMessage, pol chatPolicy) {
 	s.humanPresence(ctx, last.AccountID, last.ChatID, maxID)
 	_, _ = s.runAgent(ctx, acct, profile, last, pol, runOptions{
 		initiator:  initiator,
-		fullAccess: pol.FullAccess || last.IsOperator,
+		fullAccess: pol.FullAccess || anyOperator,
+		batch:      msgs,
 	})
 }
 
@@ -402,6 +407,10 @@ type runOptions struct {
 	skipLearning    bool
 	handoffDepth    int
 	historyOverride []*agent.Message
+	// batch holds every message flushed together for this turn (nil for
+	// single-message / unattended runs) so all speakers' identity cards
+	// can be injected.
+	batch []core.IncomingMessage
 }
 
 // toolRegistry adapts tools.BuildToolsForQuery to agent.ToolRegistry.
@@ -440,7 +449,7 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		if opts.historyOverride != nil {
 			history = append(history, opts.historyOverride...)
 		} else {
-			history = s.buildHistoryCtx(ctx, acct, msg)
+			history = s.buildHistoryBatch(ctx, acct, msg, opts.batch)
 			if opts.overridePrompt != "" {
 				history = append(history, agent.UserMessage(opts.overridePrompt))
 			}
@@ -652,7 +661,21 @@ func (s *Service) buildHistory(acct *Account, msg core.IncomingMessage) []*agent
 	return s.buildHistoryCtx(context.Background(), acct, msg)
 }
 
+// batchHasOperator reports whether any message in the batch was sent by the operator.
+func batchHasOperator(msgs []core.IncomingMessage) bool {
+	for _, m := range msgs {
+		if m.IsOperator {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) buildHistoryCtx(ctx context.Context, acct *Account, msg core.IncomingMessage) []*agent.Message {
+	return s.buildHistoryBatch(ctx, acct, msg, nil)
+}
+
+func (s *Service) buildHistoryBatch(ctx context.Context, acct *Account, msg core.IncomingMessage, batch []core.IncomingMessage) []*agent.Message {
 	var out []*agent.Message
 	sum, upTo := s.Memory.GetSummary(acct.ID, msg.ChatID)
 	if sum != "" {
@@ -661,7 +684,7 @@ func (s *Service) buildHistoryCtx(ctx context.Context, acct *Account, msg core.I
 	if mems := s.Memory.ApprovedFor(acct.ID, msg.ChatID, msg.ChatType); len(mems) > 0 {
 		out = append(out, agent.UserMessage(memoryContextMessage(mems)))
 	}
-	if pc := s.personContext(acct, msg); pc != "" {
+	if pc := s.personContextBatch(acct, msg, batch); pc != "" {
 		out = append(out, agent.UserMessage(pc))
 	}
 	entries, _ := s.Memory.Recent(acct.ID, msg.ChatID, 40)

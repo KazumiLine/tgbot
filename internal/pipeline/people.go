@@ -63,8 +63,20 @@ func personLine(label string, id int64, fallbackName, fallbackUsername string, p
 // current sender and, when the message replies to a known message,
 // the replied-to sender. Returns "" when there is no human sender.
 func (s *Service) personContext(acct *Account, msg core.IncomingMessage) string {
-	if s.Memory == nil || msg.SenderID <= 0 {
+	return s.personContextBatch(acct, msg, nil)
+}
+
+// personContextBatch renders the identity block for every distinct
+// human sender in a flushed batch (in order of first appearance),
+// plus replied-to senders. batch may be nil (single message).
+// Privacy: private_notes are included only when the turn is the
+// operator's own private DM (msg is the operator's message there).
+func (s *Service) personContextBatch(acct *Account, msg core.IncomingMessage, batch []core.IncomingMessage) string {
+	if s.Memory == nil {
 		return ""
+	}
+	if len(batch) == 0 {
+		batch = []core.IncomingMessage{msg}
 	}
 	includePrivate := privateNotesAllowed(msg)
 	lookup := func(id int64) *memory.Person {
@@ -74,11 +86,46 @@ func (s *Service) personContext(acct *Account, msg core.IncomingMessage) string 
 		}
 		return p
 	}
+	seen := map[int64]bool{}
 	var lines []string
-	lines = append(lines, personLine("目前發話者", msg.SenderID, msg.SenderName, msg.SenderUsername, lookup(msg.SenderID), includePrivate))
-	if msg.ReplyToID > 0 {
-		if ref, err := s.Memory.FindByTGMsgID(acct.ID, msg.ChatID, msg.ReplyToID); err == nil && ref != nil &&
-			ref.Role != "assistant" && ref.SenderID > 0 && ref.SenderID != msg.SenderID {
+	multi := false
+	{
+		ids := map[int64]bool{}
+		for _, m := range batch {
+			if m.SenderID > 0 {
+				ids[m.SenderID] = true
+			}
+		}
+		multi = len(ids) > 1
+	}
+	for _, m := range batch {
+		if m.SenderID <= 0 || seen[m.SenderID] {
+			continue
+		}
+		seen[m.SenderID] = true
+		label := "目前發話者"
+		if multi {
+			label = "本批發話者"
+			if m.SenderID == msg.SenderID {
+				label = "本批發話者(本輪主要對象)"
+			}
+		}
+		lines = append(lines, personLine(label, m.SenderID, m.SenderName, m.SenderUsername, lookup(m.SenderID), includePrivate))
+	}
+	if len(lines) == 0 && msg.SenderID > 0 {
+		seen[msg.SenderID] = true
+		lines = append(lines, personLine("目前發話者", msg.SenderID, msg.SenderName, msg.SenderUsername, lookup(msg.SenderID), includePrivate))
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	for _, m := range batch {
+		if m.ReplyToID <= 0 {
+			continue
+		}
+		if ref, err := s.Memory.FindByTGMsgID(acct.ID, m.ChatID, m.ReplyToID); err == nil && ref != nil &&
+			ref.Role != "assistant" && ref.SenderID > 0 && !seen[ref.SenderID] {
+			seen[ref.SenderID] = true
 			lines = append(lines, personLine("被回覆的訊息發話者", ref.SenderID, ref.Sender, "", lookup(ref.SenderID), includePrivate))
 		}
 	}

@@ -31,6 +31,32 @@ type PacingConfig struct {
 	BubbleMin, BubbleMax time.Duration // typing pause between bubbles
 }
 
+// DebounceConfig is the quiet window before a chat's pending messages
+// are flushed as one batch (private and group chats alike).
+type DebounceConfig struct {
+	Min, Max time.Duration
+}
+
+// DefaultDebounce is used by the real runtime: random 10-20s.
+var DefaultDebounce = DebounceConfig{Min: 10 * time.Second, Max: 20 * time.Second}
+
+// Debounce overrides the batching window (nil = DefaultDebounce at
+// runtime, no delay under go test).
+func (s *Service) debounce() DebounceConfig {
+	if s.Debounce != nil {
+		return *s.Debounce
+	}
+	if testing.Testing() {
+		return DebounceConfig{}
+	}
+	return DefaultDebounce
+}
+
+func (s *Service) debounceDelay() time.Duration {
+	d := s.debounce()
+	return jitter(d.Min, d.Max)
+}
+
 // DefaultPacing is used by the real runtime.
 var DefaultPacing = PacingConfig{
 	ReadMin: 800 * time.Millisecond, ReadMax: 2000 * time.Millisecond,
