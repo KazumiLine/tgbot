@@ -320,10 +320,11 @@ func (s *Service) processWithSteering(msgs []core.IncomingMessage, pol chatPolic
 		s.Store.LogChat("error", acct.ID, last.ChatID, "no model profile configured for account "+acct.ID+": "+err.Error()+" (not sent to chat)")
 		return
 	}
-	// Selective reply judgment (skip when the operator spoke anywhere in
-	// the batch, on @mentions, or direct replies to our own messages).
+	// Selective reply judgment: in selective chats everyone (the operator
+	// included) is judged, unless the batch @mentions us or directly
+	// replies to one of our own messages.
 	anyOperator := batchHasOperator(msgs)
-	if pol.Selective && !anyOperator && !s.isDirectlyAddressed(acct.ID, last.ChatID, msgs) {
+	if pol.Selective && !s.isDirectlyAddressed(acct.ID, last.ChatID, msgs) {
 		decision := s.judgeReply(ctx, acct, msgs)
 		if decision == "ignore" {
 			return
@@ -377,12 +378,23 @@ func (s *Service) isDirectlyAddressed(accountID string, chatID int64, msgs []cor
 func (s *Service) judgeReply(ctx context.Context, acct *Account, msgs []core.IncomingMessage) string {
 	var sb strings.Builder
 	for _, m := range msgs {
-		fmt.Fprintf(&sb, "%s: %s\n", m.SenderName, m.Text)
+		who := m.SenderName
+		if m.IsOperator {
+			who += " (operator)"
+		}
+		fmt.Fprintf(&sb, "%s: %s", who, m.Text)
+		if rc := s.judgeReplyContext(m); rc != "" {
+			fmt.Fprintf(&sb, " %s", rc)
+		}
+		sb.WriteString("\n")
 	}
 	out, err := s.generateUtility(ctx, acct,
 		"You decide whether an AI assistant in a chat should respond. "+
 			"Answer exactly one of: reply, ignore, react:<emoji>. "+
-			"Reply when addressed, asked something, or you can genuinely help. Ignore small talk between others.",
+			"Reply when addressed, asked something, or you can genuinely help. Ignore small talk between others. "+
+			"If a message replies to ANOTHER member's message (not the assistant's own) and does not mention the assistant, "+
+			"answer ignore unless it is clearly asking the assistant. "+
+			"Messages from the operator follow the same rules: the operator talking to other members is not talking to the assistant.",
 		sb.String())
 	if err != nil {
 		return "reply"
@@ -392,6 +404,38 @@ func (s *Service) judgeReply(ctx context.Context, acct *Account, msgs []core.Inc
 		return out
 	}
 	return "reply"
+}
+
+// judgeReplyContext describes what a message replies to, so the selective
+// judge can tell replies to other members apart from replies to the bot.
+func (s *Service) judgeReplyContext(m core.IncomingMessage) string {
+	if m.ReplyToID <= 0 && strings.TrimSpace(m.ReplyQuote) == "" {
+		return ""
+	}
+	target, text, isBot := "another member", strings.TrimSpace(m.ReplyQuote), false
+	if m.ReplyToID > 0 && s.Memory != nil {
+		if ref, err := s.Memory.FindByTGMsgID(m.AccountID, m.ChatID, m.ReplyToID); err == nil && ref != nil {
+			if ref.Role == "assistant" {
+				isBot = true
+				target = "the assistant's own message"
+			} else if ref.Sender != "" {
+				target = "another member " + ref.Sender
+			}
+			if text == "" {
+				text = ref.Content
+			}
+		}
+	}
+	if isBot {
+		if text == "" {
+			return "[replying to the assistant's own message]"
+		}
+		return fmt.Sprintf("[replying to the assistant's own message: %q]", truncateRunes(text, 160))
+	}
+	if text == "" {
+		return fmt.Sprintf("[replying to %s's message]", target)
+	}
+	return fmt.Sprintf("[replying to %s: %q]", target, truncateRunes(text, 160))
 }
 
 // RunRoutine executes a scheduled routine/proactive/heartbeat/goal.
