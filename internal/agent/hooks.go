@@ -201,10 +201,17 @@ func (mw *loopMiddleware) BeforeModelRewriteState(
 	}
 	if wrapReason != "" {
 		state.ToolInfos = nil
-		state.Messages = append(state.Messages, schema.UserMessage(
-			fmt.Sprintf("<system-reminder>Stop calling tools (reason: %s). "+
-				"Do NOT request any more tool calls. Summarize your findings and answer the user directly "+
-				"using all the information you have gathered so far.</system-reminder>", wrapReason)))
+		reminder := fmt.Sprintf("<system-reminder>Stop calling tools (reason: %s). "+
+			"Do NOT request any more tool calls. Summarize your findings and answer the user directly "+
+			"using all the information you have gathered so far.</system-reminder>", wrapReason)
+		if wrapReason == "browser_retry_limit" || wrapReason == "same_tool_failures" {
+			reminder = fmt.Sprintf("<system-reminder>Stop calling tools (reason: %s). "+
+				"Do NOT request any more tool calls. The same browser step / CAPTCHA or the same tool kept failing or "+
+				"made no progress after repeated attempts. Reply to the user now: say clearly what you tried, "+
+				"what blocked you (e.g. the CAPTCHA or error), what you already found, and the next options "+
+				"(for example asking the user to complete the verification or choosing another approach).</system-reminder>", wrapReason)
+		}
+		state.Messages = append(state.Messages, schema.UserMessage(reminder))
 		mw.mu.Lock()
 		mw.stopReason = wrapReason
 		mw.mu.Unlock()

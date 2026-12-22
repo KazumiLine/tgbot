@@ -145,6 +145,16 @@ type runState struct {
 	warnings         int
 	stopReason       string // "", "repeating", "no_progress", "cycle"
 	handoffCount     int
+
+	// Browser retry early-stop guardrail (browser_retry_guard.go).
+	bURL           string // last observed page URL
+	bShots         int    // browser_screenshot calls on this page
+	bActs          int    // browser_eval/click/type/fill calls on this page
+	bActsSinceShot int    // interaction calls since the last screenshot
+	bShotSeen      bool   // a screenshot happened on this page
+	bRounds        int    // screenshot rounds preceded by >= 2 interactions
+	failTool       string // tool of the current consecutive failure streak
+	failStreak     int
 }
 
 func (d *Deps) runStateFor(runID string) *runState {
@@ -166,7 +176,7 @@ func (d *Deps) runStateFor(runID string) *runState {
 }
 
 // LoopStopReason returns the loop-guard stop reason for runID
-// ("repeating", "no_progress", "cycle"), or "" if the run may continue.
+// ("repeating", "no_progress", "cycle", "browser_retry_limit", "same_tool_failures"), or "" if the run may continue.
 func (d *Deps) LoopStopReason(runID string) string {
 	if d == nil || runID == "" {
 		return ""
@@ -572,6 +582,12 @@ func executeMultiInner(ctx context.Context, d *Deps, tc core.ToolContext, spec S
 		rs.byCall[callKey] = rs.counts[key]
 	}
 	d.mu.Unlock()
+	// Multimodal tools (browser_screenshot) bypass recordToolCallOutcome;
+	// still feed the browser retry early-stop guardrail.
+	d.probeBrowserURLAfter(tc.RunID, spec.Name)
+	if bw := d.recordBrowserRetryGuard(rs, spec.Name, args, summary, err); bw != "" && res != nil {
+		res.Parts = append(res.Parts, schema.ToolOutputPart{Type: schema.ToolPartTypeText, Text: strings.TrimPrefix(bw, "\n")})
+	}
 	return res, err
 }
 
@@ -681,6 +697,10 @@ func executeInner(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, 
 	warn := ""
 	if spec.Name != "call_tool" {
 		warn = d.recordToolCallOutcome(rs, spec.Name, callKey, out, err)
+		d.probeBrowserURLAfter(tc.RunID, spec.Name)
+		if bw := d.recordBrowserRetryGuard(rs, spec.Name, args, out, err); bw != "" {
+			warn += bw
+		}
 	}
 	// Observation masking: long results are stored in tool_results
 	// and truncated with a result_id the model can read back via
