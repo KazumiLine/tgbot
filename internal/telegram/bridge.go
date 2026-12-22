@@ -152,6 +152,33 @@ func (a *account) SendTyping(ctx context.Context, chatID int64) error {
 	return err
 }
 
+// MarkRead marks chatID as read up to maxID (maxID <= 0 marks the whole
+// history), so the sender sees the ✓✓ read receipt. Channels/supergroups
+// use channels.readHistory; users and basic groups use messages.readHistory.
+func (a *account) MarkRead(ctx context.Context, chatID int64, maxID int) error {
+	if err := a.ready(); err != nil {
+		return err
+	}
+	peer, info, err := a.resolvePeer(ctx, chatID)
+	if err != nil {
+		return err
+	}
+	if info.kind == peerChannel {
+		ch, err := info.inputChannel()
+		if err != nil {
+			return err
+		}
+		_, err = withFloodRetry(ctx, realSleep, func() (bool, error) {
+			return a.api.ChannelsReadHistory(ctx, &tg.ChannelsReadHistoryRequest{Channel: ch, MaxID: maxID})
+		})
+		return err
+	}
+	_, err = withFloodRetry(ctx, realSleep, func() (*tg.MessagesAffectedMessages, error) {
+		return a.api.MessagesReadHistory(ctx, &tg.MessagesReadHistoryRequest{Peer: peer, MaxID: maxID})
+	})
+	return err
+}
+
 func (a *account) sendMedia(ctx context.Context, chatID int64, media tg.InputMediaClass, caption string) error {
 	peer, _, err := a.resolvePeer(ctx, chatID)
 	if err != nil {

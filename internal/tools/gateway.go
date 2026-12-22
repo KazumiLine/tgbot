@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -94,6 +95,9 @@ type Deps struct {
 	// run). message_bot is refused at depth >= 3; the pipeline
 	// sets depth+1 for the delegated run.
 	HandoffDepth int
+	// SpawnSubagent launches a non-blocking background subagent for this
+	// account/chat (pipeline injects). Nil = unavailable.
+	SpawnSubagent func(ctx context.Context, tc core.ToolContext, task, expected string, readOnly bool) (string, error)
 	// NotifyOperator sends a message to the operator's private chat.
 	NotifyOperator func(ctx context.Context, accountID, text string) error
 	// RequestApproval records a pending approval (sudo/memory) and notifies operator.
@@ -109,14 +113,29 @@ type Deps struct {
 	catalog []Spec               // visible catalog from BuildToolsForQuery (incl. MCP)
 	loaded  map[string]bool      // tool names loaded into the model
 	askPoll time.Duration        // ask_person poll interval (tests shrink it)
+	// InlineButtons sends Telegram inline keyboards via the helper bot
+	// (send_buttons tool). Nil = not available.
+	InlineButtons InlineButtonsIface
 }
 
-// runState is per-RunID gateway state: loop detection counts and
-// the handoff quota. Different RunIDs never affect each other.
+type callRecord struct {
+	toolName   string
+	callSig    string
+	resultHash string
+	isError    bool
+}
+
+// runState is per-RunID gateway state: advanced loop/no-progress/cycle
+// detection and handoff quota. Different RunIDs never affect each other.
 type runState struct {
-	counts       map[string]int // tool+args+resultHash -> occurrences
-	byCall       map[string]int // tool+args -> max identical-result count seen
-	handoffCount int
+	counts           map[string]int  // tool+normArgs+resultHash -> occurrences
+	byCall           map[string]int  // tool+normArgs -> max identical-result count seen
+	seenResults      map[string]bool // distinct resultHashes seen in this run
+	recentCalls      []callRecord
+	noProgressStreak int
+	warnings         int
+	stopReason       string // "", "repeating", "no_progress", "cycle"
+	handoffCount     int
 }
 
 func (d *Deps) runStateFor(runID string) *runState {
@@ -127,10 +146,125 @@ func (d *Deps) runStateFor(runID string) *runState {
 	}
 	rs, ok := d.runs[runID]
 	if !ok {
-		rs = &runState{counts: map[string]int{}, byCall: map[string]int{}}
+		rs = &runState{
+			counts:      map[string]int{},
+			byCall:      map[string]int{},
+			seenResults: map[string]bool{},
+		}
 		d.runs[runID] = rs
 	}
 	return rs
+}
+
+// LoopStopReason returns the loop-guard stop reason for runID
+// ("repeating", "no_progress", "cycle"), or "" if the run may continue.
+func (d *Deps) LoopStopReason(runID string) string {
+	if d == nil || runID == "" {
+		return ""
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if rs, ok := d.runs[runID]; ok {
+		return rs.stopReason
+	}
+	return ""
+}
+
+// canonicalJSON normalizes a JSON object so key ordering and whitespace
+// do not defeat loop-detection fingerprinting.
+func canonicalJSON(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return "{}"
+	}
+	var v any
+	if err := json.Unmarshal([]byte(trimmed), &v); err != nil {
+		return trimmed
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return trimmed
+	}
+	return string(b)
+}
+
+// recordToolCallOutcome updates exact-repeat, A->B->A->B cycle, and
+// no_progress streak trackers, returning any warning to append to tool output.
+func (d *Deps) recordToolCallOutcome(rs *runState, toolName, callKey, out string, err error) string {
+	errText := ""
+	isErr := err != nil
+	if isErr {
+		errText = err.Error()
+	}
+	sum := sha256.Sum256([]byte(out + "\x00" + errText))
+	resHash := hex.EncodeToString(sum[:])
+	key := callKey + "\x00" + resHash
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	rs.counts[key]++
+	repeat := rs.counts[key]
+	if repeat > rs.byCall[callKey] {
+		rs.byCall[callKey] = repeat
+	}
+
+	var warns []string
+	if repeat == 2 {
+		rs.warnings++
+		warns = append(warns, fmt.Sprintf("⚠ 重複呼叫警告：此工具（%s）以相同參數已得到相同結果兩次，請換做法或用現有資料作答，不要再重複呼叫。", toolName))
+	} else if repeat >= 3 {
+		rs.stopReason = "repeating"
+	}
+
+	// Track no_progress: consecutive calls that either errored or produced an already-seen result.
+	if isErr || rs.seenResults[resHash] {
+		rs.noProgressStreak++
+	} else {
+		rs.seenResults[resHash] = true
+		rs.noProgressStreak = 0
+	}
+	if rs.noProgressStreak == 5 {
+		rs.warnings++
+		warns = append(warns, "⚠ 無進展警告（no_progress）：已連續 5 次工具呼叫未獲得新進展或持續失敗，請立即切換做法，或整理現有資料直接回覆。")
+	} else if rs.noProgressStreak >= 7 {
+		rs.stopReason = "no_progress"
+	}
+
+	// Track A -> B -> A -> B call cycles.
+	rs.recentCalls = append(rs.recentCalls, callRecord{
+		toolName:   toolName,
+		callSig:    callKey,
+		resultHash: resHash,
+		isError:    isErr,
+	})
+	if len(rs.recentCalls) > 12 {
+		rs.recentCalls = rs.recentCalls[len(rs.recentCalls)-12:]
+	}
+	if n := len(rs.recentCalls); n >= 4 {
+		a1, b1, a2, b2 := rs.recentCalls[n-4], rs.recentCalls[n-3], rs.recentCalls[n-2], rs.recentCalls[n-1]
+		if a1.callSig == a2.callSig && b1.callSig == b2.callSig && a1.callSig != b1.callSig {
+			rs.warnings++
+			warns = append(warns, fmt.Sprintf("⚠ 循環呼叫警告（cycle）：偵測到 %s → %s → %s → %s 交替循環，請立即換做法或直接作答。",
+				a1.toolName, b1.toolName, a2.toolName, b2.toolName))
+			if rs.warnings >= 3 && rs.stopReason == "" {
+				rs.stopReason = "cycle"
+			}
+		}
+	}
+
+	if rs.warnings >= 3 && rs.stopReason == "" {
+		if rs.noProgressStreak >= 5 {
+			rs.stopReason = "no_progress"
+		} else {
+			rs.stopReason = "repeating"
+		}
+	}
+
+	if len(warns) == 0 {
+		return ""
+	}
+	return "\n" + strings.Join(warns, "\n")
 }
 
 type Spec struct {
@@ -142,6 +276,10 @@ type Spec struct {
 	// (proactive) only gets these; Execute rejects the rest.
 	// Everything not explicitly marked is treated as a write.
 	ReadOnly bool
+	// ConcurrentSafe marks non-mutating tools (such as file_read/file_list)
+	// that are safe to run in parallel within a single model step even when
+	// not exposed to proactive ReadOnly runs.
+	ConcurrentSafe bool
 	Run      func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error)
 	// RunMulti optionally returns a multimodal ToolResult (e.g. text + image)
 	// via Eino's EnhancedInvokableTool interface.
@@ -162,6 +300,8 @@ func Catalog() []Spec {
 	all = append(all, scheduleSpecs()...)
 	all = append(all, walletSpecs()...)
 	all = append(all, metaSpecs()...)
+	all = append(all, subagentSpecs()...)
+	all = append(all, inlineButtonSpecs()...)
 	return all
 }
 
@@ -170,6 +310,8 @@ type einoTool struct {
 	d    *Deps
 	tc   core.ToolContext
 }
+
+func (t *einoTool) IsReadOnly() bool { return t.spec.ReadOnly || t.spec.ConcurrentSafe }
 
 func (t *einoTool) Info(ctx context.Context) (*schema.ToolInfo, error) {
 	info := &schema.ToolInfo{Name: t.spec.Name, Desc: t.spec.Desc}
@@ -183,7 +325,121 @@ func (t *einoTool) Info(ctx context.Context) (*schema.ToolInfo, error) {
 }
 
 func (t *einoTool) InvokableRun(ctx context.Context, argsJSON string, opts ...tool.Option) (string, error) {
-	return Execute(ctx, t.d, t.tc, t.spec, json.RawMessage(argsJSON))
+	out, err := Execute(ctx, t.d, t.tc, t.spec, json.RawMessage(argsJSON))
+	return toolResultForModel(ctx, out, err)
+}
+
+// toolResultForModel converts a recoverable tool failure into a tool
+// result string handed back to the LLM, so Eino's ToolNode does not
+// abort the whole agent run (e.g. bash exit status 1 from a bad SQL
+// column). Execute/ExecuteMulti themselves keep returning the Go error,
+// so audit_logs still records status='error' with the original output
+// and error text, and direct callers keep their behaviour.
+//
+// Only run cancellation/deadline (ctx.Err() != nil, or the error itself
+// is context.Canceled / context.DeadlineExceeded) still propagates as a
+// Go error so the run stops. There is no explicit halt sentinel: sudo /
+// approval requests already return a normal result string.
+func toolResultForModel(ctx context.Context, out string, err error) (string, error) {
+	if err == nil || toolErrorAbortsRun(ctx, err) {
+		return out, err
+	}
+	errStr := err.Error()
+	msg := "[tool error: " + errStr + "]"
+	if strings.HasPrefix(errStr, "InputValidationError:") {
+		msg = errStr
+	}
+	if strings.TrimSpace(out) != "" {
+		return strings.TrimRight(out, "\n") + "\n" + msg, nil
+	}
+	return msg, nil
+}
+
+// validateToolArgs ensures tool arguments are a valid JSON object and
+// satisfy any required parameters declared in spec.Schema.
+func validateToolArgs(spec Spec, raw json.RawMessage) error {
+	var parsedSchema struct {
+		Properties map[string]json.RawMessage `json:"properties"`
+		Required   []string                   `json:"required"`
+	}
+	hasSchema := false
+	if strings.TrimSpace(spec.Schema) != "" {
+		if err := json.Unmarshal([]byte(spec.Schema), &parsedSchema); err == nil {
+			hasSchema = true
+		}
+	}
+	acceptedHint := func() string {
+		if !hasSchema || len(parsedSchema.Properties) == 0 {
+			return ""
+		}
+		names := make([]string, 0, len(parsedSchema.Properties))
+		for k := range parsedSchema.Properties {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		return " Accepted parameters: " + strings.Join(names, ", ") + "."
+	}
+
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		if hasSchema && len(parsedSchema.Required) > 0 {
+			return fmt.Errorf("InputValidationError: tool %q missing required parameter(s): %s.%s",
+				spec.Name, strings.Join(parsedSchema.Required, ", "), acceptedHint())
+		}
+		return nil
+	}
+	if !strings.HasPrefix(trimmed, "{") {
+		return fmt.Errorf("InputValidationError: tool %q arguments must be a valid JSON object (got %q).%s",
+			spec.Name, truncatePreview(trimmed, 80), acceptedHint())
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+		return fmt.Errorf("InputValidationError: tool %q arguments are not valid JSON object (%v).%s",
+			spec.Name, err, acceptedHint())
+	}
+	if obj == nil {
+		return fmt.Errorf("InputValidationError: tool %q arguments must be a non-null JSON object.%s",
+			spec.Name, acceptedHint())
+	}
+	if hasSchema && len(parsedSchema.Required) > 0 {
+		var missing []string
+		for _, req := range parsedSchema.Required {
+			v, ok := obj[req]
+			if !ok || v == nil {
+				missing = append(missing, req)
+			}
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("InputValidationError: tool %q missing required parameter(s): %s.%s",
+				spec.Name, strings.Join(missing, ", "), acceptedHint())
+		}
+	}
+	return nil
+}
+
+func truncatePreview(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "..."
+}
+
+func toolErrorAbortsRun(ctx context.Context, err error) bool {
+	return ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func toolMultiResultForModel(ctx context.Context, res *schema.ToolResult, err error) (*schema.ToolResult, error) {
+	if err == nil || toolErrorAbortsRun(ctx, err) {
+		return res, err
+	}
+	text, _ := toolResultForModel(ctx, summarizeToolResult(res), err)
+	parts := []schema.ToolOutputPart{}
+	if res != nil {
+		parts = append(parts, res.Parts...)
+	}
+	parts = append(parts, schema.ToolOutputPart{Type: schema.ToolPartTypeText, Text: text})
+	return &schema.ToolResult{Parts: parts}, nil
 }
 
 // enhancedEinoTool implements tool.EnhancedInvokableTool for specs with RunMulti.
@@ -192,6 +448,8 @@ type enhancedEinoTool struct {
 	d    *Deps
 	tc   core.ToolContext
 }
+
+func (t *enhancedEinoTool) IsReadOnly() bool { return t.spec.ReadOnly || t.spec.ConcurrentSafe }
 
 func (t *enhancedEinoTool) Info(ctx context.Context) (*schema.ToolInfo, error) {
 	return (&einoTool{spec: t.spec, d: t.d, tc: t.tc}).Info(ctx)
@@ -202,7 +460,8 @@ func (t *enhancedEinoTool) InvokableRun(ctx context.Context, arg *schema.ToolArg
 	if arg != nil {
 		raw = arg.Text
 	}
-	return ExecuteMulti(ctx, t.d, t.tc, t.spec, json.RawMessage(raw))
+	res, err := ExecuteMulti(ctx, t.d, t.tc, t.spec, json.RawMessage(raw))
+	return toolMultiResultForModel(ctx, res, err)
 }
 
 func summarizeToolResult(tr *schema.ToolResult) string {
@@ -267,8 +526,11 @@ func executeMultiInner(ctx context.Context, d *Deps, tc core.ToolContext, spec S
 	if !categoryAllowed(tc, spec) {
 		return nil, fmt.Errorf("tool %s requires a full-access chat", spec.Name)
 	}
+	if err := validateToolArgs(spec, args); err != nil {
+		return nil, err
+	}
 	rs := d.runStateFor(tc.RunID)
-	callKey := spec.Name + "\x00" + string(args)
+	callKey := spec.Name + "\x00" + canonicalJSON(args)
 	d.mu.Lock()
 	seen := rs.byCall[callKey]
 	d.mu.Unlock()
@@ -367,37 +629,30 @@ func executeInner(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, 
 	if spec.Run == nil {
 		return "", fmt.Errorf("tool %s has no implementation", spec.Name)
 	}
+	if err := validateToolArgs(spec, args); err != nil {
+		return "", err
+	}
 	// Loop detection: the same tool+args already produced the same
-	// result twice in this run -> refuse a third execution and
-	// tell the model to answer from what it has. call_tool is a
+	// result twice in this run -> refuse a third execution, flag repeating,
+	// and tell the model to answer from what it has. call_tool is a
 	// dispatcher; the inner call is tracked instead.
 	rs := d.runStateFor(tc.RunID)
-	callKey := spec.Name + "\x00" + string(args)
+	callKey := spec.Name + "\x00" + canonicalJSON(args)
 	if spec.Name != "call_tool" {
 		d.mu.Lock()
 		seen := rs.byCall[callKey]
+		if seen >= 2 && rs.stopReason == "" {
+			rs.stopReason = "repeating"
+		}
 		d.mu.Unlock()
 		if seen >= 2 {
 			return "", fmt.Errorf("重複呼叫已封鎖：%s 以相同參數已得到相同結果兩次，請用現有資料作答，不要再呼叫此工具", spec.Name)
 		}
 	}
 	out, err := spec.Run(ctx, d, tc, args)
-	// Count identical (tool,args,result) occurrences.
-	repeat := 0
+	warn := ""
 	if spec.Name != "call_tool" {
-		errText := ""
-		if err != nil {
-			errText = err.Error()
-		}
-		sum := sha256.Sum256([]byte(out + "\x00" + errText))
-		key := callKey + "\x00" + hex.EncodeToString(sum[:])
-		d.mu.Lock()
-		rs.counts[key]++
-		repeat = rs.counts[key]
-		if repeat > rs.byCall[callKey] {
-			rs.byCall[callKey] = repeat
-		}
-		d.mu.Unlock()
+		warn = d.recordToolCallOutcome(rs, spec.Name, callKey, out, err)
 	}
 	// Observation masking: long results are stored in tool_results
 	// and truncated with a result_id the model can read back via
@@ -408,8 +663,8 @@ func executeInner(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, 
 		spec.Name != "tool_result_read" && spec.Name != "skill_read" && spec.Name != "call_tool" {
 		out = d.maskResult(tc, spec.Name, args, out)
 	}
-	if repeat == 2 {
-		out += "\n⚠ 重複呼叫警告：此工具以相同參數已得到相同結果兩次，請用現有資料作答，不要再重複呼叫。"
+	if warn != "" {
+		out += warn
 	}
 	return out, err
 }
@@ -460,6 +715,7 @@ func visibleSpecs(tc core.ToolContext, specs []Spec) []Spec {
 var coreToolNames = []string{
 	"search_tools", "skill_read", "ask_person", "memory_search",
 	"web_search", "web_fetch", "tg_history", "tg_search",
+	"send_buttons",
 }
 
 // BuildTools returns Eino tools for one run. Compatible wrapper:

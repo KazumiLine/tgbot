@@ -128,6 +128,11 @@ CREATE TABLE IF NOT EXISTS tool_results(
 CREATE TABLE IF NOT EXISTS cursor_sessions(
  id TEXT PRIMARY KEY, account_id TEXT NOT NULL, workspace TEXT NOT NULL, session_id TEXT NOT NULL,
  updated_at TEXT NOT NULL, UNIQUE(account_id, workspace));
+CREATE TABLE IF NOT EXISTS inline_button_callbacks(
+ id TEXT PRIMARY KEY, account_id TEXT NOT NULL DEFAULT '', chat_id INTEGER NOT NULL DEFAULT 0,
+ label TEXT NOT NULL DEFAULT '', value TEXT NOT NULL DEFAULT '',
+ clicked_by INTEGER NOT NULL DEFAULT 0, clicked_at TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+ message_id INTEGER NOT NULL DEFAULT 0, batch TEXT NOT NULL DEFAULT '');
 `
 
 func (s *Store) migrate() error {

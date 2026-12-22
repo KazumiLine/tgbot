@@ -126,7 +126,7 @@ func TestMultiSpeakerBatchInjectsAllCardsWithoutPrivateLeak(t *testing.T) {
 	}
 }
 
-func TestAnyOperatorInBatchBypassesSelective(t *testing.T) {
+func TestOperatorInBatchDoesNotBypassSelective(t *testing.T) {
 	env := newTestEnv(t)
 	rec := &histRecorder{ignores: true}
 	env.svc.Runner = rec
@@ -139,9 +139,10 @@ func TestAnyOperatorInBatchBypassesSelective(t *testing.T) {
 	if rec.runs != 0 || rec.gens != 1 {
 		t.Fatalf("member-only selective: runs=%d gens=%d", rec.runs, rec.gens)
 	}
-	// Operator first, member last: must still respond, without consulting the judge.
+	// Operator in a selective batch no longer bypasses the judge:
+	// judge says ignore -> no run.
 	env.svc.process([]core.IncomingMessage{op, member}, pol)
-	if rec.runs != 1 || rec.gens != 1 {
+	if rec.runs != 0 || rec.gens != 2 {
 		t.Fatalf("operator-in-batch selective: runs=%d gens=%d", rec.runs, rec.gens)
 	}
 

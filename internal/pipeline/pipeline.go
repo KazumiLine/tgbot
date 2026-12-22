@@ -72,9 +72,18 @@ type Service struct {
 	// no delays under go test). Set explicitly in pacing tests.
 	Pacing *PacingConfig
 
+	// ReadReceipt overrides the prompt read-receipt delay on incoming
+	// messages (nil = DefaultReadReceipt at runtime, zero delay under go test).
+	ReadReceipt  *ReadReceiptConfig
+	readReceipts readReceiptState
+
 	// Debounce overrides the per-chat batching quiet window (nil =
 	// DefaultDebounce, random 10-20s, at runtime; no delay under go test).
 	Debounce *DebounceConfig
+
+	// MaxSubagentsPerAccount caps concurrent background subagents per account (default 5).
+	MaxSubagentsPerAccount int
+	subagents              *subagentManager
 }
 
 type activeRun struct {
@@ -114,10 +123,17 @@ func (s *Service) clearActive(accountID, runID string) {
 }
 
 type chatQueue struct {
-	mu      sync.Mutex
-	pending []core.IncomingMessage
-	timer   *time.Timer
-	running bool
+	mu        sync.Mutex
+	pending   []core.IncomingMessage
+	steering  []core.IncomingMessage
+	timer     *time.Timer
+	running   bool
+	steerable bool
+	firstAt   time.Time // arrival of the first message of the pending batch
+	fast      bool      // pending batch contains a message addressing the bot
+	// activeSender is the sender the running turn is answering (the
+	// turn target's sender), used to filter mid-turn steering.
+	activeSender int64
 }
 
 func (s *Service) LoadAccount(id string) (*Account, error) {
@@ -186,6 +202,9 @@ func (s *Service) OnMessage(msg core.IncomingMessage) {
 	if !msg.IsOperator && (!pol.Found || !pol.Accepted) {
 		return // not an accepted chat: ignore entirely
 	}
+	// Prompt read receipt (✓✓) shortly after receipt; never waits for
+	// the debounce window or the agent run.
+	s.scheduleReadReceipt(msg)
 	_ = s.Memory.RecordWithMeta(msg.AccountID, msg.ChatID, msg.ChatType, msg.SenderID, msg.SenderName,
 		"user", msg.Text, msg.MsgID, msg.ReplyToID, msg.ReplyQuote, msg.MediaPath, msg.MediaMIME)
 	// Per-person identity memory: remember who was seen (never
@@ -223,14 +242,21 @@ func (s *Service) enqueue(msg core.IncomingMessage, pol chatPolicy) {
 	s.mu.Unlock()
 
 	q.mu.Lock()
-	q.pending = append(q.pending, msg)
-	if q.timer != nil {
-		q.timer.Stop()
+	if q.running && q.steerable && strings.TrimSpace(msg.Text) != "" && msg.MediaPath == "" &&
+		s.steeringAllowed(q, pol, msg) {
+		// Mid-turn steering: buffer plain-text message so the active turn picks
+		// it up right after tool results and before the next model call.
+		// Raw text was already recorded cleanly in OnMessage.
+		q.steering = append(q.steering, msg)
+		q.mu.Unlock()
+		return
 	}
 	// Debounce: wait a random 10-20s of quiet (private and group alike)
 	// so multi-part / multi-person bursts are handled as one batch.
-	// Each new message resets the window.
-	q.timer = time.AfterFunc(s.debounceDelay(), func() { s.flush(key, q, pol) })
+	// Each new message resets the window, except that messages addressing
+	// the bot fast-track (~2s) and unrelated chatter cannot reset that,
+	// and a max-wait cap bounds the total wait.
+	s.enqueuePendingLocked(key, q, pol, msg)
 	q.mu.Unlock()
 }
 
@@ -243,21 +269,76 @@ func (s *Service) flush(key string, q *chatQueue, pol chatPolicy) {
 	}
 	msgs := q.pending
 	q.pending = nil
+	q.firstAt = time.Time{}
+	q.fast = false
 	q.running = true
+	q.steerable = true
+	if len(msgs) > 0 {
+		q.activeSender = s.pickTurnTarget(msgs).SenderID
+	}
 	q.mu.Unlock()
 	defer func() {
 		q.mu.Lock()
 		q.running = false
+		q.steerable = false
+		q.activeSender = 0
+		if len(q.pending) > 0 && len(q.steering) == 0 {
+			// Messages buffered (not steered) while the turn ran get
+			// their own next turn.
+			for _, m := range q.pending {
+				if s.addressesBot(m) {
+					q.fast = true
+				}
+			}
+			if q.firstAt.IsZero() {
+				q.firstAt = time.Now()
+			}
+			delay := s.debounceDelay()
+			if q.fast {
+				delay = s.fastTrackDelay()
+			}
+			s.schedulePendingLocked(key, q, pol, delay)
+		}
+		if len(q.steering) > 0 {
+			// Unread steering messages left when the turn finishes must never
+			// be dropped: prepend them to pending and schedule the next turn.
+			q.pending = append(q.steering, q.pending...)
+			q.steering = nil
+			if q.timer != nil {
+				q.timer.Stop()
+			}
+			q.timer = time.AfterFunc(s.debounceDelay(), func() { s.flush(key, q, pol) })
+		}
 		q.mu.Unlock()
 	}()
 	if len(msgs) == 0 {
 		return
 	}
-	s.process(msgs, pol)
+	drainSteering := func() []agent.SteeringMessage {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		if len(q.steering) == 0 {
+			return nil
+		}
+		out := make([]agent.SteeringMessage, 0, len(q.steering))
+		for _, m := range q.steering {
+			out = append(out, agent.SteeringMessage{Sender: m.SenderName, Text: m.Text})
+		}
+		q.steering = nil
+		return out
+	}
+	s.processWithSteering(msgs, pol, drainSteering)
 }
 
 func (s *Service) process(msgs []core.IncomingMessage, pol chatPolicy) {
+	s.processWithSteering(msgs, pol, nil)
+}
+
+func (s *Service) processWithSteering(msgs []core.IncomingMessage, pol chatPolicy, drainSteering func() []agent.SteeringMessage) {
 	last := msgs[len(msgs)-1]
+	// In groups answer (and reply to) the message that addressed the bot
+	// rather than whoever happened to speak last.
+	target := s.pickTurnTarget(msgs)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	acct, err := s.LoadAccount(last.AccountID)
@@ -269,10 +350,11 @@ func (s *Service) process(msgs []core.IncomingMessage, pol chatPolicy) {
 		s.Store.LogChat("error", acct.ID, last.ChatID, "no model profile configured for account "+acct.ID+": "+err.Error()+" (not sent to chat)")
 		return
 	}
-	// Selective reply judgment (skip when the operator spoke anywhere in
-	// the batch, on @mentions, or direct replies to our own messages).
+	// Selective reply judgment: in selective chats everyone (the operator
+	// included) is judged, unless the batch @mentions us or directly
+	// replies to one of our own messages.
 	anyOperator := batchHasOperator(msgs)
-	if pol.Selective && !anyOperator && !s.isDirectlyAddressed(acct.ID, last.ChatID, msgs) {
+	if pol.Selective && !s.isDirectlyAddressed(acct.ID, last.ChatID, msgs) {
 		decision := s.judgeReply(ctx, acct, msgs)
 		if decision == "ignore" {
 			return
@@ -298,10 +380,11 @@ func (s *Service) process(msgs []core.IncomingMessage, pol chatPolicy) {
 		}
 	}
 	s.humanPresence(ctx, last.AccountID, last.ChatID, maxID)
-	_, _ = s.runAgent(ctx, acct, profile, last, pol, runOptions{
-		initiator:  initiator,
-		fullAccess: pol.FullAccess || anyOperator,
-		batch:      msgs,
+	_, _ = s.runAgent(ctx, acct, profile, target, pol, runOptions{
+		initiator:     initiator,
+		fullAccess:    pol.FullAccess || anyOperator,
+		batch:         msgs,
+		drainSteering: drainSteering,
 	})
 }
 
@@ -309,7 +392,7 @@ func (s *Service) process(msgs []core.IncomingMessage, pol chatPolicy) {
 // this account or replies directly to one of our own assistant messages.
 func (s *Service) isDirectlyAddressed(accountID string, chatID int64, msgs []core.IncomingMessage) bool {
 	for _, m := range msgs {
-		if m.Mentioned {
+		if m.Mentioned || m.IsButtonCallback || strings.HasPrefix(m.Text, "[按鈕選擇]") {
 			return true
 		}
 		if m.ReplyToID > 0 && s.Memory != nil {
@@ -325,21 +408,71 @@ func (s *Service) isDirectlyAddressed(accountID string, chatID int64, msgs []cor
 func (s *Service) judgeReply(ctx context.Context, acct *Account, msgs []core.IncomingMessage) string {
 	var sb strings.Builder
 	for _, m := range msgs {
-		fmt.Fprintf(&sb, "%s: %s\n", m.SenderName, m.Text)
+		who := s.speakerName(m.AccountID, m.SenderID, m.SenderName)
+		if m.IsOperator {
+			who += " (operator)"
+		}
+		fmt.Fprintf(&sb, "%s: %s", who, m.Text)
+		if rc := s.judgeReplyContext(m); rc != "" {
+			fmt.Fprintf(&sb, " %s", rc)
+		}
+		sb.WriteString("\n")
 	}
 	out, err := s.generateUtility(ctx, acct,
-		"You decide whether an AI assistant in a chat should respond. "+
+		"You decide whether an AI assistant in a selective group chat should respond. "+
 			"Answer exactly one of: reply, ignore, react:<emoji>. "+
-			"Reply when addressed, asked something, or you can genuinely help. Ignore small talk between others.",
+			"The strong default is ignore: whenever there is any doubt, answer ignore. "+
+			"Do NOT chime in on human-to-human back-and-forth, casual banter, jokes, status updates between teammates, "+
+			"short reactions (好, 對, 😂, 收到), or discussions where nobody is asking the assistant. "+
+			"Answer reply ONLY when someone is clearly asking the assistant, or asks the whole group a question that "+
+			"requires the assistant's help or technical verification and nobody else is already answering it, "+
+			"or explicitly mentions/calls the assistant. "+
+			"If a message replies to ANOTHER member's message (not the assistant's own) and does not mention the assistant, "+
+			"answer ignore unless it is clearly asking the assistant. "+
+			"Messages from the operator follow the same rules: the operator talking to other members is not talking to the assistant. "+
+			"Use react:<emoji> rarely, only for brief lighthearted moments, never for every message.",
 		sb.String())
 	if err != nil {
-		return "reply"
+		// Selective groups: when in doubt, stay quiet.
+		return "ignore"
 	}
 	out = strings.TrimSpace(strings.ToLower(out))
 	if out == "ignore" || strings.HasPrefix(out, "react:") {
 		return out
 	}
 	return "reply"
+}
+
+// judgeReplyContext describes what a message replies to, so the selective
+// judge can tell replies to other members apart from replies to the bot.
+func (s *Service) judgeReplyContext(m core.IncomingMessage) string {
+	if m.ReplyToID <= 0 && strings.TrimSpace(m.ReplyQuote) == "" {
+		return ""
+	}
+	target, text, isBot := "another member", strings.TrimSpace(m.ReplyQuote), false
+	if m.ReplyToID > 0 && s.Memory != nil {
+		if ref, err := s.Memory.FindByTGMsgID(m.AccountID, m.ChatID, m.ReplyToID); err == nil && ref != nil {
+			if ref.Role == "assistant" {
+				isBot = true
+				target = "the assistant's own message"
+			} else if ref.Sender != "" {
+				target = "another member " + ref.Sender
+			}
+			if text == "" {
+				text = ref.Content
+			}
+		}
+	}
+	if isBot {
+		if text == "" {
+			return "[replying to the assistant's own message]"
+		}
+		return fmt.Sprintf("[replying to the assistant's own message: %q]", truncateRunes(text, 160))
+	}
+	if text == "" {
+		return fmt.Sprintf("[replying to %s's message]", target)
+	}
+	return fmt.Sprintf("[replying to %s: %q]", target, truncateRunes(text, 160))
 }
 
 // RunRoutine executes a scheduled routine/proactive/heartbeat/goal.
@@ -410,7 +543,8 @@ type runOptions struct {
 	// batch holds every message flushed together for this turn (nil for
 	// single-message / unattended runs) so all speakers' identity cards
 	// can be injected.
-	batch []core.IncomingMessage
+	batch         []core.IncomingMessage
+	drainSteering func() []agent.SteeringMessage
 }
 
 // toolRegistry adapts tools.BuildToolsForQuery to agent.ToolRegistry.
@@ -497,6 +631,9 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	deps.Handoff = func(hctx context.Context, htc core.ToolContext, to, task, bounds, expected string) (string, error) {
 		return s.handoff(hctx, htc, to, task, bounds, expected, depth)
 	}
+	deps.SpawnSubagent = func(sctx context.Context, stc core.ToolContext, task, expected string, readOnly bool) (string, error) {
+		return s.spawnSubagent(sctx, stc, task, expected, readOnly, depth)
+	}
 	deps.ToolSelector = s.makeToolSelector(ctx, acct)
 	if deps.RequestApproval == nil {
 		deps.RequestApproval = s.RequestApproval
@@ -514,13 +651,42 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	s.setActive(acct.ID, activeRun{ChatID: msg.ChatID, Initiator: initiator, RunID: runID})
 	defer s.clearActive(acct.ID, runID)
 
-	res, err := s.Runner.Run(ctx, acct.ID, *profile, instruction, history, toolList, 25)
+	// Interactive chats get short progress lines the model writes
+	// alongside tool calls; unattended / handoff runs never do.
+	var progress *progressForwarder
+	if !isUnattended(initiator) && !opts.suppressSend && msg.MsgID > 0 {
+		rt := 0
+		if msg.ChatType != "private" || msg.ReplyToID > 0 || msg.Mentioned {
+			rt = msg.MsgID
+		}
+		progress = &progressForwarder{s: s, acct: acct, msg: msg, replyTo: rt, now: time.Now}
+	}
+	hooks := &agent.RunHooks{
+		DrainSteering:     opts.drainSteering,
+		Background:        isUnattended(initiator),
+		CheckLoopStop:     func() string { return deps.LoopStopReason(runID) },
+		ContextTokenLimit: limit,
+		Summarize: func(sctx context.Context, text string) (string, error) {
+			return s.generateUtility(sctx, acct,
+				"Summarize these earlier conversation turns concisely, preserving key facts, IDs, errors, and decisions.",
+				text)
+		},
+	}
+	if progress != nil {
+		hooks.OnProgressText = progress.onText
+	}
+	runCtx := agent.WithRunHooks(ctx, hooks)
+	res, err := s.Runner.Run(runCtx, acct.ID, *profile, instruction, history, toolList, agent.DefaultMaxIterations)
 	if err != nil {
 		// LLM/provider/runtime failures (e.g. HTTP 402) are recorded in
 		// app_logs for the admin Logs page and never sent to Telegram.
 		s.Store.LogChat("error", acct.ID, msg.ChatID,
 			fmt.Sprintf("agent run failed (initiator=%s, not sent to chat): %v", initiator, err))
 		return "", err
+	}
+	if res.StopReason != "" {
+		s.Store.LogChat("warn", acct.ID, msg.ChatID,
+			fmt.Sprintf("agent run wrapped up early (stop_reason=%s, tool_calls=%d)", res.StopReason, res.ToolCalls))
 	}
 	text := strings.TrimSpace(res.Text)
 
@@ -539,7 +705,7 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 				agent.AssistantMessage(text),
 				agent.UserMessage("你剛才把事項丟回給人處理，但這是無人看守的排程執行，沒有人會接手。"+
 					"請自己用工具把未竟事項做完；真的做不到就明確回報卡在哪裡、已嘗試什麼。"))
-			res2, err2 := s.Runner.Run(ctx, acct.ID, *profile, instruction, nudgeHist, toolList, 25)
+			res2, err2 := s.Runner.Run(runCtx, acct.ID, *profile, instruction, nudgeHist, toolList, agent.DefaultMaxIterations)
 			if err2 != nil {
 				break
 			}
@@ -561,8 +727,12 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		// Agent replies to incoming chat messages are paced like a
 		// person typing; routine/scheduled posts are not.
 		paced := msg.MsgID > 0 && !isUnattended(initiator)
-		sentID := s.sendBubblesPaced(ctx, acct.ID, msg.ChatID, text, replyTo, paced)
-		_ = s.Memory.Record(acct.ID, msg.ChatID, msg.ChatType, 0, acct.Name, "assistant", text, sentID)
+		if progress.alreadySent(text) {
+			s.Store.LogChat("info", acct.ID, msg.ChatID, "final reply identical to progress line already sent; not resent")
+		} else {
+			sentID := s.sendBubblesPaced(ctx, acct.ID, msg.ChatID, text, replyTo, paced)
+			_ = s.Memory.Record(acct.ID, msg.ChatID, msg.ChatType, 0, acct.Name, "assistant", text, sentID)
+		}
 	}
 	s.maybeCompact(ctx, acct, msg.ChatID)
 	// Auto-learning: operator conversations only, async after reply.
@@ -702,10 +872,7 @@ func (s *Service) buildHistoryBatch(ctx context.Context, acct *Account, msg core
 			out = append(out, agent.AssistantMessage(e.Content))
 			continue
 		}
-		name := e.Sender
-		if name == "" {
-			name = "user"
-		}
+		name := s.speakerName(acct.ID, e.SenderID, e.Sender)
 		var prefix strings.Builder
 		// Reply context is rendered the same way whether or not the
 		// message is the current turn, so a message's rendered form does
@@ -766,6 +933,11 @@ func (s *Service) turnTailContext(acct *Account, msg core.IncomingMessage, batch
 	}
 	if pc := s.personContextBatch(acct, msg, batch); pc != "" {
 		parts = append(parts, pc)
+	}
+	// Focus block goes last so the tail still starts with the identity
+	// block (prompt-cache tests and layout rely on that marker).
+	if focus := s.groupTurnFocus(msg, batch); focus != "" {
+		parts = append(parts, focus)
 	}
 	return strings.Join(parts, "\n")
 }

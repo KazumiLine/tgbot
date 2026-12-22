@@ -40,11 +40,14 @@ func parseLearningProposal(out string) (*learningProposal, error) {
 	return &p, nil
 }
 
-// learnFromRun is the post-run auto-learning step: the utility model
-// proposes 0-2 long-term memories (pending review, or auto-approved on
-// grant hit) and at most one skill (written enabled=0 pending review).
-// Only triggered from operator conversations to avoid noise; gated by
-// the learning_enabled setting. Runs async after the reply is sent.
+// learnFromRun is the post-run auto-learning step (OpenBot personal
+// edition style): the utility model extracts 0-2 long-term memories and
+// at most one skill, which are auto-approved / enabled immediately.
+// Nothing is ever sent to Telegram: each learned item is recorded as an
+// info line in app_logs, and the operator reviews, edits or deletes it
+// in the Web Admin UI. Only triggered from operator conversations to
+// avoid noise; gated by the learning_enabled setting. Runs async after
+// the reply is sent.
 func (s *Service) learnFromRun(ctx context.Context, acct *Account, msg core.IncomingMessage, reply string) {
 	if !s.learningEnabled() || !msg.IsOperator {
 		return
@@ -52,6 +55,7 @@ func (s *Service) learnFromRun(ctx context.Context, acct *Account, msg core.Inco
 	out, err := s.generateUtility(ctx, acct,
 		"你是學習提案器。根據操作者與助理的對話，提案值得長期記住的事實（0-2條，寧缺勿濫；"+
 			"不要記一次性事項、不要記敏感憑證）與可重用 skill（0-1個，有明確重複流程才提案）。"+
+			"只記有直接證據支持、已驗證的事實；助理的初步猜測、推論或「要我接著查哪一個」之類的提問不要記成事實。"+
 			"只輸出 JSON：{\"memories\":[\"...\"],\"skills\":[{\"name\":\"kebab-name\",\"summary\":\"一句話\",\"content\":\"完整步驟\"}]}",
 		fmt.Sprintf("操作者：%s\n助理：%s", msg.Text, reply))
 	if err != nil {
@@ -68,7 +72,6 @@ func (s *Service) learnFromRun(ctx context.Context, acct *Account, msg core.Inco
 		scope = "group"
 	}
 	source := fmt.Sprintf("learning:operator:%d", msg.SenderID)
-	var notes []string
 	count := 0
 	for _, content := range prop.Memories {
 		if count >= 2 {
@@ -79,24 +82,15 @@ func (s *Service) learnFromRun(ctx context.Context, acct *Account, msg core.Inco
 			continue
 		}
 		count++
-		if s.CheckGrant(acct.ID, msg.ChatID, "memory", MemoryPattern(scope)) {
-			lt, err := s.Memory.AddApproved(acct.ID, scope, msg.ChatID, content, source)
-			if err == nil {
-				s.GrantHitAudit(acct.ID, "memory", "memory", MemoryPattern(scope),
-					"auto-approved memory "+lt.ID)
-				notes = append(notes, fmt.Sprintf("記憶已自動核准（grant）id=%s：%s", lt.ID, content))
-			}
+		lt, err := s.Memory.AddApproved(acct.ID, scope, msg.ChatID, content, source)
+		if err != nil {
+			s.Store.Log("warn", "auto-learn memory save failed: "+err.Error())
 			continue
 		}
-		lt, err := s.Memory.Propose(acct.ID, scope, msg.ChatID, content, source)
-		if err == nil {
-			s.SetApprovalMeta(lt.ID, acct.ID, msg.ChatID, "memory")
-			notes = append(notes, fmt.Sprintf("記憶待審 id=%s scope=%s：%s\n核准：approve %s（chat/always 可自動核准同 scope）拒絕：deny %s",
-				lt.ID, scope, content, lt.ID, lt.ID))
-		}
+		s.Store.LogChat("info", acct.ID, msg.ChatID,
+			fmt.Sprintf("auto-learn: memory auto-approved id=%s scope=%s: %s", lt.ID, scope, content))
 	}
-	// Skill proposal: written disabled (enabled=0) pending operator
-	// review; approve <id> enables it, deny <id> leaves it disabled.
+	// Skill: written enabled=1 (active immediately).
 	for _, sk := range prop.Skills[:min(1, len(prop.Skills))] {
 		name := strings.TrimSpace(sk.Name)
 		summary := strings.TrimSpace(sk.Summary)
@@ -112,14 +106,12 @@ func (s *Service) learnFromRun(ctx context.Context, acct *Account, msg core.Inco
 		}
 		id := secrets.NewID()
 		if _, err := s.Store.DB().Exec(`INSERT INTO skills(id,account_id,name,summary,content,enabled,created_at)
-			VALUES(?,?,?,?,?,0,?)`, id, acct.ID, name, summary, content, store.Now()); err == nil {
-			s.SetApprovalMeta(id, acct.ID, msg.ChatID, "memory")
-			notes = append(notes, fmt.Sprintf("Skill 待審 id=%s name=%s：%s\n啟用：approve %s　不啟用：deny %s",
-				id, name, summary, id, id))
+			VALUES(?,?,?,?,?,1,?)`, id, acct.ID, name, summary, content, store.Now()); err != nil {
+			s.Store.Log("warn", "auto-learn skill save failed: "+err.Error())
+			continue
 		}
-	}
-	if len(notes) > 0 {
-		_ = s.NotifyOperator(ctx, acct.ID, "學習提案：\n"+strings.Join(notes, "\n"))
+		s.Store.LogChat("info", acct.ID, msg.ChatID,
+			fmt.Sprintf("auto-learn: skill auto-enabled id=%s name=%s: %s", id, name, summary))
 	}
 }
 

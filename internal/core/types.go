@@ -21,11 +21,14 @@ type IncomingMessage struct {
 	ReplyToID      int
 	ReplyQuote     string
 	Mentioned      bool
-	Mentions       string
-	MediaPath      string
-	MediaMIME      string
-	IsOperator     bool
-	At             time.Time
+	// IsButtonCallback marks a press of an inline button the assistant
+	// sent; it always counts as directly addressing the bot.
+	IsButtonCallback bool
+	Mentions         string
+	MediaPath        string
+	MediaMIME        string
+	IsOperator       bool
+	At               time.Time
 }
 
 // Dialog is a chat summary for admin/policy selection.

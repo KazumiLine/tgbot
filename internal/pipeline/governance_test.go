@@ -447,7 +447,7 @@ func TestLearningProposals(t *testing.T) {
 	acct, _ := env.svc.LoadAccount("a1")
 	env.svc.learnFromRun(context.Background(), acct, operatorMsg("以後週一開會"), "好")
 	list, _ := env.svc.Memory.List("a1")
-	if len(list) != 1 || list[0].Status != "pending" ||
+	if len(list) != 1 || list[0].Status != "approved" ||
 		!strings.HasPrefix(list[0].Source, "learning:operator:") {
 		t.Fatalf("memories=%+v", list)
 	}
@@ -455,19 +455,18 @@ func TestLearningProposals(t *testing.T) {
 	var enabled int
 	err := env.st.DB().QueryRow(`SELECT id,enabled FROM skills WHERE account_id='a1' AND name='weekly-report'`).
 		Scan(&skillID, &enabled)
-	if err != nil || enabled != 0 {
+	if err != nil || enabled != 1 {
 		t.Fatalf("skill id=%q enabled=%d err=%v", skillID, enabled, err)
 	}
-	if !strings.Contains(env.bridge.joined(), "學習提案") {
-		t.Fatalf("operator not notified: %q", env.bridge.joined())
+	_ = skillID
+	// Auto-learning never messages Telegram.
+	if env.bridge.joined() != "" {
+		t.Fatalf("auto-learn sent to Telegram: %q", env.bridge.joined())
 	}
-	// Approve enables the skill.
-	if !env.svc.handleOperatorCommand(operatorMsg("approve " + skillID)) {
-		t.Fatal("skill approve not handled")
-	}
-	_ = env.st.DB().QueryRow(`SELECT enabled FROM skills WHERE id=?`, skillID).Scan(&enabled)
-	if enabled != 1 {
-		t.Fatal("skill not enabled after approve")
+	var logs int
+	_ = env.st.DB().QueryRow(`SELECT COUNT(*) FROM app_logs WHERE level='info' AND message LIKE 'auto-learn:%'`).Scan(&logs)
+	if logs != 2 {
+		t.Fatalf("auto-learn app_logs rows=%d", logs)
 	}
 	// Disabled switch: no proposals.
 	_ = env.st.SetSetting("learning_enabled", "0")

@@ -331,7 +331,7 @@ func TestSkillReadAndSearchAndNarrowing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := &Deps{Store: st, ToolThreshold: 10}
+	d := &Deps{Store: st, ToolThreshold: 11}
 	ctx := context.Background()
 	out, err := Execute(ctx, d, operatorTC, specByName(t, "skill_read"), json.RawMessage(`{"name":"deploy"}`))
 	if err != nil || out != "FULL SKILL TEXT" {
@@ -340,7 +340,7 @@ func TestSkillReadAndSearchAndNarrowing(t *testing.T) {
 	if _, err := Execute(ctx, d, operatorTC, specByName(t, "skill_read"), json.RawMessage(`{"name":"off"}`)); err == nil {
 		t.Fatal("disabled skill should error")
 	}
-	// Narrowing: threshold 10, query picks bash via keywords.
+	// Narrowing: threshold 11 (core tools incl. send_buttons + call_tool + room for one pick), query picks bash via keywords.
 	names := toolNames(t, d, operatorTC, "run a bash command on the host")
 	for _, want := range []string{"search_tools", "skill_read", "ask_person", "memory_search",
 		"web_search", "web_fetch", "tg_history", "tg_search", "call_tool", "bash"} {
@@ -357,7 +357,7 @@ func TestSkillReadAndSearchAndNarrowing(t *testing.T) {
 		t.Fatalf("search_tools = %q %v", out, err)
 	}
 	// Selector injection overrides keyword matching.
-	d2 := &Deps{Store: st, ToolThreshold: 10,
+	d2 := &Deps{Store: st, ToolThreshold: 11,
 		ToolSelector: func(query string, catalog []Spec) []string { return []string{"cursor_task"} }}
 	names = toolNames(t, d2, operatorTC, "anything")
 	if !names["cursor_task"] || names["bash"] {
@@ -456,7 +456,7 @@ for line in sys.stdin:
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := &Deps{Store: st, ToolThreshold: 10}
+	d := &Deps{Store: st, ToolThreshold: 11}
 	names := toolNames(t, d, operatorTC, "hello")
 	if names["mcp_fake_echo_thing"] {
 		t.Fatal("MCP tool should be narrowed out, not loaded")

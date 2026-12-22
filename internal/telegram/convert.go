@@ -152,7 +152,38 @@ func extractMentions(msg *tg.Message, e tg.Entities, selfID int64, selfUsername 
 			}
 		}
 	}
+	// Fallback: plain-text "@username" match (case-insensitive) in case
+	// entities are missing or the username entity was not parsed.
+	if !mentioned && selfUser != "" && containsUsernameMention(msg.Message, selfUser) {
+		mentioned = true
+	}
 	return mentioned, mentions
+}
+
+// containsUsernameMention reports whether text contains "@selfUser" as a
+// whole username token (Telegram usernames: letters, digits, underscore).
+func containsUsernameMention(text, selfUser string) bool {
+	lower := strings.ToLower(text)
+	needle := "@" + selfUser
+	for from := 0; ; {
+		i := strings.Index(lower[from:], needle)
+		if i < 0 {
+			return false
+		}
+		i += from
+		end := i + len(needle)
+		before := byte(' ')
+		if i > 0 {
+			before = lower[i-1]
+		}
+		isWord := func(c byte) bool {
+			return c == '_' || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		}
+		if !isWord(before) && (end >= len(lower) || !isWord(lower[end])) {
+			return true
+		}
+		from = i + 1
+	}
 }
 
 // messageToIncoming normalizes a tg.Message. ok=false for peers we cannot
