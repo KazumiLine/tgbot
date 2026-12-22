@@ -178,7 +178,9 @@ func (s *Service) CreateSecretInput(in CreateSecretInputParams) (*SecretInputReq
 	if err != nil {
 		return nil, err
 	}
-	tok, err := randomHexToken(32)
+	// 16 bytes = 32 hex chars (128-bit): unguessable and well within every
+	// Telegram client's startapp parameter limits.
+	tok, err := randomHexToken(16)
 	if err != nil {
 		return nil, err
 	}
@@ -203,7 +205,7 @@ func (s *Service) CreateSecretInput(in CreateSecretInputParams) (*SecretInputReq
 		ChatID: in.ChatID, ChatType: chatType, OperatorUserID: in.OperatorUserID,
 		Site: normSite, Label: label, Kind: kind, Fields: fields,
 		PrefillUsername: strings.TrimSpace(in.PrefillUsername),
-		Prompt: strings.TrimSpace(in.Prompt), Status: "pending",
+		Prompt:          strings.TrimSpace(in.Prompt), Status: "pending",
 		CreatedAt: createdAt, ExpiresAt: expiresAt,
 	}, nil
 }

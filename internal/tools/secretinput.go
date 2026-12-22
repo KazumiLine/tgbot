@@ -10,7 +10,6 @@ import (
 
 	"tgagent/internal/core"
 	"tgagent/internal/inlinebot"
-	"tgagent/internal/telegram"
 	"tgagent/internal/vault"
 )
 
@@ -102,36 +101,66 @@ func secretInputSpecs() []Spec {
 				} else {
 					msgText += "\n（點擊下方按鈕安全輸入，10 分鐘內有效，加密存入密碼庫）"
 				}
+				// Backup: a plain clickable link in the same chat, so the form is still
+				// reachable even if a client does not render the inline keyboard.
+				linkText := msgText + "\n若看不到按鈕，可直接點此開啟：" + openURL
 
 				rows := [][]inlinebot.Button{
 					{{Label: "🔐 安全輸入機密資訊", URL: openURL}},
 				}
 
-				// 1. Primary path: Inline Mode via @helper_bot (works in DMs and groups).
-				if d.InlineButtons != nil && d.InlineButtons.Configured() {
-					if sender, ok := d.Bridge.(inlineBotSender); ok && sender != nil && botUser != "" {
-						qtoken, perr := d.InlineButtons.PrepareInline(tc.AccountID, chatID, msgText, rows)
-						if perr == nil {
-							serr := sender.SendInlineBot(ctx, chatID, botUser, qtoken, 0)
-							if serr == nil {
-								return fmt.Sprintf("已透過 @%s 送出一次性加密輸入按鈕（request_id=%s, site=%s，10 分鐘內有效）。請等待使用者填寫完成；送出後系統會自動回報新建立的憑證 ID（不含明文密碼）。", botUser, req.ID, req.Site), nil
-							}
-							d.InlineButtons.CancelInline(qtoken)
-							if errors.Is(serr, telegram.ErrBotInlineDisabled) {
-								// Fall through to direct Bot API or plain text link.
-							}
-						}
-					}
-					// 2. Fallback: direct Bot API sendMessage with inline URL button.
-					if _, serr := d.InlineButtons.SendButtons(ctx, tc.AccountID, chatID, msgText, rows); serr == nil {
-						return fmt.Sprintf("已送出一次性加密輸入按鈕（request_id=%s, site=%s，10 分鐘內有效）。請等待使用者填寫完成。", req.ID, req.Site), nil
+				logf := func(level, format string, a ...any) {
+					if d.Store != nil {
+						d.Store.LogChat(level, tc.AccountID, chatID, "request_secret_input: "+fmt.Sprintf(format, a...))
 					}
 				}
 
-				// 3. Final fallback: send plain text message with the one-time HTTPS link.
+				// 1. Primary path: Inline Mode via @helper_bot. The account itself posts
+				// the helper bot's inline result, so the button lands in THIS chat.
+				inlineErr := ""
+				if d.InlineButtons != nil && d.InlineButtons.Configured() {
+					sender, ok := d.Bridge.(inlineBotSender)
+					switch {
+					case !ok || sender == nil:
+						inlineErr = "account bridge offline or does not support inline mode"
+					case botUser == "":
+						inlineErr = "helper bot username unknown"
+					default:
+						qtoken, perr := d.InlineButtons.PrepareInline(tc.AccountID, chatID, linkText, rows)
+						if perr != nil {
+							inlineErr = "prepare inline: " + perr.Error()
+						} else if serr := sender.SendInlineBot(ctx, chatID, botUser, qtoken, 0); serr != nil {
+							d.InlineButtons.CancelInline(qtoken)
+							inlineErr = serr.Error()
+						} else {
+							logf("info", "sent inline button via @%s into chat %d (request_id=%s)", botUser, chatID, req.ID)
+							return fmt.Sprintf("已在這個聊天室透過 @%s 送出一次性加密輸入按鈕（request_id=%s, site=%s，10 分鐘內有效），訊息內也附有可直接點擊的連結。請等待使用者填寫完成；送出後系統會自動回報新建立的憑證 ID（不含明文密碼）。", botUser, req.ID, req.Site), nil
+						}
+					}
+				} else {
+					inlineErr = "helper bot not configured"
+				}
+				logf("warn", "inline-mode button failed (%s); falling back to a link in the same chat", inlineErr)
+
+				// 2. Fallback: the account itself posts the one-time link into the SAME
+				// chat. Never use the helper bot's direct sendMessage here: in a private
+				// chat that would deliver to the user's separate DM with the helper bot.
 				if d.Bridge != nil {
-					if _, serr := d.Bridge.SendText(ctx, chatID, msgText+"\n"+openURL, 0); serr == nil {
-						return fmt.Sprintf("已送出一次性加密輸入連結（request_id=%s, site=%s，10 分鐘內有效）。請等待使用者填寫完成。", req.ID, req.Site), nil
+					if _, serr := d.Bridge.SendText(ctx, chatID, linkText, 0); serr == nil {
+						logf("info", "sent fallback link into chat %d (request_id=%s)", chatID, req.ID)
+						return fmt.Sprintf("已在這個聊天室送出一次性加密輸入連結（request_id=%s, site=%s，10 分鐘內有效）。請等待使用者填寫完成。", req.ID, req.Site), nil
+					} else {
+						logf("error", "fallback link send failed: %v", serr)
+					}
+				}
+
+				// 3. Last resort, groups only: helper bot direct sendMessage (a group
+				// chat id is the same chat for the bot; a private chat id is not).
+				if chatID < 0 && d.InlineButtons != nil && d.InlineButtons.Configured() {
+					if _, serr := d.InlineButtons.SendButtons(ctx, tc.AccountID, chatID, linkText, rows); serr == nil {
+						return fmt.Sprintf("已送出一次性加密輸入按鈕（request_id=%s, site=%s，10 分鐘內有效）。請等待使用者填寫完成。", req.ID, req.Site), nil
+					} else {
+						logf("error", "helper bot group send failed: %v", serr)
 					}
 				}
 				return "", errors.New("request_secret_input: failed to send button or link to chat")
