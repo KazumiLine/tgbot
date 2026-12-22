@@ -304,6 +304,7 @@ func Catalog() []Spec {
 	all = append(all, memorySpecs()...)
 	all = append(all, peopleSpecs()...)
 	all = append(all, vaultSpecs()...)
+	all = append(all, secretInputSpecs()...)
 	all = append(all, scheduleSpecs()...)
 	all = append(all, walletSpecs()...)
 	all = append(all, metaSpecs()...)
@@ -722,7 +723,7 @@ func visibleSpecs(tc core.ToolContext, specs []Spec) []Spec {
 var coreToolNames = []string{
 	"search_tools", "skill_read", "ask_person", "memory_search",
 	"web_search", "web_fetch", "tg_history", "tg_search",
-	"send_buttons",
+	"send_buttons", "request_secret_input",
 }
 
 // BuildTools returns Eino tools for one run. Compatible wrapper:

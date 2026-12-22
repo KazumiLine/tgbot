@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"tgagent/internal/core"
+	"tgagent/internal/vault"
 )
 
 // ReadReceiptConfig controls the prompt read receipt (✓✓) sent shortly
@@ -194,6 +195,30 @@ func (s *Service) OnButtonClick(msg core.IncomingMessage) {
 	q.timer = nil
 	q.mu.Unlock()
 	go s.flush(key, q, pol)
+}
+
+// OnSecretInputCompleted injects a non-secret completion event into the
+// origin chat pipeline after the operator submits the Mini App secret form.
+func (s *Service) OnSecretInputCompleted(req *vault.SecretInputRequest, cred *vault.Credential) {
+	if req == nil || cred == nil || req.AccountID == "" || req.ChatID == 0 {
+		return
+	}
+	chatType := req.ChatType
+	if chatType == "" {
+		chatType = "private"
+	}
+	text := fmt.Sprintf("[安全表單已完成] 憑證已存入密碼庫（id=%s, site=%s, label=%s），未包含明文密碼，請改用密碼庫工具繼續執行任務。",
+		cred.ID, cred.Domain, cred.Label)
+	s.OnButtonClick(core.IncomingMessage{
+		AccountID:   req.AccountID,
+		ChatID:      req.ChatID,
+		ChatType:    chatType,
+		SenderID:    req.OperatorUserID,
+		SenderName:  "安全表單",
+		Text:        text,
+		IsOperator:       true,
+		IsButtonCallback: true,
+	})
 }
 
 // stripAskButtonTag removes the internal ask_person tag from a button

@@ -218,6 +218,9 @@ export interface Settings {
   walletconnect_project_id?: string;
   helper_bot_token_set?: boolean;
   helper_bot_username?: string;
+  public_base_url?: string;
+  helper_bot_app_short_name?: string;
+  helper_bot_main_app_enabled?: string;
 }
 
 export interface Dashboard {

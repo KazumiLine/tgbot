@@ -641,6 +641,8 @@ export function SettingsPage() {
   const [webSearchUrl, setWebSearchUrl] = useState<string | null>(null);
   const [energyProvider, setEnergyProvider] = useState<string | null>(null);
   const [wcProjectId, setWcProjectId] = useState<string | null>(null);
+  const [publicBaseUrl, setPublicBaseUrl] = useState<string | null>(null);
+  const [helperAppShortName, setHelperAppShortName] = useState<string | null>(null);
   const [tronKey, setTronKey] = useState('');
   const [cursorKey, setCursorKey] = useState('');
   const [helperToken, setHelperToken] = useState('');
@@ -665,6 +667,8 @@ export function SettingsPage() {
       web_search_url: webSearchUrl ?? data.web_search_url ?? '',
       energy_provider: energyProvider ?? data.energy_provider ?? '',
       walletconnect_project_id: wcProjectId ?? data.walletconnect_project_id ?? '',
+      public_base_url: publicBaseUrl ?? data.public_base_url ?? '',
+      helper_bot_app_short_name: helperAppShortName ?? data.helper_bot_app_short_name ?? '',
     };
     if (tronKey.trim()) body.tron_grid_api_key = tronKey.trim();
     if (cursorKey.trim()) body.cursor_api_key = cursorKey.trim();
@@ -811,6 +815,30 @@ export function SettingsPage() {
               ) : null}
             </div>
           </Field>
+          <div className="form-row">
+            <Field
+              label="公開網址 Public Base URL（Mini App 用）"
+              hint="例如 https://agent.pp888.win；用於產生一次性加密輸入表單（/tg-miniapp/secret）連結。"
+            >
+              <input
+                type="url"
+                value={publicBaseUrl ?? data.public_base_url ?? ''}
+                onChange={(e) => setPublicBaseUrl(e.target.value)}
+                placeholder="https://agent.pp888.win"
+              />
+            </Field>
+            <Field
+              label="Helper Bot Mini App Short Name（選填）"
+              hint="若已在 @BotFather 用 /newapp 建立 Direct Link Mini App（指向 <Public Base URL>/tg-miniapp/secret），填入 short name（例如 vault）即可在 Telegram 內直接滑出原生 Mini App；留空則改用 HTTPS 連結按鈕。"
+            >
+              <input
+                type="text"
+                value={helperAppShortName ?? data.helper_bot_app_short_name ?? ''}
+                onChange={(e) => setHelperAppShortName(e.target.value)}
+                placeholder="例如：vault（選填）"
+              />
+            </Field>
+          </div>
           <Field
             label="WalletConnect Project ID"
             hint="用於 WalletConnect v2 付款請求（免本機熱私鑰）。可至 https://cloud.reown.com 免費建立 Project ID，或由環境變數 TGAGENT_WC_PROJECT_ID 提供。"

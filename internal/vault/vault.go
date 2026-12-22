@@ -47,6 +47,7 @@ type Service struct {
 func New(st *store.Store, box *secrets.Box) *Service {
 	s := &Service{st: st, box: box}
 	_, _ = st.DB().Exec(schema)
+	_, _ = st.DB().Exec(secretInputSchema)
 	return s
 }
 

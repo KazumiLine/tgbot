@@ -331,7 +331,7 @@ func TestSkillReadAndSearchAndNarrowing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := &Deps{Store: st, ToolThreshold: 11}
+	d := &Deps{Store: st, ToolThreshold: 12}
 	ctx := context.Background()
 	out, err := Execute(ctx, d, operatorTC, specByName(t, "skill_read"), json.RawMessage(`{"name":"deploy"}`))
 	if err != nil || out != "FULL SKILL TEXT" {
@@ -342,7 +342,7 @@ func TestSkillReadAndSearchAndNarrowing(t *testing.T) {
 	}
 	// Narrowing: threshold 11 (core tools incl. send_buttons + call_tool + room for one pick), query picks bash via keywords.
 	names := toolNames(t, d, operatorTC, "run a bash command on the host")
-	for _, want := range []string{"search_tools", "skill_read", "ask_person", "memory_search",
+	for _, want := range []string{"search_tools", "skill_read", "request_secret_input", "memory_search",
 		"web_search", "web_fetch", "tg_history", "tg_search", "call_tool", "bash"} {
 		if !names[want] {
 			t.Errorf("narrowed set missing %s (have %v)", want, names)

@@ -379,6 +379,7 @@ func run() error {
 		Static: static,
 		OnSettingsChanged: inlineSvc.Reload,
 		HelperBotUsername: inlineSvc.BotUsername,
+		OnSecretSubmitted: pipe.OnSecretInputCompleted,
 	}
 	generated, err := api.EnsureAdmin()
 	if err != nil {
