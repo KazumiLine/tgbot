@@ -145,6 +145,8 @@ func (s *Store) migrate() error {
 	for _, c := range []struct{ table, column, ddl string }{
 		{"audit_logs", "status", `ALTER TABLE audit_logs ADD COLUMN status TEXT NOT NULL DEFAULT 'done'`},
 		{"approvals", "answer", `ALTER TABLE approvals ADD COLUMN answer TEXT NOT NULL DEFAULT ''`},
+		{"approvals", "chat_id", `ALTER TABLE approvals ADD COLUMN chat_id INTEGER NOT NULL DEFAULT 0`},
+		{"approvals", "tg_msg_id", `ALTER TABLE approvals ADD COLUMN tg_msg_id INTEGER NOT NULL DEFAULT 0`},
 		{"accounts", "daily_token_budget", `ALTER TABLE accounts ADD COLUMN daily_token_budget INTEGER DEFAULT 0`},
 		{"accounts", "auto_bio", `ALTER TABLE accounts ADD COLUMN auto_bio INTEGER DEFAULT 0`},
 		{"messages", "reply_to_id", `ALTER TABLE messages ADD COLUMN reply_to_id INTEGER NOT NULL DEFAULT 0`},

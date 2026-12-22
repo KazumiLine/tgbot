@@ -100,6 +100,13 @@ type Deps struct {
 	SpawnSubagent func(ctx context.Context, tc core.ToolContext, task, expected string, readOnly bool) (string, error)
 	// NotifyOperator sends a message to the operator's private chat.
 	NotifyOperator func(ctx context.Context, accountID, text string) error
+	// NotifyOperatorMessage is NotifyOperator that also returns the
+	// operator DM chat id and the sent Telegram message id.
+	NotifyOperatorMessage func(ctx context.Context, accountID, text string) (int64, int, error)
+	// SendOperatorQuestion delivers an ask_person question (optionally
+	// with inline option buttons tagged by approvalID) to the operator DM
+	// and returns (chatID, sent message id).
+	SendOperatorQuestion func(ctx context.Context, accountID, approvalID, text string, options []string) (int64, int, error)
 	// RequestApproval records a pending approval (sudo/memory) and notifies operator.
 	// The payload must contain a comparable pattern (for sudo: the
 	// command verbatim) so approval grants can match future calls.
@@ -741,7 +748,7 @@ func BuildToolsForQuery(d *Deps, tc core.ToolContext, query string) []tool.BaseT
 	}
 	loaded := visible
 	if len(visible) > threshold && !tc.ReadOnly {
-		loaded = narrowSpecs(d, query, visible, threshold)
+		loaded = narrowSpecs(d, tc, query, visible, threshold)
 	}
 	d.mu.Lock()
 	d.catalog = visible
@@ -765,7 +772,13 @@ func BuildToolsForQuery(d *Deps, tc core.ToolContext, query string) []tool.BaseT
 	return out
 }
 
-func narrowSpecs(d *Deps, query string, visible []Spec, threshold int) []Spec {
+// interactiveInitiator reports whether a run is a normal conversation
+// with a person (as opposed to an unattended background run).
+func interactiveInitiator(initiator string) bool {
+	return normalizeInitiator(initiator) == "person"
+}
+
+func narrowSpecs(d *Deps, tc core.ToolContext, query string, visible []Spec, threshold int) []Spec {
 	byName := make(map[string]Spec, len(visible))
 	for _, spec := range visible {
 		byName[spec.Name] = spec
@@ -782,6 +795,12 @@ func narrowSpecs(d *Deps, query string, visible []Spec, threshold int) []Spec {
 	// exceeds a very small threshold; the selected subset fills
 	// the remaining budget.
 	for _, name := range coreToolNames {
+		// ask_person is for unattended background runs only; in normal
+		// conversations it stays discoverable via search_tools but is
+		// not loaded by default.
+		if name == "ask_person" && interactiveInitiator(tc.Initiator) {
+			continue
+		}
 		add(name)
 	}
 	add("call_tool") // deferred execution for everything not loaded

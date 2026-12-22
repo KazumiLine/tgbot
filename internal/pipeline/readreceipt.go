@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -162,6 +163,10 @@ func (s *Service) OnButtonClick(msg core.IncomingMessage) {
 			return
 		}
 	}
+	if s.matchAskButton(msg) {
+		return
+	}
+	msg = stripAskButtonTag(msg)
 	s.maybeEventRoutines(msg)
 
 	key := fmt.Sprintf("%s:%d", msg.AccountID, msg.ChatID)
@@ -189,4 +194,16 @@ func (s *Service) OnButtonClick(msg core.IncomingMessage) {
 	q.timer = nil
 	q.mu.Unlock()
 	go s.flush(key, q, pol)
+}
+
+// stripAskButtonTag removes the internal ask_person tag from a button
+// press that was not consumed (approval already answered or expired).
+func stripAskButtonTag(msg core.IncomingMessage) core.IncomingMessage {
+	v := strings.TrimSpace(strings.TrimPrefix(msg.Text, "[按鈕選擇]"))
+	if strings.HasPrefix(msg.Text, "[按鈕選擇]") && strings.HasPrefix(v, AskPersonButtonPrefix) {
+		if _, option, ok := strings.Cut(strings.TrimPrefix(v, AskPersonButtonPrefix), ":"); ok {
+			msg.Text = "[按鈕選擇] " + option
+		}
+	}
+	return msg
 }

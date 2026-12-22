@@ -223,6 +223,11 @@ func (s *Service) OnMessage(msg core.IncomingMessage) {
 			return
 		}
 	}
+	// Natural reply to a pending ask_person question: resolve it right
+	// away (no debounce) and consume the message so no duplicate turn runs.
+	if s.matchAskReply(msg) {
+		return
+	}
 	// Event-triggered routines observe every accepted message.
 	s.maybeEventRoutines(msg)
 	s.enqueue(msg, pol)
@@ -640,6 +645,12 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	}
 	if deps.NotifyOperator == nil {
 		deps.NotifyOperator = s.NotifyOperator
+		if deps.NotifyOperatorMessage == nil {
+			deps.NotifyOperatorMessage = s.NotifyOperatorMessage
+		}
+		if deps.SendOperatorQuestion == nil {
+			deps.SendOperatorQuestion = s.SendOperatorQuestion
+		}
 	}
 
 	query := msg.Text
