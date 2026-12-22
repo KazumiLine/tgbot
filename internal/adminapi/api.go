@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"tgagent/internal/core"
+	"tgagent/internal/jobs"
 	"tgagent/internal/memory"
 	"tgagent/internal/scheduler"
 	"tgagent/internal/secrets"
@@ -60,6 +61,7 @@ type Server struct {
 	Scheduler *scheduler.Service
 	Memory    *memory.Service
 	Vault     *vault.Service
+	Jobs      *jobs.Hub
 	Static    http.Handler
 
 	mu        sync.Mutex
@@ -137,6 +139,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/audit", s.auth(s.audit))
 	mux.HandleFunc("GET /api/usage", s.auth(s.usage))
 	mux.HandleFunc("GET /api/logs", s.auth(s.logs))
+	mux.HandleFunc("GET /api/jobs", s.auth(s.listJobs))
+	mux.HandleFunc("GET /api/jobs/stream", s.auth(s.streamJobs))
+	mux.HandleFunc("GET /api/jobs/{id}", s.auth(s.getJob))
+	mux.HandleFunc("POST /api/jobs/{id}/cancel", s.auth(s.cancelJob))
 	// Memories: auto-learning saves them approved; the admin can review,
 	// edit, approve/reject or delete them here.
 	mux.HandleFunc("GET /api/memories", s.auth(s.listMemories))

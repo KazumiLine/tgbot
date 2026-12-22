@@ -70,8 +70,68 @@ func browserContext(dir string) (context.Context, error) {
 	if _, err := chromedp.Run(ctx, chromedp.Title()); err != nil {
 		return nil, err
 	}
+	// Restore last visited http(s) URL after restart (best-effort, non-fatal).
+	if lastURL := loadBrowserLastURL(dir); lastURL != "" {
+		rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		_ = chromedp.Do(rctx, chromedp.Navigate(lastURL))
+		cancel()
+	}
 	browserCtx, browserDir = ctx, dir
 	return ctx, nil
+}
+
+func effectiveBrowserDir(dir string) string {
+	if strings.TrimSpace(dir) == "" {
+		return filepath.Join(os.TempDir(), "tgagent-browser")
+	}
+	return dir
+}
+
+func isPersistableBrowserURL(raw string) bool {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return false
+	}
+	low := strings.ToLower(u)
+	if strings.HasPrefix(low, "http://") {
+		return len(strings.TrimSpace(u[len("http://"):])) > 0
+	}
+	if strings.HasPrefix(low, "https://") {
+		return len(strings.TrimSpace(u[len("https://"):])) > 0
+	}
+	return false
+}
+
+func browserLastURLPath(dir string) string {
+	return filepath.Join(effectiveBrowserDir(dir), "last_url.txt")
+}
+
+func saveBrowserLastURL(dir, rawURL string) {
+	if !isPersistableBrowserURL(rawURL) {
+		return
+	}
+	eff := effectiveBrowserDir(dir)
+	_ = os.MkdirAll(eff, 0o700)
+	_ = os.WriteFile(browserLastURLPath(eff), []byte(strings.TrimSpace(rawURL)+"\n"), 0o600)
+}
+
+func loadBrowserLastURL(dir string) string {
+	b, err := os.ReadFile(browserLastURLPath(dir))
+	if err != nil {
+		return ""
+	}
+	u := strings.TrimSpace(string(b))
+	if !isPersistableBrowserURL(u) {
+		return ""
+	}
+	return u
+}
+
+func recordCurrentBrowserURL(d *Deps) {
+	loc, err := browserGetTimeout(d, 5*time.Second, chromedp.Location())
+	if err == nil {
+		saveBrowserLastURL(d.BrowserDir, loc)
+	}
 }
 
 func browserDo(d *Deps, actions ...chromedp.Action[chromedp.Void]) error {
@@ -85,14 +145,28 @@ func browserDo(d *Deps, actions ...chromedp.Action[chromedp.Void]) error {
 }
 
 func browserGet[T any](d *Deps, action chromedp.Action[T]) (T, error) {
+	return browserGetTimeout(d, 60*time.Second, action)
+}
+
+func browserGetTimeout[T any](d *Deps, timeout time.Duration, action chromedp.Action[T]) (T, error) {
 	ctx, err := browserContext(d.BrowserDir)
 	if err != nil {
 		var zero T
 		return zero, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	return chromedp.Run(ctx, action)
+}
+
+func readBrowserBodyText(d *Deps) (string, error) {
+	const script = "(function(){ if (document.body && typeof document.body.innerText === 'string') return document.body.innerText; if (document.documentElement && typeof document.documentElement.innerText === 'string') return document.documentElement.innerText; return ''; })()"
+	text, err := browserGetTimeout(d, 15*time.Second, chromedp.Evaluate[string](script))
+	if err == nil {
+		return text, nil
+	}
+	// Fallback to textContent if innerText eval fails.
+	return browserGetTimeout(d, 10*time.Second, chromedp.Evaluate[string]("(document.body && document.body.textContent) || ''"))
 }
 
 func browserSpecs() []Spec {
@@ -100,14 +174,21 @@ func browserSpecs() []Spec {
 		{Name: "browser_navigate", Category: CatBrowser, Desc: "Open a URL in the persistent browser and return page title+text",
 			Schema: objSchema(`"url":`+strProp("URL"), "url"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
-				if err := d.checkFileURL(argStr(args, "url")); err != nil {
+				target := argStr(args, "url")
+				if err := d.checkFileURL(target); err != nil {
 					return "", err
 				}
-				if err := browserDo(d, chromedp.Navigate(argStr(args, "url"))); err != nil {
+				if err := browserDo(d, chromedp.Navigate(target)); err != nil {
 					return "", err
 				}
-				title, _ := browserGet(d, chromedp.Title())
-				text, err := browserGet(d, chromedp.Text(chromedp.CSS("body")))
+				loc, _ := browserGetTimeout(d, 10*time.Second, chromedp.Location())
+				if isPersistableBrowserURL(loc) {
+					saveBrowserLastURL(d.BrowserDir, loc)
+				} else {
+					saveBrowserLastURL(d.BrowserDir, target)
+				}
+				title, _ := browserGetTimeout(d, 10*time.Second, chromedp.Title())
+				text, err := readBrowserBodyText(d)
 				if err != nil {
 					return "", err
 				}
@@ -119,26 +200,42 @@ func browserSpecs() []Spec {
 		{Name: "browser_read", Category: CatBrowser, Desc: "Read current browser page text",
 			Schema: objSchema(``),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
-				title, _ := browserGet(d, chromedp.Title())
-				loc, _ := browserGet(d, chromedp.Location())
-				text, err := browserGet(d, chromedp.Text(chromedp.CSS("body")))
+				loc, err := browserGetTimeout(d, 10*time.Second, chromedp.Location())
+				if err != nil {
+					return "", err
+				}
+				trimmedLoc := strings.TrimSpace(loc)
+				if trimmedLoc == "" || strings.EqualFold(trimmedLoc, "about:blank") {
+					return "about:blank\n(Browser is currently on a blank page; call browser_navigate with a URL first.)", nil
+				}
+				saveBrowserLastURL(d.BrowserDir, trimmedLoc)
+				title, _ := browserGetTimeout(d, 10*time.Second, chromedp.Title())
+				text, err := readBrowserBodyText(d)
 				if err != nil {
 					return "", err
 				}
 				if len(text) > 10000 {
 					text = text[:10000]
 				}
-				return loc + "\n" + title + "\n" + text, nil
+				return trimmedLoc + "\n" + title + "\n" + text, nil
 			}},
 		{Name: "browser_click", Category: CatBrowser, Desc: "Click an element by CSS selector",
 			Schema: objSchema(`"selector":`+strProp("CSS selector"), "selector"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
-				return "clicked", browserDo(d, chromedp.Click(chromedp.CSS(argStr(args, "selector"))))
+				if err := browserDo(d, chromedp.Click(chromedp.CSS(argStr(args, "selector")))); err != nil {
+					return "", err
+				}
+				recordCurrentBrowserURL(d)
+				return "clicked", nil
 			}},
 		{Name: "browser_type", Category: CatBrowser, Desc: "Type text into an element by CSS selector",
 			Schema: objSchema(`"selector":`+strProp("CSS selector")+`,"text":`+strProp("text"), "selector", "text"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
-				return "typed", browserDo(d, chromedp.SendKeys(chromedp.CSS(argStr(args, "selector")), argStr(args, "text")))
+				if err := browserDo(d, chromedp.SendKeys(chromedp.CSS(argStr(args, "selector")), argStr(args, "text"))); err != nil {
+					return "", err
+				}
+				recordCurrentBrowserURL(d)
+				return "typed", nil
 			}},
 		{Name: "browser_eval", Category: CatBrowser, Desc: "Evaluate JavaScript in the page, return JSON result",
 			Schema: objSchema(`"script":`+strProp("JavaScript expression"), "script"),
@@ -150,6 +247,7 @@ func browserSpecs() []Spec {
 				if err != nil {
 					return "", err
 				}
+				recordCurrentBrowserURL(d)
 				return jsonOut(res)
 			}},
 		{Name: "browser_screenshot", Category: CatBrowser,
@@ -157,6 +255,9 @@ func browserSpecs() []Spec {
 			Schema: objSchema(``),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
 				path, _, err := captureBrowserScreenshot(d)
+				if err == nil {
+					recordCurrentBrowserURL(d)
+				}
 				return path, err
 			},
 			RunMulti: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (*schema.ToolResult, error) {
@@ -164,6 +265,7 @@ func browserSpecs() []Spec {
 				if err != nil {
 					return nil, err
 				}
+				recordCurrentBrowserURL(d)
 				return imageToolResult("Screenshot saved to "+path, buf, "image/png"), nil
 			}},
 		{Name: "view_image", Category: CatHost, ConcurrentSafe: true,

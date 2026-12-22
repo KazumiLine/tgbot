@@ -22,6 +22,7 @@ import (
 	"tgagent/internal/config"
 	"tgagent/internal/core"
 	"tgagent/internal/inlinebot"
+	"tgagent/internal/jobs"
 	"tgagent/internal/memory"
 	"tgagent/internal/pipeline"
 	"tgagent/internal/scheduler"
@@ -250,7 +251,11 @@ func run() error {
 	// EventSink: run lifecycle events land in app_logs.
 	runner.Sink = eventSink{st: st}
 
-	pipe := &pipeline.Service{Store: st, Secrets: sec, Memory: mem, Runner: runner, Scheduler: sched}
+	jobHub := jobs.New(st)
+	if n, err := jobHub.RecoverStale(); err == nil && n > 0 {
+		log.Printf("recovered %d stale running jobs from previous process", n)
+	}
+	pipe := &pipeline.Service{Store: st, Secrets: sec, Memory: mem, Runner: runner, Scheduler: sched, Jobs: jobHub}
 
 	saveSession := func(accountID string, session []byte) error {
 		enc, err := sec.EncryptBytes(session)
@@ -375,7 +380,7 @@ func run() error {
 	api := &adminapi.Server{
 		Store: st, Secrets: sec, DataDir: cfg.DataDir,
 		AdminUser: cfg.AdminUser, AdminPass: cfg.AdminPass,
-		TG: tgAdapter{m: tgMgr}, Wallet: walletSvc, Scheduler: sched, Memory: mem, Vault: vaultSvc,
+		TG: tgAdapter{m: tgMgr}, Wallet: walletSvc, Scheduler: sched, Memory: mem, Vault: vaultSvc, Jobs: jobHub,
 		Static: static,
 		OnSettingsChanged: inlineSvc.Reload,
 		HelperBotUsername: inlineSvc.BotUsername,

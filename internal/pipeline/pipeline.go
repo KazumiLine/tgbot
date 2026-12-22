@@ -8,14 +8,17 @@ package pipeline
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tgagent/internal/agent"
 	"tgagent/internal/core"
+	"tgagent/internal/jobs"
 	"tgagent/internal/memory"
 	"tgagent/internal/scheduler"
 	"tgagent/internal/secrets"
@@ -50,6 +53,7 @@ type Service struct {
 	Memory    *memory.Service
 	Runner    RunnerIface
 	Scheduler *scheduler.Service
+	Jobs      *jobs.Hub
 
 	BridgeFor func(accountID string) (core.Bridge, bool)
 	// Wallet/payment approval callbacks (wired in main).
@@ -550,6 +554,7 @@ type runOptions struct {
 	// can be injected.
 	batch         []core.IncomingMessage
 	drainSteering func() []agent.SteeringMessage
+	triggerSource string
 }
 
 // toolRegistry adapts tools.BuildToolsForQuery to agent.ToolRegistry.
@@ -662,6 +667,81 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	s.setActive(acct.ID, activeRun{ChatID: msg.ChatID, Initiator: initiator, RunID: runID})
 	defer s.clearActive(acct.ID, runID)
 
+	// Live Job & per-loop tracking (Muse-style observability + admin cancel).
+	parentCtx := ctx
+	var currentIter atomic.Int32
+	jobFinalized := false
+	jobStatus := "done"
+	jobReply := ""
+	jobErrText := ""
+	if s.Jobs != nil {
+		trigger := opts.triggerSource
+		if trigger == "" {
+			switch initiator {
+			case "routine":
+				trigger = "cron"
+			case "heartbeat", "proactive", "handoff", "subagent":
+				trigger = initiator
+			default:
+				if strings.HasPrefix(opts.overridePrompt, "[密鑰表單") || strings.Contains(query, "密鑰表單") {
+					trigger = "secret_callback"
+				} else if msg.ChatType == "private" {
+					trigger = "telegram_dm"
+				} else if msg.ChatType != "" {
+					trigger = "telegram_group"
+				} else {
+					trigger = initiator
+				}
+			}
+		}
+		chatTitle := strings.TrimSpace(msg.ChatTitle)
+		if chatTitle == "" {
+			chatTitle = strings.TrimSpace(msg.SenderName)
+		}
+		ctx, _ = s.Jobs.StartJob(ctx, store.AgentJob{
+			ID:            runID,
+			AccountID:     acct.ID,
+			ChatID:        msg.ChatID,
+			ChatTitle:     chatTitle,
+			TriggerSource: trigger,
+			UserPrompt:    query,
+		})
+		defer func() {
+			if !jobFinalized {
+				s.Jobs.FinishJob(runID, jobStatus, jobReply, jobErrText)
+			}
+		}()
+		deps.OnToolStart = func(rID, toolName, argsJSON string) {
+			if rID != runID {
+				return
+			}
+			iter := int(currentIter.Load())
+			s.Jobs.RecordStep(runID, iter, "tool_start", toolName, argsJSON, 0, false)
+			if toolName == "request_secret_input" || toolName == "ask_person" {
+				s.Jobs.SetStatus(runID, "waiting_input", "等待使用者回覆："+toolName)
+			}
+		}
+		deps.OnToolEnd = func(rID, toolName, argsJSON, result string, toolErr error, durMS int64) {
+			if rID != runID {
+				return
+			}
+			iter := int(currentIter.Load())
+			summary := result
+			isErr := toolErr != nil
+			if toolErr != nil {
+				if summary != "" {
+					summary = "ERROR: " + toolErr.Error() + " | " + summary
+				} else {
+					summary = "ERROR: " + toolErr.Error()
+				}
+			}
+			s.Jobs.RecordStep(runID, iter, "tool_end", toolName, summary, durMS, isErr)
+			if toolName == "request_secret_input" || toolName == "ask_person" {
+				s.Jobs.SetStatus(runID, "running", "")
+			}
+		}
+	}
+
 	// Interactive chats get short progress lines the model writes
 	// alongside tool calls; unattended / handoff runs never do.
 	var progress *progressForwarder
@@ -686,9 +766,41 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	if progress != nil {
 		hooks.OnProgressText = progress.onText
 	}
+	if s.Jobs != nil {
+		hooks.OnModelStart = func(_ context.Context, iter int, msgCount int) {
+			currentIter.Store(int32(iter))
+			s.Jobs.RecordStep(runID, iter, "model_start", "",
+				fmt.Sprintf("第 %d 輪模型推理開始（messages=%d）", iter, msgCount), 0, false)
+		}
+		hooks.OnModelEnd = func(_ context.Context, iter int, durMS int64, content string, toolCalls []string, pt, ct int) {
+			var parts []string
+			if len(toolCalls) > 0 {
+				parts = append(parts, "呼叫工具: "+strings.Join(toolCalls, ", "))
+			} else {
+				parts = append(parts, "產生最終回覆")
+			}
+			if pt > 0 || ct > 0 {
+				parts = append(parts, fmt.Sprintf("tokens=%d/%d", pt, ct))
+			}
+			s.Jobs.RecordStep(runID, iter, "model_end", "", strings.Join(parts, " · "), durMS, false)
+			if strings.TrimSpace(content) != "" && len(toolCalls) > 0 {
+				s.Jobs.RecordStep(runID, iter, "assistant_text", "", content, 0, false)
+			}
+		}
+	}
 	runCtx := agent.WithRunHooks(ctx, hooks)
 	res, err := s.Runner.Run(runCtx, acct.ID, *profile, instruction, history, toolList, agent.DefaultMaxIterations)
 	if err != nil {
+		if s.Jobs != nil {
+			if (ctx.Err() == context.Canceled && parentCtx.Err() == nil) || errors.Is(err, context.Canceled) {
+				jobStatus = "canceled"
+				jobErrText = "已中止"
+			} else {
+				jobStatus = "failed"
+				jobErrText = err.Error()
+			}
+			s.Jobs.RecordStep(runID, int(currentIter.Load()), "error", "", err.Error(), 0, true)
+		}
 		// LLM/provider/runtime failures (e.g. HTTP 402) are recorded in
 		// app_logs for the admin Logs page and never sent to Telegram.
 		s.Store.LogChat("error", acct.ID, msg.ChatID,
@@ -727,6 +839,8 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		}
 	}
 
+	jobStatus = "done"
+	jobReply = text
 	if text == "" || text == "HEARTBEAT_OK" {
 		return text, nil
 	}

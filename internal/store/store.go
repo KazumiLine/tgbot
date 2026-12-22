@@ -133,6 +133,35 @@ CREATE TABLE IF NOT EXISTS inline_button_callbacks(
  label TEXT NOT NULL DEFAULT '', value TEXT NOT NULL DEFAULT '',
  clicked_by INTEGER NOT NULL DEFAULT 0, clicked_at TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
  message_id INTEGER NOT NULL DEFAULT 0, batch TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS agent_jobs(
+ id TEXT PRIMARY KEY,
+ account_id TEXT NOT NULL,
+ chat_id INTEGER NOT NULL DEFAULT 0,
+ chat_title TEXT NOT NULL DEFAULT '',
+ trigger_source TEXT NOT NULL DEFAULT '',
+ user_prompt TEXT NOT NULL DEFAULT '',
+ status TEXT NOT NULL DEFAULT 'running',
+ iteration_count INTEGER NOT NULL DEFAULT 0,
+ tool_call_count INTEGER NOT NULL DEFAULT 0,
+ final_reply TEXT NOT NULL DEFAULT '',
+ error_text TEXT NOT NULL DEFAULT '',
+ started_at TEXT NOT NULL,
+ updated_at TEXT NOT NULL,
+ finished_at TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS idx_agent_jobs_started ON agent_jobs(started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_agent_jobs_status ON agent_jobs(status, started_at DESC);
+CREATE TABLE IF NOT EXISTS agent_job_steps(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ job_id TEXT NOT NULL,
+ seq INTEGER NOT NULL,
+ iteration INTEGER NOT NULL DEFAULT 0,
+ kind TEXT NOT NULL,
+ tool_name TEXT NOT NULL DEFAULT '',
+ summary TEXT NOT NULL DEFAULT '',
+ duration_ms INTEGER NOT NULL DEFAULT 0,
+ is_error INTEGER NOT NULL DEFAULT 0,
+ created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_agent_job_steps_job_seq ON agent_job_steps(job_id, seq);
 `
 
 func (s *Store) migrate() error {

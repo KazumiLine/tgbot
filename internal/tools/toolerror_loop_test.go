@@ -187,8 +187,24 @@ func TestToolErrorConversionAndCancellation(t *testing.T) {
 	if _, err := bash.InvokableRun(cctx, `{"command":"sleep 5"}`); err == nil {
 		t.Fatal("cancelled context should still return an error")
 	}
-	if !toolErrorAbortsRun(context.Background(), fmt.Errorf("wrap: %w", context.DeadlineExceeded)) {
-		t.Fatal("deadline sentinel should abort")
+	// Tool's own internal timeout/cancel while parent ctx is alive must NOT abort the whole run.
+	if toolErrorAbortsRun(context.Background(), fmt.Errorf("wrap: %w", context.DeadlineExceeded)) {
+		t.Fatal("tool-internal deadline exceeded must not abort run when parent ctx is alive")
+	}
+	if toolErrorAbortsRun(context.Background(), fmt.Errorf("wrap: %w", context.Canceled)) {
+		t.Fatal("tool-internal cancel must not abort run when parent ctx is alive")
+	}
+	if out, err := toolResultForModel(context.Background(), "", context.DeadlineExceeded); err != nil || !strings.Contains(out, "context deadline exceeded") {
+		t.Fatalf("toolResultForModel on internal timeout: out=%q err=%v", out, err)
+	}
+	if res, err := toolMultiResultForModel(context.Background(), nil, context.DeadlineExceeded); err != nil || res == nil || !strings.Contains(summarizeToolResult(res), "context deadline exceeded") {
+		t.Fatalf("toolMultiResultForModel on internal timeout: res=%v err=%v", res, err)
+	}
+	// Parent context deadline exceeded MUST abort the run.
+	dctx, dcancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer dcancel()
+	if !toolErrorAbortsRun(dctx, context.DeadlineExceeded) {
+		t.Fatal("parent deadline exceeded must abort run")
 	}
 	if toolErrorAbortsRun(context.Background(), errors.New("exit status 1")) {
 		t.Fatal("plain tool error must not abort")

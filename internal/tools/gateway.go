@@ -9,7 +9,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -94,6 +93,9 @@ type Deps struct {
 	// HandoffDepth is the current delegation depth (0 = top-level
 	// run). message_bot is refused at depth >= 3; the pipeline
 	// sets depth+1 for the delegated run.
+	// OnToolStart / OnToolEnd are optional per-run lifecycle hooks for live job observability.
+	OnToolStart func(runID, toolName, argsJSON string)
+	OnToolEnd   func(runID, toolName, argsJSON, result string, err error, durationMS int64)
 	HandoffDepth int
 	// SpawnSubagent launches a non-blocking background subagent for this
 	// account/chat (pipeline injects). Nil = unavailable.
@@ -434,7 +436,11 @@ func truncatePreview(s string, max int) string {
 }
 
 func toolErrorAbortsRun(ctx context.Context, err error) bool {
-	return ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+	// Only abort the whole agent run when the parent run context itself
+	// was canceled or hit its deadline. A single tool's internal timeout
+	// (context.DeadlineExceeded / context.Canceled while ctx.Err() == nil)
+	// must be returned to the model as a normal tool error so it can adapt.
+	return ctx != nil && ctx.Err() != nil
 }
 
 func toolMultiResultForModel(ctx context.Context, res *schema.ToolResult, err error) (*schema.ToolResult, error) {
@@ -508,7 +514,14 @@ func ExecuteMulti(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, 
 	if d.Store != nil {
 		intentID = d.Store.AuditIntent(tc.AccountID, initiator, spec.Name, string(args))
 	}
+	if d.OnToolStart != nil {
+		d.OnToolStart(tc.RunID, spec.Name, string(args))
+	}
+	startedAt := time.Now()
 	res, err := executeMultiInner(ctx, d, tc, spec, args)
+	if d.OnToolEnd != nil {
+		d.OnToolEnd(tc.RunID, spec.Name, string(args), summarizeToolResult(res), err, time.Since(startedAt).Milliseconds())
+	}
 	if d.Store != nil {
 		errText := ""
 		if err != nil {
@@ -605,7 +618,14 @@ func Execute(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, args 
 	if d.Store != nil {
 		intentID = d.Store.AuditIntent(tc.AccountID, initiator, spec.Name, string(args))
 	}
+	if d.OnToolStart != nil {
+		d.OnToolStart(tc.RunID, spec.Name, string(args))
+	}
+	startedAt := time.Now()
 	out, err := executeInner(ctx, d, tc, spec, args)
+	if d.OnToolEnd != nil {
+		d.OnToolEnd(tc.RunID, spec.Name, string(args), out, err, time.Since(startedAt).Milliseconds())
+	}
 	if d.Store != nil {
 		errText := ""
 		if err != nil {
