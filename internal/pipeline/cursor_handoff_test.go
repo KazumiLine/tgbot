@@ -126,6 +126,9 @@ func TestCursorFailureAfterRunErrorIsSent(t *testing.T) {
 	acct, _ := env.svc.LoadAccount("a1")
 	msg := operatorMsg("再一次 給cursor修改")
 	msg.MsgID = 9
+	env.runner.genFunc = func(system, user string) (string, error) {
+		return "", errors.New("utility down")
+	}
 	env.svc.sendCursorOutcomeAfterFailure(acct, msg, tools.CursorOutcome{Reply: "Cursor 已完成的總結", Err: "cursor exit: signal: killed"})
 	j := env.bridge.joined()
 	if !strings.Contains(j, "Cursor 沒跑完") || strings.Contains(j, "Cursor 已完成的總結") {
