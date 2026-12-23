@@ -116,6 +116,10 @@ type Deps struct {
 	// MemoryGrant reports whether an approval grant auto-approves a
 	// memory proposal of this scope (pipeline.CheckGrant wiring).
 	MemoryGrant func(accountID string, chatID int64, scope string) bool
+	// NotifyMemoryReview sends the 記憶待審 notice (with approve/deny
+	// buttons when the helper bot is available) to the operator DM.
+	// Nil = fall back to the plain-text NotifyOperator notice.
+	NotifyMemoryReview func(ctx context.Context, accountID, id, scope, content string) error
 
 	cursorOutMu sync.Mutex
 	cursorOut   map[string]CursorOutcome // per RunID, see cursor_handoff.go

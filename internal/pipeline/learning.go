@@ -42,10 +42,12 @@ func parseLearningProposal(out string) (*learningProposal, error) {
 
 // learnFromRun is the post-run auto-learning step (OpenBot personal
 // edition style): the utility model extracts 0-2 long-term memories and
-// at most one skill, which are auto-approved / enabled immediately.
-// Nothing is ever sent to Telegram: each learned item is recorded as an
-// info line in app_logs, and the operator reviews, edits or deletes it
-// in the Web Admin UI. Only triggered from operator conversations to
+// at most one skill. Skills are enabled immediately. Memories are saved
+// as pending (unless a memory grant covers the scope) and the operator
+// gets a 記憶待審 notice with approve/deny buttons in Telegram. Each
+// learned item is also recorded as an info line in app_logs, and the
+// operator can review, edit or delete it in the Web Admin UI.
+// Only triggered from operator conversations to
 // avoid noise; gated by the learning_enabled setting. Runs async after
 // the reply is sent.
 func (s *Service) learnFromRun(ctx context.Context, acct *Account, msg core.IncomingMessage, reply string) {
@@ -82,13 +84,31 @@ func (s *Service) learnFromRun(ctx context.Context, acct *Account, msg core.Inco
 			continue
 		}
 		count++
-		lt, err := s.Memory.AddApproved(acct.ID, scope, msg.ChatID, content, source)
+		// Learned memories are saved as pending and sent to the operator
+		// for review (記憶待審 with buttons); nothing is remembered until
+		// the operator approves. An existing chat/always memory grant for
+		// this scope (the operator chose 本對話/永遠自動核准 before) still
+		// auto-approves, same as memory_propose.
+		lt, err := s.Memory.Propose(acct.ID, scope, msg.ChatID, content, source)
 		if err != nil {
 			s.Store.Log("warn", "auto-learn memory save failed: "+err.Error())
 			continue
 		}
+		if s.CheckGrant(acct.ID, msg.ChatID, "memory", MemoryPattern(scope)) {
+			if err := s.Memory.SetStatus(lt.ID, "approved"); err != nil {
+				s.Store.Log("warn", "auto-learn memory grant approve failed: "+err.Error())
+				continue
+			}
+			s.GrantHitAudit(acct.ID, "learning", "memory", MemoryPattern(scope), "memory "+lt.ID)
+			s.Store.LogChat("info", acct.ID, msg.ChatID,
+				fmt.Sprintf("auto-learn: memory approved by grant id=%s scope=%s: %s", lt.ID, scope, content))
+			continue
+		}
 		s.Store.LogChat("info", acct.ID, msg.ChatID,
-			fmt.Sprintf("auto-learn: memory auto-approved id=%s scope=%s: %s", lt.ID, scope, content))
+			fmt.Sprintf("auto-learn: memory pending review id=%s scope=%s: %s", lt.ID, scope, content))
+		if err := s.NotifyMemoryReview(ctx, acct.ID, lt.ID, scope, content); err != nil {
+			s.Store.LogChat("warn", acct.ID, msg.ChatID, "auto-learn: memory review notice failed: "+err.Error())
+		}
 	}
 	// Skill: written enabled=1 (active immediately).
 	for _, sk := range prop.Skills[:min(1, len(prop.Skills))] {

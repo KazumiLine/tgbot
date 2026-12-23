@@ -775,6 +775,9 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 			deps.SendOperatorQuestion = s.SendOperatorQuestion
 		}
 	}
+	if deps.NotifyMemoryReview == nil {
+		deps.NotifyMemoryReview = s.NotifyMemoryReview
+	}
 
 	toolList := toolRegistry{deps: deps, tc: tc}.ToolsForQuery(query)
 

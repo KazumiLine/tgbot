@@ -447,7 +447,7 @@ func TestLearningProposals(t *testing.T) {
 	acct, _ := env.svc.LoadAccount("a1")
 	env.svc.learnFromRun(context.Background(), acct, operatorMsg("以後週一開會"), "好")
 	list, _ := env.svc.Memory.List("a1")
-	if len(list) != 1 || list[0].Status != "approved" ||
+	if len(list) != 1 || list[0].Status != "pending" ||
 		!strings.HasPrefix(list[0].Source, "learning:operator:") {
 		t.Fatalf("memories=%+v", list)
 	}
@@ -459,9 +459,10 @@ func TestLearningProposals(t *testing.T) {
 		t.Fatalf("skill id=%q enabled=%d err=%v", skillID, enabled, err)
 	}
 	_ = skillID
-	// Auto-learning never messages Telegram.
-	if env.bridge.joined() != "" {
-		t.Fatalf("auto-learn sent to Telegram: %q", env.bridge.joined())
+	// Learned memories are pending and the operator gets a 記憶待審 notice
+	// (plain text here: no helper bot in this env).
+	if got := env.bridge.joined(); got != MemoryReviewNotice(list[0].ID, "private", "操作者每週一開會") {
+		t.Fatalf("auto-learn review notice = %q", got)
 	}
 	var logs int
 	_ = env.st.DB().QueryRow(`SELECT COUNT(*) FROM app_logs WHERE level='info' AND message LIKE 'auto-learn:%'`).Scan(&logs)

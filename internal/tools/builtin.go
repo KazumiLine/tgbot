@@ -368,7 +368,9 @@ func memorySpecs() []Spec {
 					_ = d.Memory.SetStatus(lt.ID, "approved")
 					return "approved by grant id=" + lt.ID, nil
 				}
-				if d.NotifyOperator != nil {
+				if d.NotifyMemoryReview != nil {
+					_ = d.NotifyMemoryReview(ctx, tc.AccountID, lt.ID, scope, lt.Content)
+				} else if d.NotifyOperator != nil {
 					_ = d.NotifyOperator(ctx, tc.AccountID,
 						fmt.Sprintf("記憶待審 id=%s scope=%s\n%s\n回覆 approve %s [once|chat|always] 或 deny %s", lt.ID, scope, lt.Content, lt.ID, lt.ID))
 				}
