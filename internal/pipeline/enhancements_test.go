@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"sync"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,15 +15,27 @@ import (
 	"tgagent/internal/store"
 )
 
+// spyBridge records sends. Sends can come from background queue goroutines
+// (debounce timers), so recorded fields are guarded by mu; tests read them
+// through replyTos().
 type spyBridge struct {
+	mu          sync.Mutex
 	sentReplyTo []int
 	history     []core.HistoryMessage
 	nextID      int
 }
 
+func (b *spyBridge) replyTos() []int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]int(nil), b.sentReplyTo...)
+}
+
 func (b *spyBridge) AccountID() string { return "a1" }
 func (b *spyBridge) Connected() bool   { return true }
 func (b *spyBridge) SendText(ctx context.Context, chatID int64, text string, replyTo int) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	b.sentReplyTo = append(b.sentReplyTo, replyTo)
 	b.nextID++
 	return 500 + b.nextID, nil
@@ -35,6 +48,8 @@ func (b *spyBridge) SendPhoto(context.Context, int64, string, string) error     
 func (b *spyBridge) SendDocument(context.Context, int64, string, string) error       { return nil }
 func (b *spyBridge) Dialogs(context.Context, int) ([]core.Dialog, error)             { return nil, nil }
 func (b *spyBridge) History(context.Context, int64, int) ([]core.HistoryMessage, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	return b.history, nil
 }
 func (b *spyBridge) Search(context.Context, int64, string, int) ([]core.HistoryMessage, error) {
@@ -105,8 +120,8 @@ func TestDirectMentionAndReplyToBotBypassesJudgeAndSetsReplyTo(t *testing.T) {
 	if rn.runCalls != 1 {
 		t.Fatalf("expected 1 agent run, got %d", rn.runCalls)
 	}
-	if len(br.sentReplyTo) != 1 || br.sentReplyTo[0] != 101 {
-		t.Fatalf("sentReplyTo = %v, want [101]", br.sentReplyTo)
+	if rt := br.replyTos(); len(rt) != 1 || rt[0] != 101 {
+		t.Fatalf("sentReplyTo = %v, want [101]", rt)
 	}
 
 	// 2. Reply to bot's own sent message (501) -> also bypasses judge
