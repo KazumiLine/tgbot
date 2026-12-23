@@ -290,10 +290,13 @@ func formatStepProgress(stepIdx, totalPlanned int, step string) string {
 	return fmt.Sprintf("進行中：%s", s)
 }
 
-func (r *Runner) callPlanModel(ctx context.Context, accountID string, p Profile, m model.ToolCallingChatModel, msgs []*Message) (string, Usage, error) {
-	out, err := m.Generate(ctx, msgs)
+// callPlanModel makes one plain model call. Besides the text it returns
+// the raw reply, so callers can see tool calls the model made instead of
+// answering with text (those tool calls are never executed).
+func (r *Runner) callPlanModel(ctx context.Context, accountID string, p Profile, m model.ToolCallingChatModel, msgs []*Message, opts ...model.Option) (string, *Message, Usage, error) {
+	out, err := m.Generate(ctx, msgs, opts...)
 	if err != nil {
-		return "", Usage{}, err
+		return "", nil, Usage{}, err
 	}
 	var u Usage
 	if out != nil && out.ResponseMeta != nil && out.ResponseMeta.Usage != nil {
@@ -308,10 +311,54 @@ func (r *Runner) callPlanModel(ctx context.Context, accountID string, p Profile,
 		r.OnUsage(accountID, p, u)
 	}
 	if out == nil {
-		return "", u, nil
+		return "", nil, u, nil
 	}
-	return out.Content, u, nil
+	return out.Content, out, u, nil
 }
+
+// planToolInfos collects the tool definitions of the plan-step tools (the
+// same set the step ReAct loops bind), skipping nil tools and submit_plan.
+func planToolInfos(ctx context.Context, tools []Tool) []*schema.ToolInfo {
+	var infos []*schema.ToolInfo
+	for _, t := range tools {
+		if t == nil {
+			continue
+		}
+		info, err := t.Info(ctx)
+		if err != nil || info == nil || info.Name == submitPlanToolName {
+			continue
+		}
+		infos = append(infos, info)
+	}
+	return infos
+}
+
+// planToolOption passes the plan-step tool definitions the same way the
+// ReAct agent does (the per-request model.WithTools option), so the
+// request body matches the plan steps exactly, including the default
+// (absent) tool_choice. Binding via ToolCallingChatModel.WithTools would
+// instead send tool_choice "auto". tool_choice "none" is never used: the
+// paid provider dropped the tool definitions from the prompt for it.
+func planToolOption(infos []*schema.ToolInfo) []model.Option {
+	if len(infos) == 0 {
+		return nil
+	}
+	return []model.Option{model.WithTools(infos)}
+}
+
+func replyToolCalls(m *Message) int {
+	if m == nil {
+		return 0
+	}
+	return len(m.ToolCalls)
+}
+
+const (
+	replanTextOnlyRetry = "你剛剛呼叫了工具，或沒有輸出可用的 JSON。這裡不要呼叫任何工具，" +
+		`請只輸出一段嚴格 JSON，例如 {"action":"continue","reason":"簡短原因","steps":[],"progress":""}。`
+	synthTextOnlyRetry = "你剛剛呼叫了工具，或沒有輸出回覆文字。這裡不要呼叫任何工具，" +
+		"請直接用一兩句文字回覆對方。"
+)
 
 func (r *Runner) runSingleReAct(ctx context.Context, accountID string, p Profile, instruction string,
 	history []*Message, tools []Tool, maxIterations int) (*Result, error) {
@@ -500,6 +547,11 @@ func (r *Runner) runPlanExecute(ctx context.Context, accountID string, p Profile
 		emitProgress(plan.Ack)
 	}
 
+	// Replanner and synthesis send the same tool definitions as the
+	// plan steps so their prompt prefix matches and the cache is reused.
+	stepToolInfos := planToolInfos(ctx, tools)
+	replanOpts := planToolOption(stepToolInfos)
+
 	// Mute sub-step OnProgressText so intermediate ReAct narration does not
 	// collide with plan-level progress edits.
 	stepCtx := ctx
@@ -595,10 +647,8 @@ func (r *Runner) runPlanExecute(ctx context.Context, accountID string, p Profile
 		// replanner instructions move to the tail message.
 		rpMsgs := planPrefix(instruction, history, carried)
 		rpMsgs = append(rpMsgs, UserMessage(replannerSystemPrompt+"\n\n"+replanUser))
-		rpRaw, rpu, rperr := r.callPlanModel(ctx, accountID, planProfile, planModel, rpMsgs)
-		totalUsage.Prompt += rpu.Prompt
-		totalUsage.Completion += rpu.Completion
-		totalUsage.Cached += rpu.Cached
+		rpRaw, rpOut, rpu, rperr := r.callPlanModel(ctx, accountID, planProfile, planModel, rpMsgs, replanOpts...)
+		addUsage(rpu)
 		if rperr != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -610,6 +660,23 @@ func (r *Runner) runPlanExecute(ctx context.Context, accountID string, p Profile
 			continue
 		}
 		rp, rjerr := parseReplanResponse(rpRaw)
+		if rjerr != nil && (replyToolCalls(rpOut) > 0 || strings.TrimSpace(rpRaw) == "") && ctx.Err() == nil {
+			// The replanner answered with tool calls (or nothing) instead
+			// of JSON. Retry once asking for JSON text only; the tool
+			// calls are not executed. If the retry is still unusable,
+			// the parse error below falls back to continuing the plan.
+			emitPlan("plan_replan_retry", fmt.Sprintf("tool_calls=%d empty=%t", replyToolCalls(rpOut), strings.TrimSpace(rpRaw) == ""))
+			retryMsgs := append(append([]*Message{}, rpMsgs...), UserMessage(replanTextOnlyRetry))
+			raw2, _, u2, err2 := r.callPlanModel(ctx, accountID, planProfile, planModel, retryMsgs, replanOpts...)
+			addUsage(u2)
+			if err2 != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if err2 == nil {
+				rpRaw = raw2
+				rp, rjerr = parseReplanResponse(rpRaw)
+			}
+		}
 		if rjerr != nil {
 			emitPlan("plan_replan_err", "parse_err")
 			if stepProblem && len(remaining) == 0 {
@@ -663,10 +730,21 @@ func (r *Runner) runPlanExecute(ctx context.Context, accountID string, p Profile
 			formatExecutedSteps(executed)+
 			"\n請根據以上實際結果直接回覆對方，嚴格遵守系統指令的回覆風格（像群組真人聊天，一兩句講完結論，不列檔名、函式、PID、測試結果或長篇報告；若有步驟失敗或被阻擋，簡短說明卡在哪裡）。不要呼叫工具。\n</plan-results>"))
 
-	finalText, su, serr := r.callPlanModel(ctx, accountID, synthProfile, synthModel, synthMsgs)
-	totalUsage.Prompt += su.Prompt
-	totalUsage.Completion += su.Completion
-	totalUsage.Cached += su.Cached
+	synthOpts := planToolOption(stepToolInfos)
+	finalText, synthOut, su, serr := r.callPlanModel(ctx, accountID, synthProfile, synthModel, synthMsgs, synthOpts...)
+	addUsage(su)
+	if serr == nil && strings.TrimSpace(finalText) == "" && ctx.Err() == nil {
+		// Tool calls instead of text (or an empty reply): retry once
+		// asking for text only. Tool calls are not executed. If still
+		// empty, fall back to the last step result below.
+		emitPlan("plan_synth_retry", fmt.Sprintf("tool_calls=%d", replyToolCalls(synthOut)))
+		retryMsgs := append(append([]*Message{}, synthMsgs...), UserMessage(synthTextOnlyRetry))
+		text2, _, u2, err2 := r.callPlanModel(ctx, accountID, synthProfile, synthModel, retryMsgs, synthOpts...)
+		addUsage(u2)
+		if err2 == nil {
+			finalText = text2
+		}
+	}
 	if serr != nil || strings.TrimSpace(finalText) == "" {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
