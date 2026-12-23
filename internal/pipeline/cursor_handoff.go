@@ -130,9 +130,12 @@ func (s *Service) summarizeCursorOutcome(ctx context.Context, acct *Account, co 
 }
 
 // cursorUserText is the text handed to Cursor for this turn: the
-// person's own words, plus the full text of the message they replied
-// to, if any. A short follow-up such as 「你幫我跑SQL指令」 that replies
-// to an earlier message only makes sense together with that message.
+// person's own words first, verbatim, plus the full text of the message
+// they replied to (if any), plus the recent chat context organized by
+// speaker and time order. A short message such as 「@bot 處理一下」 that
+// refers to earlier reports in the group only makes sense together with
+// those messages. The context comes only from stored chat history; no
+// code or files are read.
 func (s *Service) cursorUserText(msg core.IncomingMessage, opts runOptions) string {
 	text := turnUserText(msg, opts)
 	if text == "" {
@@ -147,8 +150,22 @@ func (s *Service) cursorUserText(msg core.IncomingMessage, opts runOptions) stri
 			ref = m.Content
 		}
 	}
-	if strings.TrimSpace(ref) == "" {
+	ref = strings.TrimSpace(ref)
+	chatCtx := s.cursorChatContext(msg, opts, ref)
+	if ref == "" && chatCtx == "" {
 		return text
 	}
-	return text + "\n\n（對方回覆的是以下這則訊息）\n" + strings.TrimSpace(ref)
+	var b strings.Builder
+	b.WriteString("【對方原話】\n")
+	b.WriteString(text)
+	if ref != "" {
+		b.WriteString("\n\n【對方回覆的是以下這則訊息】\n")
+		b.WriteString(ref)
+	}
+	if chatCtx != "" {
+		b.WriteString("\n\n【最近的聊天上下文（依時間順序，供理解對方原話指的是什麼）】\n")
+		b.WriteString(chatCtx)
+	}
+	b.WriteString("\n\n請以【對方原話】為準，結合上面的上下文判斷要處理的事情。")
+	return b.String()
 }

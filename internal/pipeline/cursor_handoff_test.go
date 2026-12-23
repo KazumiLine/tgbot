@@ -175,7 +175,7 @@ func TestCursorUserTextIncludesRepliedMessage(t *testing.T) {
 	}
 	msg.ReplyQuote = "UPDATE table_settings SET play='traditional' WHERE table_id='NP13';"
 	got := env.svc.cursorUserText(msg, runOptions{})
-	if !strings.HasPrefix(got, "你幫我跑SQL指令") || !strings.Contains(got, "UPDATE table_settings") {
+	if !strings.HasPrefix(got, "【對方原話】\n你幫我跑SQL指令") || !strings.Contains(got, "UPDATE table_settings") {
 		t.Fatalf("replied message not attached: %q", got)
 	}
 }

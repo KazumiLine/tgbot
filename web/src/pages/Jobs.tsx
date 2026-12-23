@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, asArray, errMsg } from '../api';
 import type { AgentJob, AgentJobDetail, AgentJobStep } from '../types';
+import PlanPanel from './PlanPanel';
 import { Badge, Empty, ErrorBox, Loading, PageHead } from '../ui';
 
 const STATUS_LABELS: Record<string, string> = {
@@ -31,6 +32,22 @@ const STEP_KIND_LABELS: Record<string, { label: string; tone: 'ok' | 'warn' | 'e
   assistant_text: { label: '進度回覆', tone: 'muted' },
   status: { label: '狀態變更', tone: 'warn' },
   error: { label: '錯誤', tone: 'err' },
+  plan_skip: { label: '不規劃，直接處理', tone: 'muted' },
+  plan_fallback: { label: '規劃失敗，改用直接處理', tone: 'warn' },
+  plan_signal_text: { label: '模型以文字提出計劃', tone: 'info' },
+  plan_created: { label: '提出計劃', tone: 'info' },
+  plan_carry_first_pass: { label: '帶入規劃前查到的結果', tone: 'muted' },
+  plan_step_start: { label: '計劃步驟開始', tone: 'info' },
+  plan_step_end: { label: '計劃步驟完成', tone: 'ok' },
+  plan_continue: { label: '照原計劃繼續', tone: 'muted' },
+  plan_replan: { label: '重新規劃', tone: 'warn' },
+  plan_replan_err: { label: '重新規劃檢查失敗', tone: 'warn' },
+  plan_replan_retry: { label: '重新規劃重試', tone: 'warn' },
+  plan_replan_capped: { label: '重新規劃已達上限', tone: 'warn' },
+  plan_early_finish: { label: '計劃提早結束', tone: 'ok' },
+  plan_cursor_handoff: { label: '計劃中交給 Cursor', tone: 'warn' },
+  plan_synth_retry: { label: '整理回覆重試', tone: 'warn' },
+  plan_finish: { label: '計劃結束', tone: 'ok' },
 };
 
 function statusBadgeTone(status: string): 'ok' | 'warn' | 'err' | 'muted' | 'info' {
@@ -381,6 +398,8 @@ export default function JobsPage() {
                     </div>
                   )}
                 </div>
+
+                <PlanPanel steps={steps} />
 
                 <div className="card">
                   <div className="page-head" style={{ marginBottom: 12 }}>

@@ -95,7 +95,13 @@ func (h *Hub) RecordStep(jobID string, iteration int, kind, toolName, summary st
 	if h == nil || jobID == "" {
 		return
 	}
-	cleanSummary := TruncateRunes(RedactToolSummary(toolName, summary), 600)
+	limit := 600
+	if strings.HasPrefix(kind, "plan_") {
+		// Plan events carry the plan list, step results and replan
+		// details that the admin job page shows in full.
+		limit = 4000
+	}
+	cleanSummary := TruncateRunes(RedactToolSummary(toolName, summary), limit)
 	now := store.Now()
 
 	var (

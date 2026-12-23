@@ -535,7 +535,7 @@ func (r *Runner) runPlanExecute(ctx context.Context, accountID string, p Profile
 	if len(remaining) > maxSteps {
 		remaining = remaining[:maxSteps]
 	}
-	emitPlan("plan_created", fmt.Sprintf("steps=%d list=%s", len(remaining), strings.Join(remaining, " -> ")))
+	emitPlan("plan_created", formatPlanCreated(remaining))
 
 	hooks := runHooksFromContext(ctx)
 	emitProgress := func(text string) {
@@ -619,8 +619,7 @@ func (r *Runner) runPlanExecute(ctx context.Context, accountID string, p Profile
 			}
 		}
 		executed = append(executed, es)
-		emitPlan("plan_step_end", fmt.Sprintf("step=%d tool_calls=%d stop=%s err=%s",
-			stepIdx, es.ToolCalls, es.StopReason, es.Err))
+		emitPlan("plan_step_end", formatPlanStepEnd(es))
 
 		if cfg.HasCursorOutcome != nil && cfg.HasCursorOutcome() {
 			emitPlan("plan_cursor_handoff", fmt.Sprintf("step=%d", stepIdx))
@@ -696,8 +695,7 @@ func (r *Runner) runPlanExecute(ctx context.Context, accountID string, p Profile
 					next = next[:maxSteps]
 				}
 				remaining = next
-				emitPlan("plan_replan", fmt.Sprintf("count=%d reason=%s steps=%s",
-					replanCount, rp.Reason, strings.Join(remaining, " -> ")))
+				emitPlan("plan_replan", formatPlanReplan(replanCount, rp.Reason, remaining))
 				if rp.Progress != "" {
 					emitProgress(rp.Progress)
 				}
@@ -862,4 +860,43 @@ func carryFirstPassMessages(trace, input []*Message) []*Message {
 		out = append(out, &cp)
 	}
 	return out
+}
+
+// planStepResultMaxRunes bounds the step result stored in plan_step_end.
+const planStepResultMaxRunes = 2000
+
+// formatPlanStepEnd renders a finished plan step for the job monitor,
+// including a bounded copy of the step's own result so the admin can
+// show what each step found.
+func formatPlanStepEnd(es executedStep) string {
+	out := fmt.Sprintf("step=%d tool_calls=%d stop=%s err=%s", es.Index, es.ToolCalls, es.StopReason, es.Err)
+	res := strings.TrimSpace(es.Result)
+	if res == "" {
+		return out
+	}
+	if r := []rune(res); len(r) > planStepResultMaxRunes {
+		res = string(r[:planStepResultMaxRunes]) + "…（結果過長已截斷）"
+	}
+	return out + "\nresult:\n" + res
+}
+
+// formatPlanCreated lists the plan one step per numbered line so the
+// admin job page can show the whole plan.
+func formatPlanCreated(steps []string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "steps=%d", len(steps))
+	for i, st := range steps {
+		fmt.Fprintf(&b, "\n%d. %s", i+1, strings.TrimSpace(st))
+	}
+	return b.String()
+}
+
+// formatPlanReplan lists the revised remaining steps one per numbered line.
+func formatPlanReplan(count int, reason string, steps []string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "count=%d reason=%s", count, strings.ReplaceAll(strings.TrimSpace(reason), "\n", " "))
+	for i, st := range steps {
+		fmt.Fprintf(&b, "\n%d. %s", i+1, strings.TrimSpace(st))
+	}
+	return b.String()
 }

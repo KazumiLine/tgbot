@@ -55,19 +55,35 @@ func (d *Deps) TakeCursorOutcome(runID string) (CursorOutcome, bool) {
 	return o, ok
 }
 
+// cursorModelDescMaxRunes bounds the chat model's own task description
+// appended to the Cursor prompt.
+const cursorModelDescMaxRunes = 2000
+
 // cursorPromptFor chooses the prompt handed to Cursor. For interactive
-// turns (operator or member in a chat) it is the person's own words,
-// verbatim; the chat model's rewritten prompt is ignored. Unattended runs (routine,
-// heartbeat, handoff, subagent) keep the model-written prompt because
-// there is no person message to forward.
+// turns (operator or member in a chat) the base is tc.UserText: the
+// person's own words, verbatim, followed by the replied-to message and
+// the organized recent chat context (built by the pipeline). The chat
+// model's own cursor_task prompt is appended after that as a
+// supplementary task description, only when the base carries context;
+// it never replaces or precedes the person's words. Unattended runs
+// (routine, heartbeat, handoff, subagent) keep the model-written prompt
+// because there is no person message to forward.
 func cursorPromptFor(tc core.ToolContext, modelPrompt string) string {
 	if tc.Initiator != "operator" && tc.Initiator != "member" {
 		return modelPrompt
 	}
-	if strings.TrimSpace(tc.UserText) == "" {
+	base := tc.UserText
+	if strings.TrimSpace(base) == "" {
 		return modelPrompt
 	}
-	return tc.UserText
+	desc := strings.TrimSpace(modelPrompt)
+	if !strings.HasPrefix(base, "【對方原話】") || desc == "" || strings.Contains(base, desc) {
+		return base
+	}
+	if r := []rune(desc); len(r) > cursorModelDescMaxRunes {
+		desc = string(r[:cursorModelDescMaxRunes]) + "…"
+	}
+	return base + "\n\n【助理整理的任務說明（僅供參考，以對方原話為準）】\n" + desc
 }
 
 // NoteCursorOutcomeForTest records an outcome for tests in other packages.
