@@ -160,6 +160,28 @@ func (s *Service) Recent(accountID string, chatID int64, n int) ([]Entry, error)
 	return out, rows.Err()
 }
 
+// After returns every message of a chat whose id is greater than afterID,
+// oldest first. Unlike Recent it is not a sliding window, so callers that
+// pass the summary point get a stable prefix that only grows by appending.
+func (s *Service) After(accountID string, chatID, afterID int64) ([]Entry, error) {
+	rows, err := s.st.DB().Query(`SELECT id,role,sender_name,sender_id,content,tg_msg_id,reply_to_id,reply_quote,media_path,media_mime,created_at FROM messages
+		WHERE account_id=? AND chat_id=? AND id>? ORDER BY id ASC`, accountID, chatID, afterID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Entry
+	for rows.Next() {
+		var e Entry
+		if err := rows.Scan(&e.ID, &e.Role, &e.Sender, &e.SenderID, &e.Content,
+			&e.TGMsgID, &e.ReplyToID, &e.ReplyQuote, &e.MediaPath, &e.MediaMIME, &e.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
 func (s *Service) Count(accountID string, chatID int64) int {
 	var n int
 	_ = s.st.DB().QueryRow(`SELECT COUNT(*) FROM messages WHERE account_id=? AND chat_id=?`, accountID, chatID).Scan(&n)

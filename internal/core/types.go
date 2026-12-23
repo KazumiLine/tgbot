@@ -104,6 +104,10 @@ type ToolContext struct {
 	// checks): BuildTools only offers Spec.ReadOnly tools and
 	// Execute rejects the rest, regardless of FullAccess.
 	ReadOnly bool
+	// UserText is the verbatim text the person sent for this turn (a
+	// debounced batch joined by newlines). cursor_task hands it to Cursor
+	// as-is instead of a prompt rewritten by the chat model.
+	UserText string
 	// RunID identifies one agent run; loop detection and handoff
 	// quotas are scoped to it. Empty shares one bucket per Deps.
 	RunID string

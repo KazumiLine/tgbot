@@ -344,6 +344,7 @@ func runCursor(ctx context.Context, d *Deps, tc core.ToolContext, workspace, pro
 			argv = append(argv, "--resume", sid)
 		}
 	}
+	prompt = cursorPromptFor(tc, prompt)
 	argv = append(argv, prompt)
 
 	cctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
@@ -406,8 +407,11 @@ func runCursor(ctx context.Context, d *Deps, tc core.ToolContext, workspace, pro
 	out := fmt.Sprintf("cursor done (tool_calls=%d session=%s)\n%s\n--- git diff --stat ---\n%s",
 		toolCalls, sessionID, result, diff)
 	if waitErr != nil {
-		return out, fmt.Errorf("cursor exit: %w; stderr: %s", waitErr, truncate(stderr.String(), 2000))
+		cerr := fmt.Errorf("cursor exit: %w; stderr: %s", waitErr, truncate(stderr.String(), 2000))
+		d.noteCursorOutcome(tc.RunID, CursorOutcome{Reply: strings.TrimSpace(result), Err: cerr.Error(), Prompt: prompt})
+		return out, cerr
 	}
+	d.noteCursorOutcome(tc.RunID, CursorOutcome{Reply: strings.TrimSpace(result), Prompt: prompt})
 	return out, nil
 }
 
@@ -429,7 +433,6 @@ func truncate(s string, n int) string {
 	}
 	return s
 }
-
 
 const maxViewImageBytes = 10 * 1024 * 1024 // 10 MB
 

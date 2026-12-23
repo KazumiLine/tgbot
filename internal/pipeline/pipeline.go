@@ -629,6 +629,12 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		return "", err
 	}
 	instruction := s.buildInstruction(acct, msg, pol)
+	// Compress before building history so a chat that already reached the
+	// threshold (e.g. one summarized under the old rules) starts this turn
+	// from the compressed, stable prefix.
+	if opts.historyOverride == nil {
+		s.maybeCompact(ctx, acct, msg.ChatID)
+	}
 	buildHist := func() []*agent.Message {
 		var history []*agent.Message
 		if opts.historyOverride != nil {
@@ -675,7 +681,8 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	tc := core.ToolContext{AccountID: acct.ID, ChatID: msg.ChatID, ChatType: msg.ChatType,
 		Initiator: initiator, SenderID: msg.SenderID, SenderName: msg.SenderName,
 		FullAccess: opts.fullAccess || msg.IsOperator,
-		ReadOnly:   opts.readOnly, RunID: runID}
+		ReadOnly:   opts.readOnly, RunID: runID,
+		UserText: turnUserText(msg, opts)}
 	// Handoff execution + tool narrowing selector injection.
 	depth := opts.handoffDepth
 	deps.HandoffDepth = depth
@@ -829,6 +836,9 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 			}
 		}
 	}
+	if cursorOutcomeTestHook != nil {
+		cursorOutcomeTestHook(runID)
+	}
 	runCtx := agent.WithRunHooks(ctx, hooks)
 	res, err := s.Runner.Run(runCtx, acct.ID, *profile, instruction, history, toolList, agent.DefaultMaxIterations)
 	if err != nil {
@@ -846,6 +856,12 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		// app_logs for the admin Logs page and never sent to Telegram.
 		s.Store.LogChat("error", acct.ID, msg.ChatID,
 			fmt.Sprintf("agent run failed (initiator=%s, not sent to chat): %v", initiator, err))
+		// A cursor_task that was running when the run died (timeout,
+		// kill) must not vanish silently: tell the chat what Cursor
+		// produced, or that it failed.
+		if co, ok := deps.TakeCursorOutcome(runID); ok && !opts.suppressSend && msg.MsgID > 0 {
+			s.sendCursorOutcomeAfterFailure(acct, msg, co)
+		}
 		return "", err
 	}
 	if res.StopReason != "" {
@@ -853,6 +869,13 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 			fmt.Sprintf("agent run wrapped up early (stop_reason=%s, tool_calls=%d)", res.StopReason, res.ToolCalls))
 	}
 	text := strings.TrimSpace(res.Text)
+	// Cursor handoff: when this turn dispatched cursor_task, the chat gets
+	// Cursor's own reply verbatim instead of the chat model's rewrite.
+	if co, ok := deps.TakeCursorOutcome(runID); ok {
+		if ct := cursorOutcomeText(co); ct != "" {
+			text = ct
+		}
+	}
 
 	// Stop-check: unattended runs that hand work back to a human
 	// without using tools get pushed back at most twice (nudge is not
@@ -1026,7 +1049,11 @@ func (s *Service) buildHistoryBatch(ctx context.Context, acct *Account, msg core
 	if mems := s.Memory.ApprovedFor(acct.ID, msg.ChatID, msg.ChatType); len(mems) > 0 {
 		out = append(out, agent.UserMessage(memoryContextMessage(mems)))
 	}
-	entries, _ := s.Memory.Recent(acct.ID, msg.ChatID, 40)
+	// Every message after the summary point, not a sliding "latest 40":
+	// between compressions the summary point is fixed, so the prefix
+	// [summary, memories, messages after summary] is identical across
+	// turns and new messages only append (prompt-cache friendly).
+	entries, _ := s.Memory.After(acct.ID, msg.ChatID, upTo)
 	// Only inline base64 images for the last 3 media-bearing messages to keep context compact.
 	mediaIndices := map[int]bool{}
 	mediaFound := 0
@@ -1114,42 +1141,57 @@ func (s *Service) turnTailContext(acct *Account, msg core.IncomingMessage, batch
 	return strings.Join(parts, "\n")
 }
 
-// maybeCompact summarizes old history when a chat grows long.
+// History compression thresholds (same for groups and private chats).
+// When the messages after the summary point reach historyCompressAt,
+// the older ones are folded into the stored summary and the newest
+// historyKeepVerbatim stay verbatim. Afterwards new messages only
+// append until the next compression, so the prompt prefix is stable.
+const (
+	historyCompressAt   = 40
+	historyKeepVerbatim = 10
+)
+
+// maybeCompact folds older messages into the chat summary once the
+// messages after the summary point reach historyCompressAt.
 func (s *Service) maybeCompact(ctx context.Context, acct *Account, chatID int64) {
-	if s.Memory.Count(acct.ID, chatID) < 120 {
-		return
-	}
-	s.compact(ctx, acct, chatID, 40, 80)
+	s.compact(ctx, acct, chatID, historyKeepVerbatim, historyCompressAt)
 }
 
-// compact summarizes all but the last keepRecent messages (when at
-// least minOld old messages exist) into the chat summary.
+// compact summarizes all but the last keepRecent messages after the
+// summary point (when at least minOld such messages exist) into the
+// chat summary. A batch that jumps past the threshold is handled the
+// same way: everything except the newest keepRecent is summarized.
 func (s *Service) compact(ctx context.Context, acct *Account, chatID int64, keepRecent, minOld int) {
-	_, upTo := s.Memory.GetSummary(acct.ID, chatID)
-	entries, _ := s.Memory.Recent(acct.ID, chatID, 200)
-	var old []memory.Entry
-	for _, e := range entries {
-		if e.ID > upTo {
-			old = append(old, e)
-		}
+	prev, upTo := s.Memory.GetSummary(acct.ID, chatID)
+	old, err := s.Memory.After(acct.ID, chatID, upTo)
+	if err != nil {
+		return
 	}
 	if len(old) < minOld || len(old) <= keepRecent {
 		return
 	}
 	var sb strings.Builder
-	if sum, _ := s.Memory.GetSummary(acct.ID, chatID); sum != "" {
-		sb.WriteString("既有摘要:\n" + sum + "\n\n")
+	if prev != "" {
+		sb.WriteString("既有摘要（請完整併入新摘要，不要遺漏其中的事實、決定與待辦）:\n" + prev + "\n\n")
 	}
 	toSummarize := old[:len(old)-keepRecent]
+	sb.WriteString("要併入摘要的較舊對話（依時間順序）:\n")
 	for _, e := range toSummarize {
 		fmt.Fprintf(&sb, "%s: %s\n", e.Sender, e.Content)
 	}
-	out, err := s.generateUtility(ctx, acct, "把對話壓縮成簡潔摘要，保留事實、決定與待辦。", sb.String())
-	if err != nil {
+	out, err := s.generateUtility(ctx, acct, historySummaryPrompt, sb.String())
+	if err != nil || strings.TrimSpace(out) == "" {
 		return
 	}
-	_ = s.Memory.SetSummary(acct.ID, chatID, toSummarize[len(toSummarize)-1].ID, out)
+	_ = s.Memory.SetSummary(acct.ID, chatID, toSummarize[len(toSummarize)-1].ID, strings.TrimSpace(out))
 }
+
+// historySummaryPrompt is the utility-model instruction for folding old
+// messages (and the previous summary) into the stored chat summary.
+const historySummaryPrompt = "把「既有摘要」和「較舊對話」合併壓縮成一份簡潔的對話摘要。" +
+	"保留事實、已做出的決定、待辦事項、未解決的問題，以及人名、數字、路徑、分支等具體資訊。" +
+	"既有摘要裡仍然有效的內容要保留；若較新的對話與較舊內容或既有摘要衝突，以較新的內容為準。" +
+	"只輸出摘要本身，不要加前言。"
 
 // sendBubbles splits text into natural consecutive short messages and
 // returns the Telegram message ID of the first sent bubble (0 on error).

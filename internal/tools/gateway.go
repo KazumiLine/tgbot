@@ -94,8 +94,8 @@ type Deps struct {
 	// run). message_bot is refused at depth >= 3; the pipeline
 	// sets depth+1 for the delegated run.
 	// OnToolStart / OnToolEnd are optional per-run lifecycle hooks for live job observability.
-	OnToolStart func(runID, toolName, argsJSON string)
-	OnToolEnd   func(runID, toolName, argsJSON, result string, err error, durationMS int64)
+	OnToolStart  func(runID, toolName, argsJSON string)
+	OnToolEnd    func(runID, toolName, argsJSON, result string, err error, durationMS int64)
 	HandoffDepth int
 	// SpawnSubagent launches a non-blocking background subagent for this
 	// account/chat (pipeline injects). Nil = unavailable.
@@ -116,6 +116,9 @@ type Deps struct {
 	// MemoryGrant reports whether an approval grant auto-approves a
 	// memory proposal of this scope (pipeline.CheckGrant wiring).
 	MemoryGrant func(accountID string, chatID int64, scope string) bool
+
+	cursorOutMu sync.Mutex
+	cursorOut   map[string]CursorOutcome // per RunID, see cursor_handoff.go
 
 	mu      sync.Mutex
 	runs    map[string]*runState // per-RunID loop/handoff state
@@ -299,7 +302,7 @@ type Spec struct {
 	// that are safe to run in parallel within a single model step even when
 	// not exposed to proactive ReadOnly runs.
 	ConcurrentSafe bool
-	Run      func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error)
+	Run            func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error)
 	// RunMulti optionally returns a multimodal ToolResult (e.g. text + image)
 	// via Eino's EnhancedInvokableTool interface.
 	RunMulti func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (*schema.ToolResult, error)
