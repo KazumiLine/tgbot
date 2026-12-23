@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -15,7 +16,7 @@ const CursorHandoffRules = "【程式碼變動交給 Cursor】\n" +
 	"- 當你判斷對方的要求是要修改程式碼（新增功能、改行為、修 bug、改設定檔或前端畫面等），不要自己先讀程式碼、查 git、摸索結構或整理需求，" +
 	"直接呼叫 cursor_task 交給 Cursor。cursor_task 會自動把對方的原話一字不改地交給 Cursor，你不需要改寫或補充需求。\n" +
 	"- 呼叫 cursor_task 之前不要先傳「我先查看…」「我現在交給 Cursor」之類的進度訊息。\n" +
-	"- Cursor 完成後，系統會直接把 Cursor 的回覆原文轉發給對方，你不需要再整理或改寫；若還需要回覆，只簡短說明即可。\n" +
+	"- Cursor 完成後，系統會把 Cursor 的結果整理成一兩句簡短回覆發給對方，你不需要再整理或改寫；若還需要回覆，只簡短說明即可。\n" +
 	"- 本條優先於「自主排查」裡自己讀程式碼的要求：只要是程式碼變動，就直接交給 Cursor。\n" +
 	"- 只是詢問現況、查 log、查原因而沒有要改程式碼的問題，照常自己排查，不必交給 Cursor。"
 
@@ -42,9 +43,10 @@ func turnUserText(msg core.IncomingMessage, opts runOptions) string {
 	return strings.Join(parts, "\n")
 }
 
-// cursorOutcomeText renders what the chat should receive for a
-// cursor_task outcome: Cursor's reply verbatim, or a short failure note
-// that includes whatever Cursor had produced.
+// cursorOutcomeText renders the raw text describing a cursor_task
+// outcome: Cursor's reply, or a failure note that includes whatever
+// Cursor had produced. The chat receives a short summary of this text
+// (summarizeCursorOutcome), not the text itself.
 func cursorOutcomeText(co tools.CursorOutcome) string {
 	reply := strings.TrimSpace(co.Reply)
 	if co.Err == "" {
@@ -60,7 +62,9 @@ func cursorOutcomeText(co tools.CursorOutcome) string {
 // sendCursorOutcomeAfterFailure reports a cursor_task outcome when the
 // agent run itself failed, because run errors are otherwise only logged.
 func (s *Service) sendCursorOutcomeAfterFailure(acct *Account, msg core.IncomingMessage, co tools.CursorOutcome) {
-	text := cursorOutcomeText(co)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	text := s.summarizeCursorOutcome(ctx, acct, co)
 	if text == "" {
 		return
 	}
@@ -68,11 +72,45 @@ func (s *Service) sendCursorOutcomeAfterFailure(acct *Account, msg core.Incoming
 	if msg.MsgID > 0 && (msg.ChatType != "private" || msg.ReplyToID > 0 || msg.Mentioned) {
 		replyTo = msg.MsgID
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	sentID := s.sendBubblesPaced(ctx, acct.ID, msg.ChatID, text, replyTo, false)
 	_ = s.Memory.Record(acct.ID, msg.ChatID, msg.ChatType, 0, acct.Name, "assistant", text, sentID)
 	if sentID != 0 {
 		s.noteTurnReplied(acct.ID, msg.ChatID)
 	}
+}
+
+// cursorReplySummaryPrompt asks the utility model to turn Cursor's long
+// final report into a reply in the group's usual short style.
+const cursorReplySummaryPrompt = "你是 Telegram 群組裡的工程助理。下面是 Cursor 剛完成（或中斷）的工作結果。" +
+	"請用群組裡平常聊天的口氣，把它整理成簡短回覆：一兩句話就好，最多不超過三句。" +
+	"只講結果，例如改好了沒、有沒有部署、有沒有失敗，以及需要對方決定或處理的事。" +
+	"不要列檔名、函式名稱、程式碼、PID、測試清單、備份路徑，不要用標題、條列或 markdown。" +
+	"不要加入原文沒有的內容，也不要自己承諾下一步。只輸出要發出的那幾句話。"
+
+// summarizeCursorOutcome turns a cursor_task outcome into the short
+// reply the chat receives. If the summary model fails, it falls back to
+// a one-line status instead of Cursor's long text.
+func (s *Service) summarizeCursorOutcome(ctx context.Context, acct *Account, co tools.CursorOutcome) string {
+	raw := cursorOutcomeText(co)
+	if raw == "" {
+		return ""
+	}
+	user := "Cursor 的結果：\n" + raw
+	if p := strings.TrimSpace(co.Prompt); p != "" {
+		user = "對方交給 Cursor 的要求：\n" + p + "\n\n" + user
+	}
+	sctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	out, err := s.generateUtility(sctx, acct, cursorReplySummaryPrompt, user)
+	out = strings.TrimSpace(out)
+	if err == nil && out != "" {
+		return out
+	}
+	if s.Store != nil {
+		s.Store.Log("warn", fmt.Sprintf("cursor reply summary failed, using short fallback: %v", err))
+	}
+	if co.Err != "" {
+		return "Cursor 沒跑完，中斷了。"
+	}
+	return "Cursor 做完了。"
 }

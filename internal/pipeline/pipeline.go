@@ -870,9 +870,10 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	}
 	text := strings.TrimSpace(res.Text)
 	// Cursor handoff: when this turn dispatched cursor_task, the chat gets
-	// Cursor's own reply verbatim instead of the chat model's rewrite.
+	// a short summary of Cursor's result instead of Cursor's long report
+	// or the chat model's own text.
 	if co, ok := deps.TakeCursorOutcome(runID); ok {
-		if ct := cursorOutcomeText(co); ct != "" {
+		if ct := s.summarizeCursorOutcome(ctx, acct, co); ct != "" {
 			text = ct
 		}
 	}

@@ -62,7 +62,9 @@ func (s *Service) buildInstruction(acct *Account, msg core.IncomingMessage, pol 
 		sb.WriteString(catalog)
 	}
 
-	sb.WriteString("回覆風格: 像真人聊天，簡短自然；需要多句時用換行分段，系統會拆成連續多則訊息發送。" +
+	sb.WriteString("回覆風格: 像群組裡的真人聊天，一兩句話講完，口氣放鬆（例如「改好了，還沒部署」「部署好了」「好，我看一下」）。" +
+		"不要列檔名、函式名稱、程式碼、PID、測試結果、備份路徑，不要寫成報告、標題或條列；對方追問細節時才展開說明。" +
+		"像真人聊天，簡短自然；需要多句時用換行分段，系統會拆成連續多則訊息發送。" +
 		"不要用 markdown 標題或過長列表。需要做事時用工具，不要只說要做。" +
 		"若工具清單裡沒有需要的工具，先用 search_tools 搜尋、再用 call_tool 呼叫。" +
 		"\n\n" + AutonomyRules + "\n\n" +
