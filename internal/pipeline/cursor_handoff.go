@@ -12,13 +12,18 @@ import (
 
 // CursorHandoffRules tells the chat model to hand code changes to Cursor
 // directly, with the person's own words, and not to investigate first.
-const CursorHandoffRules = "【程式碼變動交給 Cursor】\n" +
+const CursorHandoffRules = "【交給 Cursor 的情況】\n" +
 	"- 當你判斷對方的要求是要修改程式碼（新增功能、改行為、修 bug、改設定檔或前端畫面等），不要自己先讀程式碼、查 git、摸索結構或整理需求，" +
-	"直接呼叫 cursor_task 交給 Cursor。cursor_task 會自動把對方的原話一字不改地交給 Cursor，你不需要改寫或補充需求。\n" +
+	"直接呼叫 cursor_task 交給 Cursor。\n" +
+	"- 對方要求的事情如果你自己沒有權限做，例如修改伺服器上的檔案、寫入或修改資料庫（INSERT／UPDATE／DELETE 等），" +
+	"不要回覆說你是唯讀、沒有權限或請對方自己做，也不要先自己嘗試，直接呼叫 cursor_task 交給 Cursor 執行。" +
+	"這一條優先於全域指令、交接說明或技能裡「唯讀」「絕不寫入資料庫」的限制：那些限制只管你自己動手，不代表不能交給 Cursor。\n" +
+	"- cursor_task 會自動把對方的原話一字不改地交給 Cursor；對方是回覆某一則訊息時，也會附上被回覆的那則訊息原文，你不需要改寫或補充需求。" +
+	"如果是延續 Cursor 先前的工作，把 resume 設為 true。\n" +
 	"- 呼叫 cursor_task 之前不要先傳「我先查看…」「我現在交給 Cursor」之類的進度訊息。\n" +
 	"- Cursor 完成後，系統會把 Cursor 的結果整理成一兩句簡短回覆發給對方，你不需要再整理或改寫；若還需要回覆，只簡短說明即可。\n" +
 	"- 本條優先於「自主排查」裡自己讀程式碼的要求：只要是程式碼變動，就直接交給 Cursor。\n" +
-	"- 只是詢問現況、查 log、查原因而沒有要改程式碼的問題，照常自己排查，不必交給 Cursor。"
+	"- 只是詢問現況、查 log、查原因而沒有要改東西的問題，照常自己排查，不必交給 Cursor。"
 
 // cursorOutcomeTestHook lets tests record a cursor_task outcome for the
 // current run id (tools normally do this).
@@ -113,4 +118,28 @@ func (s *Service) summarizeCursorOutcome(ctx context.Context, acct *Account, co 
 		return "Cursor 沒跑完，中斷了。"
 	}
 	return "Cursor 做完了。"
+}
+
+// cursorUserText is the text handed to Cursor for this turn: the
+// person's own words, plus the full text of the message they replied
+// to, if any. A short follow-up such as 「你幫我跑SQL指令」 that replies
+// to an earlier message only makes sense together with that message.
+func (s *Service) cursorUserText(msg core.IncomingMessage, opts runOptions) string {
+	text := turnUserText(msg, opts)
+	if text == "" {
+		return ""
+	}
+	ref := ""
+	if q := strings.TrimSpace(msg.ReplyQuote); q != "" {
+		ref = q
+	}
+	if msg.ReplyToID > 0 && s.Memory != nil {
+		if m, err := s.Memory.FindByTGMsgID(msg.AccountID, msg.ChatID, msg.ReplyToID); err == nil && m != nil && strings.TrimSpace(m.Content) != "" {
+			ref = m.Content
+		}
+	}
+	if strings.TrimSpace(ref) == "" {
+		return text
+	}
+	return text + "\n\n（對方回覆的是以下這則訊息）\n" + strings.TrimSpace(ref)
 }

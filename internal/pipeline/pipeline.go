@@ -682,7 +682,7 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		Initiator: initiator, SenderID: msg.SenderID, SenderName: msg.SenderName,
 		FullAccess: opts.fullAccess || msg.IsOperator,
 		ReadOnly:   opts.readOnly, RunID: runID,
-		UserText: turnUserText(msg, opts)}
+		UserText: s.cursorUserText(msg, opts)}
 	// Handoff execution + tool narrowing selector injection.
 	depth := opts.handoffDepth
 	deps.HandoffDepth = depth

@@ -308,7 +308,7 @@ func findCursor() string {
 
 func cursorSpecs() []Spec {
 	return []Spec{
-		{Name: "cursor_task", Category: CatCursor, Desc: "Dispatch a coding task to the local Cursor agent CLI in a repo workspace; returns summary + git diff stat, never auto-commits",
+		{Name: "cursor_task", Category: CatCursor, Desc: "Dispatch a task to the local Cursor agent CLI in a repo workspace: code changes, and also work this assistant lacks permission to do itself, such as editing server files or writing to the database. Returns summary + git diff stat, never auto-commits",
 			Schema: objSchema(`"workspace":`+strProp("repo directory")+`,"prompt":`+strProp("task prompt")+`,"model":`+strProp("optional model id")+`,"resume":`+boolProp("resume previous session in this workspace"), "workspace", "prompt"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
 				return runCursor(ctx, d, tc, argStr(args, "workspace"), argStr(args, "prompt"),
