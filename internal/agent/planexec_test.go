@@ -14,50 +14,21 @@ import (
 	"github.com/cloudwego/eino/schema"
 )
 
-func TestShouldPlanGate(t *testing.T) {
-	tools := []Tool{echoTool{}}
-	cases := []struct {
-		name       string
-		query      string
-		tools      []Tool
-		wantPlan   bool
-		wantReason string
-	}{
-		{"no_tools", "為什麼服務壞了？幫我排查 log 跟 DB", nil, false, "no_tools"},
-		{"short_chat_ok", "好", tools, false, "short_chat"},
-		{"short_chat_greeting", "早安，今天還好嗎", tools, false, "short_chat"},
-		{"simple_lookup", "幫我查一下 NP13 現在的桌台狀態", tools, false, "simple_request"},
-		{"cursor_sql", "你幫我跑SQL指令", tools, false, "cursor_handoff"},
-		{"cursor_db_write", "幫我寫入資料庫把 NP13 改成傳統桌", tools, false, "cursor_handoff"},
-		{"cursor_code_fix", "幫我修一下登入頁面的 bug", tools, false, "cursor_handoff"},
-		{"cursor_file_edit", "幫我修改檔案把 timeout 改大一點", tools, false, "cursor_handoff"},
-		{"cursor_explicit", "呼叫 cursor 處理這個問題", tools, false, "cursor_handoff"},
-		{"multi_step_diag", "為什麼剛剛那局沒結算？幫我查一下 log、資料庫跟服務狀態", tools, true, "diagnostic_or_analysis"},
-		{"multi_step_connectors", "先幫我查近 24 小時的錯誤 log，再比對資料庫裡的桌台狀態", tools, true, "diagnostic_or_analysis"},
-		{"multi_step_seq", "先看服務狀態，然後確認今天的連線數", tools, true, "multi_step_connectors"},
-		{"multi_item_list", "請幫我確認下面三件事：\n1. 服務是否健康\n2. 近一小時錯誤數", tools, true, "multi_item_list"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got, reason := ShouldPlan(tc.query, tc.tools)
-			if got != tc.wantPlan {
-				t.Fatalf("ShouldPlan(%q) = (%v, %q), want (%v, %q)", tc.query, got, reason, tc.wantPlan, tc.wantReason)
-			}
-			if tc.wantReason != "" && reason != tc.wantReason {
-				t.Fatalf("ShouldPlan(%q) reason = %q, want %q", tc.query, reason, tc.wantReason)
-			}
-		})
-	}
-}
-
 func TestPlanExecuteShortSkipsPlanning(t *testing.T) {
 	var calls int
 	var mu sync.Mutex
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		calls++
+		n := calls
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			fmt.Fprint(w, `{"id":"1","object":"chat.completion","created":1,"model":"fake",
+			"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"{\"mode\":\"direct\",\"ack\":\"\",\"steps\":[]}"}}],
+			"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}`)
+			return
+		}
 		fmt.Fprint(w, `{"id":"1","object":"chat.completion","created":1,"model":"fake",
 			"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"早安！"}}],
 			"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}`)
@@ -83,11 +54,11 @@ func TestPlanExecuteShortSkipsPlanning(t *testing.T) {
 	if res.Text != "早安！" {
 		t.Fatalf("got %q", res.Text)
 	}
-	if calls != 1 {
-		t.Fatalf("short chat should make 1 model call (no planner), got %d", calls)
+	if calls != 2 {
+		t.Fatalf("short chat should be judged direct by the planner (1 planner call + 1 ReAct call), got %d", calls)
 	}
-	if len(events) == 0 || !strings.HasPrefix(events[0], "plan_skip:") {
-		t.Fatalf("expected plan_skip event, got %v", events)
+	if len(events) == 0 || events[0] != "plan_skip:reason=planner_direct" {
+		t.Fatalf("expected planner to decide direct, got %v", events)
 	}
 }
 
@@ -101,6 +72,12 @@ func TestPlanExecuteCursorHandoffBypassesPlanning(t *testing.T) {
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		if n == 1 {
+			fmt.Fprint(w, `{"id":"1","object":"chat.completion","created":1,"model":"fake",
+				"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"{\"mode\":\"direct\",\"ack\":\"\",\"steps\":[]}"}}],
+				"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}`)
+			return
+		}
+		if n == 2 {
 			fmt.Fprint(w, `{"id":"1","object":"chat.completion","created":1,"model":"fake",
 				"choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":"",
 				"tool_calls":[{"id":"c1","type":"function","function":{"name":"echo","arguments":"{\"text\":\"sql_done\"}"}}]}}],
@@ -129,11 +106,11 @@ func TestPlanExecuteCursorHandoffBypassesPlanning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if calls != 2 || res.ToolCalls != 1 {
-		t.Fatalf("expected direct ReAct (2 calls, 1 tool call, 0 planner calls), got calls=%d toolCalls=%d", calls, res.ToolCalls)
+	if calls != 3 || res.ToolCalls != 1 {
+		t.Fatalf("expected planner direct decision then ReAct (3 calls, 1 tool call), got calls=%d toolCalls=%d", calls, res.ToolCalls)
 	}
-	if len(events) == 0 || events[0] != "plan_skip:reason=cursor_handoff" {
-		t.Fatalf("expected plan_skip:reason=cursor_handoff, got %v", events)
+	if len(events) == 0 || events[0] != "plan_skip:reason=planner_direct" {
+		t.Fatalf("expected planner to decide direct for Cursor handoff, got %v", events)
 	}
 }
 

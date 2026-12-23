@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"strings"
 
 	"github.com/cloudwego/eino/components/model"
@@ -16,90 +15,6 @@ const (
 	defaultPlanStepMaxIterations = 8
 	defaultPlanMaxReplans        = 3
 )
-
-// IsCursorHandoffQuery reports whether the user message is asking for
-// a code change, server file edit, database write/SQL execution, deploy,
-// or explicit Cursor handoff. Those must bypass planning and go straight
-// to ReAct so cursor_task is invoked immediately with the user verbatim
-// words (per CursorHandoffRules).
-func IsCursorHandoffQuery(query string) bool {
-	q := strings.ToLower(strings.TrimSpace(query))
-	if q == "" {
-		return false
-	}
-	return cursorHandoffRe.MatchString(q)
-}
-
-var (
-	cursorHandoffRe = regexp.MustCompile(
-		`(呼叫\s*cursor|交給\s*cursor|叫\s*cursor|讓\s*cursor|用\s*cursor|cursor_task|` +
-			`改程式|修改程式|改\s*code|修改\s*code|改前端|改後端|改頁面|改畫面|改介面|改\s*ui|` +
-			`新增功能|加功能|實作|重構|refactor|修\s*bug|修一下.*bug|幫我修|fix\s+bug|` +
-			`改設定檔|改檔案|改檔|修改檔案|編輯檔案|寫入檔案|改\s*config|改\s*\.?env|` +
-			`跑\s*sql|執行\s*sql|幫我跑.*sql|改資料庫|寫資料庫|寫入資料庫|更新資料庫|改\s*db|寫\s*db|` +
-			`部署|deploy|git\s+push|git\s+commit|開分支|建分支|pull\s+request|` +
-			`\b(insert\s+into|update\s+\w+\s+set|delete\s+from|alter\s+table|drop\s+table|truncate\s+table)\b)`)
-
-	multiStepDiagRe = regexp.MustCompile(
-		`(排查|根因|原因|為什麼|為何|怎麼壞|怎麼會|出什麼事|哪裡有問題|` +
-			`全面檢查|完整檢查|逐一|一一|全部查|對比|比對|交叉比對|分析一下|統計一下|總結一下最近|` +
-			`\b(investigate|diagnose|root\s+cause|troubleshoot|compare|audit|analyze)\b)`)
-
-	multiStepConnRe = regexp.MustCompile(
-		`(先.*再|然後|接著|順便|同時|以及|還有|最後再|步驟|` +
-			`\b(and\s+then|first\b.*\bthen|also\s+check|step\s*by\s*step)\b)`)
-
-	taskVerbRe = regexp.MustCompile(
-		`(查|看|比對|比較|確認|檢查|分析|統計|整理|排查|追蹤|測試|驗證|列出|找|` +
-			`\b(check|find|list|inspect|verify|query|search|fetch|read|test|trace)\b)`)
-
-	listItemRe = regexp.MustCompile(`(?m)^\s*([0-9]+[.)、]|[-*•])\s+\S`)
-)
-
-// ShouldPlan is the zero-LLM-call fast gate deciding whether a turn
-// should enter plan-execute-replan or stay on the direct ReAct path.
-// Short chat, simple 1-2 step lookups, and Cursor handoff requests
-// return false so they incur no extra planning latency or tokens.
-func ShouldPlan(query string, tools []Tool) (bool, string) {
-	if len(tools) == 0 {
-		return false, "no_tools"
-	}
-	q := strings.TrimSpace(query)
-	if q == "" {
-		return false, "empty"
-	}
-	if IsCursorHandoffQuery(q) {
-		return false, "cursor_handoff"
-	}
-	lower := strings.ToLower(q)
-	runes := len([]rune(q))
-
-	if multiStepDiagRe.MatchString(lower) {
-		return true, "diagnostic_or_analysis"
-	}
-	if listItemRe.MatchString(q) && taskVerbRe.MatchString(lower) {
-		return true, "multi_item_list"
-	}
-	nonEmptyLines := 0
-	for _, line := range strings.Split(q, "\n") {
-		if len([]rune(strings.TrimSpace(line))) >= 4 {
-			nonEmptyLines++
-		}
-	}
-	if nonEmptyLines >= 2 && taskVerbRe.MatchString(lower) {
-		return true, "multi_line_task"
-	}
-	if multiStepConnRe.MatchString(lower) && taskVerbRe.MatchString(lower) {
-		return true, "multi_step_connectors"
-	}
-	if runes >= 60 && taskVerbRe.MatchString(lower) {
-		return true, "long_task"
-	}
-	if runes <= 16 {
-		return false, "short_chat"
-	}
-	return false, "simple_request"
-}
 
 func extractUserQuery(cfg *PlanExecConfig, history []*Message) string {
 	if cfg != nil && strings.TrimSpace(cfg.UserQuery) != "" {
@@ -338,8 +253,11 @@ func (r *Runner) runPlanExecute(ctx context.Context, accountID string, p Profile
 	}
 
 	userQuery := extractUserQuery(cfg, history)
-	if ok, reason := ShouldPlan(userQuery, tools); !ok {
-		emitPlan("plan_skip", "reason="+reason)
+	// Whether to plan is decided by the planner model itself (mode
+	// "direct" vs "plan"), not by keyword rules. Only turns with no
+	// tools or no user text skip the planner without a model call.
+	if len(tools) == 0 || strings.TrimSpace(userQuery) == "" {
+		emitPlan("plan_skip", "reason=no_tools_or_empty")
 		return r.runSingleReAct(ctx, accountID, p, instruction, history, tools, maxIterations)
 	}
 
