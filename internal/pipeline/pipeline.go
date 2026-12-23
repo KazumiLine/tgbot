@@ -138,6 +138,13 @@ type chatQueue struct {
 	// activeSender is the sender the running turn is answering (the
 	// turn target's sender), used to filter mid-turn steering.
 	activeSender int64
+	// activeBatch is the batch of the running turn; activeReplied is set
+	// once that turn has sent anything to the chat. activeStale is set
+	// when a message of the running turn was edited before the reply, so
+	// the reply based on the original text is withheld.
+	activeBatch   []core.IncomingMessage
+	activeReplied bool
+	activeStale   bool
 }
 
 func (s *Service) LoadAccount(id string) (*Account, error) {
@@ -178,13 +185,17 @@ type chatPolicy struct {
 	Accepted, FullAccess, Selective bool
 	Rules                           string
 	Found                           bool
+	// SelectiveConditions is the admin-configured natural-language list of
+	// conditions under which a selective group answers messages that
+	// neither @mention the assistant nor reply to it. Empty = never.
+	SelectiveConditions string
 }
 
 func (s *Service) policy(accountID string, chatID int64) chatPolicy {
 	var p chatPolicy
 	var acc, full, sel int
-	err := s.Store.DB().QueryRow(`SELECT accepted,full_access,selective,rules FROM chat_policies
-		WHERE account_id=? AND chat_id=?`, accountID, chatID).Scan(&acc, &full, &sel, &p.Rules)
+	err := s.Store.DB().QueryRow(`SELECT accepted,full_access,selective,rules,selective_conditions FROM chat_policies
+		WHERE account_id=? AND chat_id=?`, accountID, chatID).Scan(&acc, &full, &sel, &p.Rules, &p.SelectiveConditions)
 	if err != nil {
 		return p
 	}
@@ -219,17 +230,20 @@ func (s *Service) OnMessage(msg core.IncomingMessage) {
 
 	// Operator explicitly saying 「記住 X」: approved memory, no review.
 	if msg.IsOperator && s.handleRemember(msg) {
+		s.markConsumed(msg)
 		return
 	}
 	// Operator approval commands in private chat.
 	if msg.IsOperator && msg.ChatType == "private" {
 		if handled := s.handleOperatorCommand(msg); handled {
+			s.markConsumed(msg)
 			return
 		}
 	}
 	// Natural reply to a pending ask_person question: resolve it right
 	// away (no debounce) and consume the message so no duplicate turn runs.
 	if s.matchAskReply(msg) {
+		s.markConsumed(msg)
 		return
 	}
 	// Event-triggered routines observe every accepted message.
@@ -281,6 +295,9 @@ func (s *Service) flush(key string, q *chatQueue, pol chatPolicy) {
 	q.firstAt = time.Time{}
 	q.fast = false
 	q.running = true
+	q.activeBatch = msgs
+	q.activeReplied = false
+	q.activeStale = false
 	q.steerable = true
 	if len(msgs) > 0 {
 		q.activeSender = s.pickTurnTarget(msgs).SenderID
@@ -291,6 +308,8 @@ func (s *Service) flush(key string, q *chatQueue, pol chatPolicy) {
 		q.running = false
 		q.steerable = false
 		q.activeSender = 0
+		q.activeBatch = nil
+		q.activeStale = false
 		if len(q.pending) > 0 && len(q.steering) == 0 {
 			// Messages buffered (not steered) while the turn ran get
 			// their own next turn.
@@ -362,18 +381,36 @@ func (s *Service) processWithSteering(msgs []core.IncomingMessage, pol chatPolic
 	// Selective reply judgment: in selective chats everyone (the operator
 	// included) is judged, unless the batch @mentions us or directly
 	// replies to one of our own messages.
+	//
+	// Selective groups: a batch that does not address the assistant is
+	// NOT answered by default; it is answered only when admin-configured
+	// natural-language conditions exist and the decision model explicitly
+	// says the batch clearly satisfies one of them.
 	anyOperator := batchHasOperator(msgs)
+	batchIDs := msgIDsOf(msgs)
 	if pol.Selective && !s.isDirectlyAddressed(acct.ID, last.ChatID, msgs) {
-		decision := s.judgeReply(ctx, acct, msgs)
-		if decision == "ignore" {
-			return
-		}
-		if strings.HasPrefix(decision, "react:") {
-			if b, ok := s.BridgeFor(last.AccountID); ok {
-				_ = b.React(ctx, last.ChatID, last.MsgID, strings.TrimPrefix(decision, "react:"))
+		if isGroupChat(last.ChatType) {
+			if !s.judgeSelectiveConditions(ctx, acct, msgs, pol) {
+				s.markTurn(last.AccountID, last.ChatID, batchIDs, "silent")
+				return
 			}
-			return
+		} else {
+			decision := s.judgeReply(ctx, acct, msgs)
+			s.logSelective(acct.ID, last.ChatID, batchIDs, decision, "selective non-group chat: legacy judge")
+			if decision == "ignore" {
+				s.markTurn(last.AccountID, last.ChatID, batchIDs, "silent")
+				return
+			}
+			if strings.HasPrefix(decision, "react:") {
+				if b, ok := s.BridgeFor(last.AccountID); ok {
+					_ = b.React(ctx, last.ChatID, last.MsgID, strings.TrimPrefix(decision, "react:"))
+				}
+				s.markTurn(last.AccountID, last.ChatID, batchIDs, "silent")
+				return
+			}
 		}
+	} else if pol.Selective {
+		s.logSelective(acct.ID, last.ChatID, batchIDs, "reply", "directly addressed (@mention, reply to assistant, or button)")
 	}
 	// Initiator: pipeline passes the actual source; the tool gateway
 	// normalizes member/operator to "person" for permission purposes.
@@ -395,6 +432,10 @@ func (s *Service) processWithSteering(msgs []core.IncomingMessage, pol chatPolic
 		batch:         msgs,
 		drainSteering: drainSteering,
 	})
+	// Whatever the outcome (reply, error, withheld), a turn that sent
+	// nothing leaves its messages "silent"; replied ones are marked at
+	// send time.
+	s.markTurn(last.AccountID, last.ChatID, batchIDs, "silent")
 }
 
 // isDirectlyAddressed returns true when any message in the batch @mentions
@@ -852,11 +893,17 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		// Agent replies to incoming chat messages are paced like a
 		// person typing; routine/scheduled posts are not.
 		paced := msg.MsgID > 0 && !isUnattended(initiator)
-		if progress.alreadySent(text) {
+		if msg.MsgID > 0 && !isUnattended(initiator) && s.withholdStaleReply(acct.ID, msg.ChatID) {
+			s.Store.LogChat("info", acct.ID, msg.ChatID, "message edited before reply; withholding reply based on the original text")
+		} else if progress.alreadySent(text) {
 			s.Store.LogChat("info", acct.ID, msg.ChatID, "final reply identical to progress line already sent; not resent")
+			s.noteTurnReplied(acct.ID, msg.ChatID)
 		} else {
 			sentID := s.sendBubblesPaced(ctx, acct.ID, msg.ChatID, text, replyTo, paced)
 			_ = s.Memory.Record(acct.ID, msg.ChatID, msg.ChatType, 0, acct.Name, "assistant", text, sentID)
+			if sentID != 0 {
+				s.noteTurnReplied(acct.ID, msg.ChatID)
+			}
 		}
 	}
 	s.maybeCompact(ctx, acct, msg.ChatID)

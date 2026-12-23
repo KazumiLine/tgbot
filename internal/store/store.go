@@ -76,6 +76,9 @@ CREATE INDEX IF NOT EXISTS idx_messages_tg_msg ON messages(account_id, chat_id, 
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(content, content='messages', content_rowid='id');
 CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
  INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content); END;
+CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF content ON messages BEGIN
+ INSERT INTO messages_fts(messages_fts, rowid, content) VALUES ('delete', old.id, old.content);
+ INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content); END;
 CREATE TABLE IF NOT EXISTS summaries(
  account_id TEXT NOT NULL, chat_id INTEGER NOT NULL, summary TEXT NOT NULL DEFAULT '',
  up_to_id INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, PRIMARY KEY(account_id, chat_id));
@@ -185,6 +188,15 @@ func (s *Store) migrate() error {
 		{"app_logs", "account_id", `ALTER TABLE app_logs ADD COLUMN account_id TEXT NOT NULL DEFAULT ''`},
 		{"app_logs", "chat_id", `ALTER TABLE app_logs ADD COLUMN chat_id INTEGER NOT NULL DEFAULT 0`},
 		{"usage_logs", "cached_tokens", `ALTER TABLE usage_logs ADD COLUMN cached_tokens INTEGER NOT NULL DEFAULT 0`},
+		// Message edits: when the stored text was last replaced by a Telegram edit.
+		{"messages", "edited_at", `ALTER TABLE messages ADD COLUMN edited_at TEXT NOT NULL DEFAULT ''`},
+		// Turn state of an incoming user message: pending (recorded, no
+		// outcome yet), replied (the assistant replied to a turn containing
+		// it), silent (turn finished without a reply / consumed by a command).
+		{"messages", "turn_state", `ALTER TABLE messages ADD COLUMN turn_state TEXT NOT NULL DEFAULT ''`},
+		// Natural-language conditions under which a selective group replies
+		// to messages that neither @mention the assistant nor reply to it.
+		{"chat_policies", "selective_conditions", `ALTER TABLE chat_policies ADD COLUMN selective_conditions TEXT NOT NULL DEFAULT ''`},
 	} {
 		if err := s.ensureColumn(c.table, c.column, c.ddl); err != nil {
 			return fmt.Errorf("migrate %s.%s: %w", c.table, c.column, err)

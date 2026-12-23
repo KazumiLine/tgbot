@@ -54,11 +54,11 @@ func groupOp(text string, mid int) core.IncomingMessage {
 }
 
 func TestSelectiveGroupOperatorGoesThroughJudge(t *testing.T) {
-	pol := chatPolicy{Found: true, Accepted: true, Selective: true}
+	pol := chatPolicy{Found: true, Accepted: true, Selective: true, SelectiveConditions: "有人請助理幫忙"}
 
 	// ignore -> judged, no run
 	env := newTestEnv(t)
-	jr := &judgeRecorder{decision: "ignore"}
+	jr := &judgeRecorder{decision: `{"decision":"ignore","reason":"閒聊"}`}
 	env.svc.Runner = jr
 	env.svc.process([]core.IncomingMessage{groupOp("明天再說", 1)}, pol)
 	if runs, gens := jr.counts(); runs != 0 || gens != 1 {
@@ -67,11 +67,11 @@ func TestSelectiveGroupOperatorGoesThroughJudge(t *testing.T) {
 	if !strings.Contains(jr.users[0], "(operator)") {
 		t.Fatalf("judge input should mark operator: %q", jr.users[0])
 	}
-	if !strings.Contains(jr.systems[0], "ANOTHER member") {
-		t.Fatalf("judge prompt missing reply-to-other-member rule: %q", jr.systems[0])
+	if !strings.Contains(jr.systems[0], "configured these conditions") {
+			t.Fatalf("judge prompt missing conditions rule: %q", jr.systems[0])
 	}
 
-	// react: -> judged, reaction sent, no run
+	// non-explicit answer (e.g. react) -> judged, treated as ignore, no run
 	env = newTestEnv(t)
 	jr = &judgeRecorder{decision: "react:👍"}
 	env.svc.Runner = jr
@@ -84,7 +84,7 @@ func TestSelectiveGroupOperatorGoesThroughJudge(t *testing.T) {
 
 	// reply -> judged, then run
 	env = newTestEnv(t)
-	jr = &judgeRecorder{decision: "reply"}
+	jr = &judgeRecorder{decision: `{"decision":"reply","reason":"請助理幫忙"}`}
 	env.svc.Runner = jr
 	env.svc.process([]core.IncomingMessage{groupOp("幫我查一下", 3)}, pol)
 	if runs, gens := jr.counts(); runs != 1 || gens != 1 {
@@ -93,7 +93,7 @@ func TestSelectiveGroupOperatorGoesThroughJudge(t *testing.T) {
 }
 
 func TestSelectiveGroupOperatorAddressedBypassesJudge(t *testing.T) {
-	pol := chatPolicy{Found: true, Accepted: true, Selective: true}
+	pol := chatPolicy{Found: true, Accepted: true, Selective: true, SelectiveConditions: "有人請助理幫忙"}
 
 	env := newTestEnv(t)
 	jr := &judgeRecorder{decision: "ignore"}
@@ -116,7 +116,7 @@ func TestSelectiveGroupOperatorAddressedBypassesJudge(t *testing.T) {
 
 	// Reply to another member's message: judged, and the judge sees the target.
 	_ = env.svc.Memory.RecordWithMeta("a1", -300, "supergroup", 42, "Alice", "user", "今天幾點開會", 600, 0, "", "", "")
-	jr.decision = "ignore"
+	jr.decision = `{"decision":"ignore","reason":"回答別人"}`
 	o := groupOp("三點", 12)
 	o.ReplyToID = 600
 	env.svc.process([]core.IncomingMessage{o}, pol)

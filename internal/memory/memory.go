@@ -4,6 +4,7 @@ package memory
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -61,9 +62,63 @@ func (s *Service) Record(accountID string, chatID int64, chatType string, sender
 }
 
 func (s *Service) RecordWithMeta(accountID string, chatID int64, chatType string, senderID int64, senderName, role, content string, tgMsgID, replyToID int, replyQuote, mediaPath, mediaMIME string) error {
-	_, err := s.st.DB().Exec(`INSERT INTO messages(account_id,chat_id,chat_type,sender_id,sender_name,role,content,tg_msg_id,reply_to_id,reply_quote,media_path,media_mime,created_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, accountID, chatID, chatType, senderID, senderName, role, content, tgMsgID, replyToID, replyQuote, mediaPath, mediaMIME, store.Now())
+	state := ""
+	if role == "user" && tgMsgID > 0 {
+		state = "pending"
+	}
+	_, err := s.st.DB().Exec(`INSERT INTO messages(account_id,chat_id,chat_type,sender_id,sender_name,role,content,tg_msg_id,reply_to_id,reply_quote,media_path,media_mime,created_at,turn_state)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, accountID, chatID, chatType, senderID, senderName, role, content, tgMsgID, replyToID, replyQuote, mediaPath, mediaMIME, store.Now(), state)
 	return err
+}
+
+// FindUserByTGMsgID looks up a recorded incoming (role=user) Telegram message.
+func (s *Service) FindUserByTGMsgID(accountID string, chatID int64, tgMsgID int) (*Entry, error) {
+	if tgMsgID <= 0 {
+		return nil, sql.ErrNoRows
+	}
+	var e Entry
+	err := s.st.DB().QueryRow(`SELECT id,role,sender_name,sender_id,content,tg_msg_id,reply_to_id,reply_quote,media_path,media_mime,created_at
+		FROM messages WHERE account_id=? AND chat_id=? AND tg_msg_id=? AND role='user' ORDER BY id DESC LIMIT 1`,
+		accountID, chatID, tgMsgID).Scan(&e.ID, &e.Role, &e.Sender, &e.SenderID, &e.Content,
+		&e.TGMsgID, &e.ReplyToID, &e.ReplyQuote, &e.MediaPath, &e.MediaMIME, &e.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &e, nil
+}
+
+// ApplyEdit replaces the stored text of a recorded incoming message with
+// the edited text and stamps edited_at. It returns the previous text and
+// the message's turn state (pending | replied | silent | "").
+func (s *Service) ApplyEdit(accountID string, chatID int64, tgMsgID int, newText string) (oldText, turnState string, found bool, err error) {
+	e, ferr := s.FindUserByTGMsgID(accountID, chatID, tgMsgID)
+	if ferr != nil {
+		if errors.Is(ferr, sql.ErrNoRows) {
+			return "", "", false, nil
+		}
+		return "", "", false, ferr
+	}
+	_ = s.st.DB().QueryRow(`SELECT turn_state FROM messages WHERE id=?`, e.ID).Scan(&turnState)
+	if _, err = s.st.DB().Exec(`UPDATE messages SET content=?, edited_at=? WHERE id=?`, newText, store.Now(), e.ID); err != nil {
+		return e.Content, turnState, true, err
+	}
+	return e.Content, turnState, true, nil
+}
+
+// SetTurnState records the outcome of the turn that contained the given
+// incoming Telegram messages. onlyPending restricts the update to rows
+// still marked pending.
+func (s *Service) SetTurnState(accountID string, chatID int64, tgMsgIDs []int, state string, onlyPending bool) {
+	for _, id := range tgMsgIDs {
+		if id <= 0 {
+			continue
+		}
+		q := `UPDATE messages SET turn_state=? WHERE account_id=? AND chat_id=? AND tg_msg_id=? AND role='user'`
+		if onlyPending {
+			q += ` AND turn_state='pending'`
+		}
+		_, _ = s.st.DB().Exec(q, state, accountID, chatID, id)
+	}
 }
 
 // FindByTGMsgID looks up a previously recorded Telegram message in a chat.

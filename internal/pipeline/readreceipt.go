@@ -157,14 +157,17 @@ func (s *Service) OnButtonClick(msg core.IncomingMessage) {
 		}
 	}
 	if msg.IsOperator && s.handleRemember(msg) {
+		s.markConsumed(msg)
 		return
 	}
 	if msg.IsOperator && msg.ChatType == "private" {
 		if handled := s.handleOperatorCommand(msg); handled {
+			s.markConsumed(msg)
 			return
 		}
 	}
 	if s.matchAskButton(msg) {
+		s.markConsumed(msg)
 		return
 	}
 	msg = stripAskButtonTag(msg)

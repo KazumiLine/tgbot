@@ -559,11 +559,15 @@ type policyIn struct {
 	FullAccess *bool  `json:"full_access"`
 	Selective  *bool  `json:"selective"`
 	Rules      string `json:"rules"`
+	// SelectiveConditions: natural-language conditions for replying in a
+	// selective group to messages that neither @mention nor reply to the
+	// assistant. Pointer so older clients that omit it keep the stored value.
+	SelectiveConditions *string `json:"selective_conditions"`
 }
 
 func (s *Server) listPolicies(w http.ResponseWriter, r *http.Request) {
 	s.listByAccount(w, r, "chat_policies",
-		"id,account_id,chat_id,chat_type,title,accepted,full_access,selective,rules,created_at")
+		"id,account_id,chat_id,chat_type,title,accepted,full_access,selective,rules,selective_conditions,created_at")
 }
 func (s *Server) createPolicy(w http.ResponseWriter, r *http.Request) {
 	var in policyIn
@@ -571,12 +575,20 @@ func (s *Server) createPolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := secrets.NewID()
-	_, err := s.Store.DB().Exec(`INSERT INTO chat_policies(id,account_id,chat_id,chat_type,title,accepted,full_access,selective,rules,created_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(account_id,chat_id) DO UPDATE SET
+	conds := ""
+	if in.SelectiveConditions != nil {
+		conds = *in.SelectiveConditions
+	}
+	q := `INSERT INTO chat_policies(id,account_id,chat_id,chat_type,title,accepted,full_access,selective,rules,selective_conditions,created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(account_id,chat_id) DO UPDATE SET
 		chat_type=excluded.chat_type,title=excluded.title,accepted=excluded.accepted,
-		full_access=excluded.full_access,selective=excluded.selective,rules=excluded.rules`,
+		full_access=excluded.full_access,selective=excluded.selective,rules=excluded.rules`
+	if in.SelectiveConditions != nil {
+		q += `,selective_conditions=excluded.selective_conditions`
+	}
+	_, err := s.Store.DB().Exec(q,
 		id, in.AccountID, in.ChatID, in.ChatType, in.Title, boolInt(in.Accepted, 1),
-		boolInt(in.FullAccess, 0), boolInt(in.Selective, 1), in.Rules, store.Now())
+		boolInt(in.FullAccess, 0), boolInt(in.Selective, 1), in.Rules, conds, store.Now())
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -588,9 +600,16 @@ func (s *Server) updatePolicy(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
-	_, err := s.Store.DB().Exec(`UPDATE chat_policies SET chat_type=?,title=?,accepted=?,full_access=?,selective=?,rules=? WHERE id=?`,
-		in.ChatType, in.Title, boolInt(in.Accepted, 1), boolInt(in.FullAccess, 0),
-		boolInt(in.Selective, 1), in.Rules, r.PathValue("id"))
+	var err error
+	if in.SelectiveConditions != nil {
+		_, err = s.Store.DB().Exec(`UPDATE chat_policies SET chat_type=?,title=?,accepted=?,full_access=?,selective=?,rules=?,selective_conditions=? WHERE id=?`,
+			in.ChatType, in.Title, boolInt(in.Accepted, 1), boolInt(in.FullAccess, 0),
+			boolInt(in.Selective, 1), in.Rules, *in.SelectiveConditions, r.PathValue("id"))
+	} else {
+		_, err = s.Store.DB().Exec(`UPDATE chat_policies SET chat_type=?,title=?,accepted=?,full_access=?,selective=?,rules=? WHERE id=?`,
+			in.ChatType, in.Title, boolInt(in.Accepted, 1), boolInt(in.FullAccess, 0),
+			boolInt(in.Selective, 1), in.Rules, r.PathValue("id"))
+	}
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -969,15 +988,15 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 		wcPID = s.Wallet.WCProjectID()
 	}
 	writeJSON(w, 200, map[string]any{
-		"global_instructions":      s.Store.GetSetting("global_instructions"),
-		"web_search_url":           s.Store.GetSetting("web_search_url"),
-		"energy_provider":          s.Store.GetSetting("energy_provider"),
-		"eth_rpc_url":              s.Store.GetSetting("eth_rpc_url"),
-		"walletconnect_project_id": wcPID,
-		"tron_grid_api_key_set":    s.Store.GetSetting("tron_grid_api_key_enc") != "",
-		"cursor_api_key_set":       s.Store.GetSetting("cursor_api_key_enc") != "",
-		"tronsave_api_key_set":     s.Store.GetSetting("tronsave_api_key_enc") != "",
-		"catfee_api_key_set":       s.Store.GetSetting("catfee_api_key_enc") != "",
+		"global_instructions":         s.Store.GetSetting("global_instructions"),
+		"web_search_url":              s.Store.GetSetting("web_search_url"),
+		"energy_provider":             s.Store.GetSetting("energy_provider"),
+		"eth_rpc_url":                 s.Store.GetSetting("eth_rpc_url"),
+		"walletconnect_project_id":    wcPID,
+		"tron_grid_api_key_set":       s.Store.GetSetting("tron_grid_api_key_enc") != "",
+		"cursor_api_key_set":          s.Store.GetSetting("cursor_api_key_enc") != "",
+		"tronsave_api_key_set":        s.Store.GetSetting("tronsave_api_key_enc") != "",
+		"catfee_api_key_set":          s.Store.GetSetting("catfee_api_key_enc") != "",
 		"helper_bot_token_set":        s.Store.GetSetting("helper_bot_token_enc") != "",
 		"helper_bot_username":         s.helperBotUsername(),
 		"public_base_url":             s.Store.GetSetting("public_base_url"),

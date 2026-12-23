@@ -272,6 +272,7 @@ func run() error {
 	inlineSvc.Start(context.Background())
 
 	tgMgr := telegram.NewManager(pipe.OnMessage, saveSession)
+	tgMgr.SetEditHandler(pipe.OnEdit)
 	tgMgr.DataDir = cfg.DataDir
 	tgMgr.BioCheck = func(accountID string) bool {
 		var v int

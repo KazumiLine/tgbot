@@ -73,7 +73,13 @@ func (p *progressForwarder) onText(ctx context.Context, text string) {
 		return
 	}
 	t := strings.TrimSpace(text)
+	if p.s.withholdStaleReply(p.acct.ID, p.msg.ChatID) {
+		return
+	}
 	sentID := p.s.sendBubblesPaced(ctx, p.acct.ID, p.msg.ChatID, t, p.replyTo, false)
+	if sentID != 0 {
+		p.s.noteTurnReplied(p.acct.ID, p.msg.ChatID)
+	}
 	_ = p.s.Memory.Record(p.acct.ID, p.msg.ChatID, p.msg.ChatType, 0, p.acct.Name, "assistant", t, sentID)
 }
 

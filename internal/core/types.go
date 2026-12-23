@@ -29,6 +29,11 @@ type IncomingMessage struct {
 	MediaMIME        string
 	IsOperator       bool
 	At               time.Time
+	// Edited marks a Telegram message-edit update (the text is the new
+	// text). EditHide is Telegram's flag for edits not shown as edited
+	// to users (e.g. link-preview generation).
+	Edited   bool
+	EditHide bool
 }
 
 // Dialog is a chat summary for admin/policy selection.

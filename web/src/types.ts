@@ -75,6 +75,7 @@ export interface ChatPolicy {
   full_access: boolean;
   selective: boolean;
   rules: string;
+  selective_conditions?: string;
 }
 
 export interface ToolPermission {
