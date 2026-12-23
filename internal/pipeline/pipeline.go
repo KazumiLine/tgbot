@@ -621,103 +621,19 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 			initiator = "operator"
 		}
 	}
-	// Budget gate before any model spend.
-	if err := s.checkBudget(ctx, acct); err != nil {
-		// Budget pause is an internal condition: logged for the admin
-		// Logs page, never posted into the chat.
-		s.Store.LogChat("error", acct.ID, msg.ChatID, "run paused: "+err.Error()+" (not sent to chat)")
-		return "", err
-	}
-	instruction := s.buildInstruction(acct, msg, pol)
-	// Compress before building history so a chat that already reached the
-	// threshold (e.g. one summarized under the old rules) starts this turn
-	// from the compressed, stable prefix.
-	if opts.historyOverride == nil {
-		s.maybeCompact(ctx, acct, msg.ChatID)
-	}
-	buildHist := func() []*agent.Message {
-		var history []*agent.Message
-		if opts.historyOverride != nil {
-			history = append(history, opts.historyOverride...)
-		} else {
-			history = s.buildHistoryBatch(ctx, acct, msg, opts.batch)
-			if opts.overridePrompt != "" {
-				history = append(history, agent.UserMessage(opts.overridePrompt))
-			}
-		}
-		return history
-	}
-	history := buildHist()
-	// Compaction thrash guard: if estimated context (chars/2 approx)
-	// exceeds the limit, compact once and re-check; still over means
-	// stop and report — never silently truncate.
-	limit := s.contextTokenLimit()
-	if est := estimateContext(instruction, history); est > limit {
-		s.compact(ctx, acct, msg.ChatID, 10, 10)
-		history = buildHist()
-		if est2 := estimateContext(instruction, history); est2 > limit {
-			reason := fmt.Sprintf(
-				"context compaction thrash: estimated %d tokens > limit %d after compaction (estimate=runes/2); run stopped",
-				est2, limit)
-			s.Store.LogChat("error", acct.ID, msg.ChatID, "run stopped: "+reason+" (not sent to chat)")
-			s.Store.Audit(acct.ID, initiator, "compaction_thrash", "", "", reason)
-			return "", fmt.Errorf("%s", reason)
-		}
-	}
-
-	var deps *tools.Deps
-	if s.ToolsDeps != nil {
-		deps = s.ToolsDeps(acct.ID)
-	}
-	if deps == nil {
-		deps = &tools.Deps{Store: s.Store, Memory: s.Memory}
-	}
-	if s.BridgeFor != nil {
-		if b, ok := s.BridgeFor(acct.ID); ok {
-			deps.Bridge = b
-		}
-	}
 	runID := secrets.NewID()
-	tc := core.ToolContext{AccountID: acct.ID, ChatID: msg.ChatID, ChatType: msg.ChatType,
-		Initiator: initiator, SenderID: msg.SenderID, SenderName: msg.SenderName,
-		FullAccess: opts.fullAccess || msg.IsOperator,
-		ReadOnly:   opts.readOnly, RunID: runID,
-		UserText: s.cursorUserText(msg, opts)}
-	// Handoff execution + tool narrowing selector injection.
-	depth := opts.handoffDepth
-	deps.HandoffDepth = depth
-	deps.Handoff = func(hctx context.Context, htc core.ToolContext, to, task, bounds, expected string) (string, error) {
-		return s.handoff(hctx, htc, to, task, bounds, expected, depth)
-	}
-	deps.SpawnSubagent = func(sctx context.Context, stc core.ToolContext, task, expected string, readOnly bool) (string, error) {
-		return s.spawnSubagent(sctx, stc, task, expected, readOnly, depth)
-	}
-	deps.ToolSelector = s.makeToolSelector(ctx, acct)
-	if deps.RequestApproval == nil {
-		deps.RequestApproval = s.RequestApproval
-	}
-	if deps.NotifyOperator == nil {
-		deps.NotifyOperator = s.NotifyOperator
-		if deps.NotifyOperatorMessage == nil {
-			deps.NotifyOperatorMessage = s.NotifyOperatorMessage
-		}
-		if deps.SendOperatorQuestion == nil {
-			deps.SendOperatorQuestion = s.SendOperatorQuestion
-		}
-	}
-
+	// Live Job & per-loop tracking (Muse-style observability + admin cancel).
+	// The job row is created here, at the very start of the turn, before
+	// the budget check, history compaction and tool selection (which may
+	// each call a model), so the admin job list shows the turn while it
+	// is still waiting on those pre-run steps. The deferred FinishJob
+	// below closes it on every later return path.
+	parentCtx := ctx
+	var currentIter atomic.Int32
 	query := msg.Text
 	if opts.overridePrompt != "" {
 		query = opts.overridePrompt
 	}
-	toolList := toolRegistry{deps: deps, tc: tc}.ToolsForQuery(query)
-
-	s.setActive(acct.ID, activeRun{ChatID: msg.ChatID, Initiator: initiator, RunID: runID})
-	defer s.clearActive(acct.ID, runID)
-
-	// Live Job & per-loop tracking (Muse-style observability + admin cancel).
-	parentCtx := ctx
-	var currentIter atomic.Int32
 	jobFinalized := false
 	jobStatus := "done"
 	jobReply := ""
@@ -759,6 +675,104 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 				s.Jobs.FinishJob(runID, jobStatus, jobReply, jobErrText)
 			}
 		}()
+	}
+	// Budget gate before any model spend.
+	if err := s.checkBudget(ctx, acct); err != nil {
+		// Budget pause is an internal condition: logged for the admin
+		// Logs page, never posted into the chat.
+		s.Store.LogChat("error", acct.ID, msg.ChatID, "run paused: "+err.Error()+" (not sent to chat)")
+		jobStatus = "failed"
+		jobErrText = "run paused: " + err.Error()
+		return "", err
+	}
+	instruction := s.buildInstruction(acct, msg, pol)
+	// Compress before building history so a chat that already reached the
+	// threshold (e.g. one summarized under the old rules) starts this turn
+	// from the compressed, stable prefix.
+	if opts.historyOverride == nil {
+		s.maybeCompact(ctx, acct, msg.ChatID)
+	}
+	buildHist := func() []*agent.Message {
+		var history []*agent.Message
+		if opts.historyOverride != nil {
+			history = append(history, opts.historyOverride...)
+		} else {
+			history = s.buildHistoryBatch(ctx, acct, msg, opts.batch)
+			if opts.overridePrompt != "" {
+				history = append(history, agent.UserMessage(opts.overridePrompt))
+			}
+		}
+		return history
+	}
+	history := buildHist()
+	// Compaction thrash guard: if estimated context (chars/2 approx)
+	// exceeds the limit, compact once and re-check; still over means
+	// stop and report — never silently truncate.
+	limit := s.contextTokenLimit()
+	if est := estimateContext(instruction, history); est > limit {
+		s.compact(ctx, acct, msg.ChatID, 10, 10)
+		history = buildHist()
+		if est2 := estimateContext(instruction, history); est2 > limit {
+			reason := fmt.Sprintf(
+				"context compaction thrash: estimated %d tokens > limit %d after compaction (estimate=runes/2); run stopped",
+				est2, limit)
+			s.Store.LogChat("error", acct.ID, msg.ChatID, "run stopped: "+reason+" (not sent to chat)")
+			s.Store.Audit(acct.ID, initiator, "compaction_thrash", "", "", reason)
+			jobStatus = "failed"
+			jobErrText = reason
+			if s.Jobs != nil {
+				s.Jobs.RecordStep(runID, 0, "error", "", reason, 0, true)
+			}
+			return "", fmt.Errorf("%s", reason)
+		}
+	}
+
+	var deps *tools.Deps
+	if s.ToolsDeps != nil {
+		deps = s.ToolsDeps(acct.ID)
+	}
+	if deps == nil {
+		deps = &tools.Deps{Store: s.Store, Memory: s.Memory}
+	}
+	if s.BridgeFor != nil {
+		if b, ok := s.BridgeFor(acct.ID); ok {
+			deps.Bridge = b
+		}
+	}
+	tc := core.ToolContext{AccountID: acct.ID, ChatID: msg.ChatID, ChatType: msg.ChatType,
+		Initiator: initiator, SenderID: msg.SenderID, SenderName: msg.SenderName,
+		FullAccess: opts.fullAccess || msg.IsOperator,
+		ReadOnly:   opts.readOnly, RunID: runID,
+		UserText: s.cursorUserText(msg, opts)}
+	// Handoff execution + tool narrowing selector injection.
+	depth := opts.handoffDepth
+	deps.HandoffDepth = depth
+	deps.Handoff = func(hctx context.Context, htc core.ToolContext, to, task, bounds, expected string) (string, error) {
+		return s.handoff(hctx, htc, to, task, bounds, expected, depth)
+	}
+	deps.SpawnSubagent = func(sctx context.Context, stc core.ToolContext, task, expected string, readOnly bool) (string, error) {
+		return s.spawnSubagent(sctx, stc, task, expected, readOnly, depth)
+	}
+	deps.ToolSelector = s.makeToolSelector(ctx, acct)
+	if deps.RequestApproval == nil {
+		deps.RequestApproval = s.RequestApproval
+	}
+	if deps.NotifyOperator == nil {
+		deps.NotifyOperator = s.NotifyOperator
+		if deps.NotifyOperatorMessage == nil {
+			deps.NotifyOperatorMessage = s.NotifyOperatorMessage
+		}
+		if deps.SendOperatorQuestion == nil {
+			deps.SendOperatorQuestion = s.SendOperatorQuestion
+		}
+	}
+
+	toolList := toolRegistry{deps: deps, tc: tc}.ToolsForQuery(query)
+
+	s.setActive(acct.ID, activeRun{ChatID: msg.ChatID, Initiator: initiator, RunID: runID})
+	defer s.clearActive(acct.ID, runID)
+
+	if s.Jobs != nil {
 		deps.OnToolStart = func(rID, toolName, argsJSON string) {
 			if rID != runID {
 				return
