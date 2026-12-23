@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/cloudwego/eino/components/model"
+	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -113,16 +115,132 @@ func parseReplanResponse(raw string) (*replanOutput, error) {
 	return &out, nil
 }
 
-const plannerSystemPrompt = `你是任務規劃器。根據對話脈絡與使用者的要求，決定是否需要分步驟執行，並只輸出嚴格 JSON（不要有任何多餘說明文字）。
+const submitPlanToolName = "submit_plan"
 
-輸出格式：
-{"mode":"plan","ack":"一句極短自然的開場進度，例如「我幫你查一下 log 跟服務狀態」","steps":["步驟1","步驟2"]}
+// planDecisionGuide is appended to the system instruction of the initial
+// ReAct pass only. The model itself decides whether to answer directly or
+// to submit a plan; there is no separate planner call and no keyword rule.
+const planDecisionGuide = `
 
-規則：
-1. 若問題很單純（閒聊、或 1～2 個工具呼叫就能直接回答），輸出 {"mode":"direct","ack":"","steps":[]}。
-2. 若對方要求修改程式碼、改伺服器檔案、寫入或修改資料庫（INSERT/UPDATE/DELETE/SQL）、或交給 Cursor，一律輸出 {"mode":"direct","ack":"","steps":[]}，絕對不要先規劃或自己排查。
-3. 需要多步驟排查、交叉比對或分階段驗證時，輸出 {"mode":"plan", ...}，列出 2 到 6 個精簡、具體、可執行且不重複的步驟。
-4. ack 保持 20 字以內的台灣口語，不列檔名或技術細節。`
+<plan-decision>
+你可以自己判斷這次要直接回覆，還是先提出計劃：
+1. 能直接處理的就直接做完並回覆：閒聊、簡單查詢、一兩次工具呼叫就能回答的問題。
+2. 對方要求修改程式碼、改伺服器檔案、寫入或修改資料庫（INSERT/UPDATE/DELETE/SQL）、或明確要交給 Cursor 的事，一律直接用 cursor_task 處理（照原本規則把對方原話交給 Cursor），不要呼叫 submit_plan，也不要先規劃或自己排查。
+3. 只有當這件事需要分好幾個步驟排查、交叉比對或多階段驗證時，才呼叫 submit_plan 提出 2 到 6 個步驟。判斷依據是這件事要不要分好幾步做，不是最後回覆的長短。
+4. 呼叫 submit_plan 時不要輸出計劃內容文字，也不要同時呼叫其他工具。
+5. 不需要計劃時，絕對不要呼叫 submit_plan。
+</plan-decision>`
+
+const submitPlanToolDesc = `提出一個分步驟執行的計劃。只在這件事需要分好幾個步驟排查、交叉比對或多階段驗證時呼叫；判斷依據是要不要分好幾步做，不是回覆長短。` +
+	`閒聊、簡單查詢、一兩次工具呼叫就能回答的問題，直接回答，不要呼叫。` +
+	`修改程式碼、改伺服器檔案、寫入或修改資料庫（SQL）、或要交給 Cursor 的事，直接用 cursor_task 處理，不要呼叫。` +
+	`呼叫後系統會依計劃逐步執行，最後整理成簡短回覆。`
+
+// submitPlanTool lets the initial ReAct pass hand a plan to the
+// plan-execute-replan loop. It is configured ReturnDirectly, so the loop
+// ends right after it is called without another model call. It is only
+// offered on the initial pass, never inside plan steps.
+type submitPlanTool struct {
+	mu     sync.Mutex
+	called bool
+	args   string
+}
+
+func (t *submitPlanTool) Info(context.Context) (*schema.ToolInfo, error) {
+	return &schema.ToolInfo{
+		Name: submitPlanToolName,
+		Desc: submitPlanToolDesc,
+		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
+			"steps": {
+				Type:     schema.Array,
+				ElemInfo: &schema.ParameterInfo{Type: schema.String},
+				Desc:     "2 到 6 個精簡、具體、可執行且不重複的步驟",
+				Required: true,
+			},
+			"ack": {
+				Type: schema.String,
+				Desc: "一句 20 字以內的台灣口語開場進度，例如「我幫你查一下 log 跟服務狀態」，不列檔名或技術細節",
+			},
+		}),
+	}, nil
+}
+
+func (t *submitPlanTool) InvokableRun(_ context.Context, args string, _ ...tool.Option) (string, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.called {
+		t.called = true
+		t.args = args
+	}
+	return "plan received", nil
+}
+
+func (t *submitPlanTool) submitted() (bool, string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.called, t.args
+}
+
+// parseSubmittedPlan parses submit_plan arguments. Steps may arrive as a
+// JSON array or, loosely, as one newline-separated string.
+func parseSubmittedPlan(raw string) (*planOutput, error) {
+	var in struct {
+		Ack   string          `json:"ack"`
+		Steps json.RawMessage `json:"steps"`
+	}
+	if err := json.Unmarshal([]byte(extractJSONObject(raw)), &in); err != nil {
+		return nil, err
+	}
+	out := &planOutput{Mode: "plan", Ack: strings.TrimSpace(in.Ack)}
+	var steps []string
+	if len(in.Steps) > 0 {
+		if err := json.Unmarshal(in.Steps, &steps); err != nil {
+			var one string
+			if err2 := json.Unmarshal(in.Steps, &one); err2 != nil {
+				return nil, err
+			}
+			steps = strings.Split(one, "\n")
+		}
+	}
+	for _, st := range steps {
+		st = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(st), "-*0123456789.、) "))
+		if st != "" {
+			out.Steps = append(out.Steps, st)
+		}
+	}
+	return out, nil
+}
+
+// textualPlanSignal detects a plan the model wrote as its reply text
+// instead of calling submit_plan, so plan JSON is never shown to the user.
+// It only fires when the whole reply is a JSON object carrying a "steps"
+// key (optionally fenced).
+func textualPlanSignal(text string) (*planOutput, bool) {
+	s := strings.TrimSpace(text)
+	fence := "```"
+	if !(strings.HasPrefix(s, "{") || strings.HasPrefix(s, fence)) {
+		return nil, false
+	}
+	if !(strings.HasSuffix(s, "}") || strings.HasSuffix(s, fence)) {
+		return nil, false
+	}
+	obj := extractJSONObject(s)
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(obj), &probe); err != nil {
+		return nil, false
+	}
+	if _, ok := probe["steps"]; !ok {
+		return nil, false
+	}
+	plan, err := parsePlanResponse(s)
+	if err != nil {
+		return nil, true
+	}
+	if plan.Mode == "direct" {
+		return nil, true
+	}
+	return plan, true
+}
 
 const replannerSystemPrompt = `你是執行檢查與重規劃器。每完成一個步驟後，根據目前查到的實際結果，決定接下來怎麼做，並只輸出嚴格 JSON（不要有任何多餘說明文字）。
 
@@ -137,44 +255,6 @@ action 選項：
 規則：
 - 若已找到明確根因或答案，直接選 "finish"，不必跑完多餘步驟。
 - progress 可選，只在有重要轉向或新發現時寫一句 25 字內的簡短口語進度，平常留空字串。`
-
-func toolNamesSummary(ctx context.Context, tools []Tool) string {
-	names := make([]string, 0, len(tools))
-	for _, t := range tools {
-		if t == nil {
-			continue
-		}
-		if info, err := t.Info(ctx); err == nil && info != nil && info.Name != "" {
-			names = append(names, info.Name)
-		}
-	}
-	return strings.Join(names, ", ")
-}
-
-func recentHistorySnippet(history []*Message, maxMsgs int) string {
-	if len(history) == 0 {
-		return ""
-	}
-	start := len(history) - maxMsgs
-	if start < 0 {
-		start = 0
-	}
-	var sb strings.Builder
-	for _, m := range history[start:] {
-		if m == nil {
-			continue
-		}
-		t := strings.TrimSpace(m.Content)
-		if t == "" {
-			continue
-		}
-		if len([]rune(t)) > 400 {
-			t = string([]rune(t)[:400]) + "…"
-		}
-		fmt.Fprintf(&sb, "[%s] %s\n", m.Role, t)
-	}
-	return sb.String()
-}
 
 func formatExecutedSteps(done []executedStep) string {
 	var sb strings.Builder
@@ -253,9 +333,10 @@ func (r *Runner) runPlanExecute(ctx context.Context, accountID string, p Profile
 	}
 
 	userQuery := extractUserQuery(cfg, history)
-	// Whether to plan is decided by the planner model itself (mode
-	// "direct" vs "plan"), not by keyword rules. Only turns with no
-	// tools or no user text skip the planner without a model call.
+	// The request enters the normal ReAct loop directly. That first pass
+	// is offered submit_plan; whether to answer directly or to plan is the
+	// model's own decision (no separate planner call, no keyword rules).
+	// Turns with no tools or no user text run plain ReAct.
 	if len(tools) == 0 || strings.TrimSpace(userQuery) == "" {
 		emitPlan("plan_skip", "reason=no_tools_or_empty")
 		return r.runSingleReAct(ctx, accountID, p, instruction, history, tools, maxIterations)
@@ -277,52 +358,116 @@ func (r *Runner) runPlanExecute(ctx context.Context, accountID string, p Profile
 		maxReplans = defaultPlanMaxReplans
 	}
 
+	// 1. Initial ReAct pass with submit_plan available.
+	sp := &submitPlanTool{}
+	firstTools := make([]Tool, 0, len(tools)+1)
+	for _, t := range tools {
+		if t == nil {
+			continue
+		}
+		if info, ierr := t.Info(ctx); ierr == nil && info != nil && info.Name == submitPlanToolName {
+			continue
+		}
+		firstTools = append(firstTools, t)
+	}
+	firstTools = append(firstTools, sp)
+	firstInstruction := instruction
+	if strings.TrimSpace(firstInstruction) != "" {
+		firstInstruction += "\n"
+	}
+	firstInstruction += planDecisionGuide
+
+	firstAg, aerr := r.newAgent(ctx, p, firstInstruction, firstTools, maxIterations,
+		map[string]bool{submitPlanToolName: true})
+	var first *Result
+	if aerr == nil {
+		first, aerr = firstAg.Run(ctx, accountID, history)
+	}
+	if aerr != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		r.emit(accountID, "run_error", aerr.Error())
+		return nil, aerr
+	}
+	if first == nil {
+		first = &Result{}
+	}
+
+	var totalUsage Usage
+	totalToolCalls := 0
+	addUsage := func(u Usage) {
+		totalUsage.Prompt += u.Prompt
+		totalUsage.Completion += u.Completion
+		totalUsage.Cached += u.Cached
+	}
+	addUsage(first.Usage)
+	totalToolCalls += first.ToolCalls
+	if called, _ := sp.submitted(); called && totalToolCalls > 0 {
+		// submit_plan is orchestration, not a real tool use.
+		totalToolCalls--
+	}
+
+	// fallbackDirect answers without planning. If the first pass already
+	// produced a usable reply that is not plan JSON, reuse it (no extra
+	// model call); otherwise run one plain ReAct pass without submit_plan.
+	fallbackDirect := func(reason string, planSignaled bool) (*Result, error) {
+		emitPlan("plan_fallback", "reason="+reason)
+		txt := strings.TrimSpace(first.Text)
+		// After a plan signal, any first-pass text is at most an ack or
+		// plan JSON, never a real answer, so always rerun plain ReAct.
+		if txt != "" && !planSignaled {
+			if _, isPlan := textualPlanSignal(txt); !isPlan {
+				first.Text = txt
+				first.Usage = totalUsage
+				first.ToolCalls = totalToolCalls
+				return first, nil
+			}
+		}
+		res, rerr := r.runSingleReAct(ctx, accountID, p, instruction, history, tools, maxIterations)
+		if res != nil {
+			addUsage(res.Usage)
+			res.Usage = totalUsage
+			res.ToolCalls += totalToolCalls
+		}
+		return res, rerr
+	}
+
+	var plan *planOutput
+	if called, args := sp.submitted(); called {
+		parsed, perr := parseSubmittedPlan(args)
+		if perr != nil {
+			return fallbackDirect("malformed_submit_plan", true)
+		}
+		plan = parsed
+	} else if tp, isPlan := textualPlanSignal(first.Text); isPlan {
+		if tp == nil {
+			return fallbackDirect("malformed_plan_text", true)
+		}
+		plan = tp
+		emitPlan("plan_signal_text", "model wrote plan JSON as reply")
+	} else {
+		emitPlan("plan_skip", "reason=direct_reply")
+		first.Usage = totalUsage
+		return first, nil
+	}
+	if len(plan.Steps) <= 1 {
+		return fallbackDirect("single_step_plan", true)
+	}
+	if cfg.HasCursorOutcome != nil && cfg.HasCursorOutcome() {
+		// The first pass already handed work to Cursor; keep its reply.
+		emitPlan("plan_cursor_handoff", "step=initial")
+		first.Usage = totalUsage
+		return first, nil
+	}
+
 	planProfile := p
 	if cfg.PlannerProfile != nil {
 		planProfile = *cfg.PlannerProfile
 	}
 	planModel, err := r.buildModel(ctx, accountID, planProfile)
 	if err != nil {
-		emitPlan("plan_fallback", "build_model_err="+err.Error())
-		return r.runSingleReAct(ctx, accountID, p, instruction, history, tools, maxIterations)
-	}
-
-	var totalUsage Usage
-	totalToolCalls := 0
-
-	// 1. Plan
-	plannerUser := fmt.Sprintf("可用工具：%s\n\n近期對話：\n%s\n目前要求：\n%s",
-		toolNamesSummary(ctx, tools), recentHistorySnippet(history, 6), userQuery)
-	planRaw, pu, perr := r.callPlanModel(ctx, accountID, planProfile, planModel, []*Message{
-		SystemMessage(plannerSystemPrompt),
-		UserMessage(plannerUser),
-	})
-	totalUsage.Prompt += pu.Prompt
-	totalUsage.Completion += pu.Completion
-	totalUsage.Cached += pu.Cached
-	if perr != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		emitPlan("plan_fallback", "planner_err="+perr.Error())
-		return r.runSingleReAct(ctx, accountID, p, instruction, history, tools, maxIterations)
-	}
-	plan, jerr := parsePlanResponse(planRaw)
-	if jerr != nil || plan.Mode == "direct" || len(plan.Steps) <= 1 {
-		reason := "direct"
-		if jerr != nil {
-			reason = "parse_err"
-		} else if plan.Mode != "direct" && len(plan.Steps) <= 1 {
-			reason = "single_step"
-		}
-		emitPlan("plan_skip", "reason=planner_"+reason)
-		res, rerr := r.runSingleReAct(ctx, accountID, p, instruction, history, tools, maxIterations)
-		if res != nil {
-			res.Usage.Prompt += totalUsage.Prompt
-			res.Usage.Completion += totalUsage.Completion
-			res.Usage.Cached += totalUsage.Cached
-		}
-		return res, rerr
+		return fallbackDirect("build_model_err="+err.Error(), true)
 	}
 
 	remaining := plan.Steps

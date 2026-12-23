@@ -53,11 +53,12 @@ type RunHooks struct {
 // PlanExecConfig configures the hybrid plan-execute-replan + ReAct loop.
 type PlanExecConfig struct {
 	Enabled bool
-	// UserQuery is the raw user text for this turn, used by the fast
-	// planning gate so volatile tail context messages are not misread.
+	// UserQuery is the raw user text for this turn, shown to the
+	// replanner so volatile tail context messages are not misread.
 	UserQuery string
-	// PlannerProfile optionally overrides the model used for planning,
-	// replanning, and synthesis; nil reuses the main run profile.
+	// PlannerProfile optionally overrides the model used for replanning
+	// and final synthesis; nil reuses the main run profile. Whether to
+	// plan is decided by the main model inside the initial ReAct pass.
 	PlannerProfile *Profile
 	// MaxSteps caps the number of steps in one plan (default 6).
 	MaxSteps int
