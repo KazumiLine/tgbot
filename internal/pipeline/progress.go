@@ -177,6 +177,8 @@ func (p *progressForwarder) deliverFinal(ctx context.Context, text string, paced
 		if b, ok := p.s.BridgeFor(p.acct.ID); ok {
 			bubbles := SplitBubbles(text)
 			if len(bubbles) > 0 {
+				// Keep typing until the progress message becomes the final reply.
+				stopTypingBeforeDelivery(ctx)
 				if err := b.EditText(ctx, p.msg.ChatID, msgID, bubbles[0]); err == nil {
 					p.mu.Lock()
 					p.lastText = bubbles[0]

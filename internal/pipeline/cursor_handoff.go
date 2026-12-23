@@ -66,7 +66,7 @@ func cursorOutcomeText(co tools.CursorOutcome) string {
 
 // sendCursorOutcomeAfterFailure reports a cursor_task outcome when the
 // agent run itself failed, because run errors are otherwise only logged.
-func (s *Service) sendCursorOutcomeAfterFailure(acct *Account, msg core.IncomingMessage, co tools.CursorOutcome, progressList ...*progressForwarder) {
+func (s *Service) sendCursorOutcomeAfterFailure(turnCtx context.Context, acct *Account, msg core.IncomingMessage, co tools.CursorOutcome, progressList ...*progressForwarder) {
 	var progress *progressForwarder
 	if len(progressList) > 0 {
 		progress = progressList[0]
@@ -77,6 +77,8 @@ func (s *Service) sendCursorOutcomeAfterFailure(acct *Account, msg core.Incoming
 	if text == "" {
 		return
 	}
+	// Typing (if the turn showed it) stops right before this notice goes out.
+	stopTypingBeforeDelivery(turnCtx)
 	var sentID int
 	if progress != nil && progress.hasMessage() {
 		sentID = progress.deliverFinal(ctx, text, false)

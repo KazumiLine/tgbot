@@ -129,7 +129,7 @@ func TestCursorFailureAfterRunErrorIsSent(t *testing.T) {
 	env.runner.genFunc = func(system, user string) (string, error) {
 		return "", errors.New("utility down")
 	}
-	env.svc.sendCursorOutcomeAfterFailure(acct, msg, tools.CursorOutcome{Reply: "Cursor 已完成的總結", Err: "cursor exit: signal: killed"})
+	env.svc.sendCursorOutcomeAfterFailure(context.Background(), acct, msg, tools.CursorOutcome{Reply: "Cursor 已完成的總結", Err: "cursor exit: signal: killed"})
 	j := env.bridge.joined()
 	if !strings.Contains(j, "Cursor 沒跑完") || strings.Contains(j, "Cursor 已完成的總結") {
 		t.Fatalf("failure outcome not sent briefly: %q", j)
@@ -151,7 +151,7 @@ func TestCursorFailureSummaryIsShort(t *testing.T) {
 		}
 		return "{}", nil
 	}
-	env.svc.sendCursorOutcomeAfterFailure(acct, msg, tools.CursorOutcome{Reply: "Cursor 已完成的總結", Err: "cursor exit: signal: killed"})
+	env.svc.sendCursorOutcomeAfterFailure(context.Background(), acct, msg, tools.CursorOutcome{Reply: "Cursor 已完成的總結", Err: "cursor exit: signal: killed"})
 	j := env.bridge.joined()
 	if !strings.Contains(j, "Cursor 中途停了，沒跑完。") || strings.Contains(j, "Cursor 已完成的總結") {
 		t.Fatalf("failure outcome not summarized: %q", j)

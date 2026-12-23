@@ -188,8 +188,10 @@ func TestHumanPacingReadTypingAndBubbles(t *testing.T) {
 	if strings.Index(ev, "read") > strings.Index(ev, "send") {
 		t.Fatalf("read must precede send: %s", ev)
 	}
-	// read pause (>=5ms) + typing (>=20ms) + 2 bubble pauses (>=5ms each)
-	if elapsed < 35*time.Millisecond {
+	// read pause (>=5ms) + 2 bubble pauses (>=5ms each). The pre-send
+	// typing wait is skipped because the turn's typing refresher already
+	// showed typing while thinking.
+	if elapsed < 15*time.Millisecond {
 		t.Fatalf("reply too fast: %v (%s)", elapsed, ev)
 	}
 	if elapsed > 3*time.Second {

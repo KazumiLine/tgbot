@@ -622,6 +622,15 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		}
 	}
 	runID := secrets.NewID()
+	// Show "typing…" from the start of an interactive chat turn (thinking,
+	// tools, Cursor) until the reply is delivered. Same condition as paced
+	// replies: an incoming chat message, attended, and sent to the chat.
+	if msg.MsgID > 0 && !isUnattended(initiator) && !opts.suppressSend {
+		if tr := s.startTypingRefresher(ctx, acct.ID, msg.ChatID); tr != nil {
+			defer tr.stop()
+			ctx = withTypingRefresher(ctx, tr)
+		}
+	}
 	// Live Job & per-loop tracking (Muse-style observability + admin cancel).
 	// The job row is created here, at the very start of the turn, before
 	// the budget check, history compaction and tool selection (which may
@@ -891,7 +900,7 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		// kill) must not vanish silently: tell the chat what Cursor
 		// produced, or that it failed.
 		if co, ok := deps.TakeCursorOutcome(runID); ok && !opts.suppressSend && msg.MsgID > 0 {
-			s.sendCursorOutcomeAfterFailure(acct, msg, co, progress)
+			s.sendCursorOutcomeAfterFailure(ctx, acct, msg, co, progress)
 		}
 		return "", err
 	}
@@ -1267,7 +1276,13 @@ func (s *Service) sendBubblesPaced(ctx context.Context, accountID string, chatID
 		sendTyping := func() { _ = b.SendTyping(ctx, chatID) }
 		switch {
 		case i == 0 && paced:
-			if !typingFor(ctx, sendTyping, typingDuration(p, len([]rune(text)))) {
+			// The refresher already showed typing while thinking: stop it
+			// right before sending and skip the extra pre-send typing wait.
+			if stopTypingBeforeDelivery(ctx) {
+				if ctx.Err() != nil {
+					return firstID
+				}
+			} else if !typingFor(ctx, sendTyping, typingDuration(p, len([]rune(text)))) {
 				return firstID
 			}
 		case i > 0:
