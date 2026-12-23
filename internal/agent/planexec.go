@@ -371,17 +371,19 @@ func (r *Runner) runPlanExecute(ctx context.Context, accountID string, p Profile
 		firstTools = append(firstTools, t)
 	}
 	firstTools = append(firstTools, sp)
-	firstInstruction := instruction
-	if strings.TrimSpace(firstInstruction) != "" {
-		firstInstruction += "\n"
-	}
-	firstInstruction += planDecisionGuide
+	// The plan-decision guide is appended as the last user message rather
+	// than to the system instruction, so the first pass keeps the same
+	// [system, history] prefix as the plan steps, replans and synthesis
+	// that follow and providers' prefix caches can reuse it.
+	firstHistory := make([]*Message, 0, len(history)+1)
+	firstHistory = append(firstHistory, history...)
+	firstHistory = append(firstHistory, UserMessage(strings.TrimSpace(planDecisionGuide)))
 
-	firstAg, aerr := r.newAgent(ctx, p, firstInstruction, firstTools, maxIterations,
+	firstAg, aerr := r.newAgent(ctx, p, instruction, firstTools, maxIterations,
 		map[string]bool{submitPlanToolName: true})
 	var first *Result
 	if aerr == nil {
-		first, aerr = firstAg.Run(ctx, accountID, history)
+		first, aerr = firstAg.Run(ctx, accountID, firstHistory)
 	}
 	if aerr != nil {
 		if ctx.Err() != nil {
@@ -461,6 +463,18 @@ func (r *Runner) runPlanExecute(ctx context.Context, accountID string, p Profile
 		return first, nil
 	}
 
+	// Findings from the first pass (tool calls made before submit_plan,
+	// or before a plan written as reply text) are carried into every
+	// plan step, replan and the final synthesis.
+	var carried []*Message
+	if ca, ok := firstAg.(*chatAgent); ok && ca.mw != nil {
+		trace, _ := ca.mw.snapshot()
+		carried = carryFirstPassMessages(trace, firstHistory)
+	}
+	if len(carried) > 0 {
+		emitPlan("plan_carry_first_pass", fmt.Sprintf("messages=%d", len(carried)))
+	}
+
 	planProfile := p
 	if cfg.PlannerProfile != nil {
 		planProfile = *cfg.PlannerProfile
@@ -529,8 +543,7 @@ func (r *Runner) runPlanExecute(ctx context.Context, accountID string, p Profile
 			"- 完成後簡潔列出這一步查到的具體事實、關鍵數值／錯誤訊息，或說明卡在哪裡。\n" +
 			"</plan-step>")
 
-		stepHistory := make([]*Message, 0, len(history)+1)
-		stepHistory = append(stepHistory, history...)
+		stepHistory := planPrefix("", history, carried)
 		stepHistory = append(stepHistory, UserMessage(sb.String()))
 
 		stepRes, serr := r.runSingleReAct(stepCtx, accountID, p, instruction, stepHistory, tools, stepMaxIter)
@@ -578,10 +591,11 @@ func (r *Runner) runPlanExecute(ctx context.Context, accountID string, p Profile
 		// 3. Evaluate / Replan after step.
 		replanUser := fmt.Sprintf("使用者原始要求：\n%s\n\n已完成步驟與結果：\n%s\n原定剩餘步驟：\n%s\n\n剩餘可重規劃次數：%d",
 			userQuery, formatExecutedSteps(executed), strings.Join(remaining, "\n- "), maxReplans-replanCount)
-		rpRaw, rpu, rperr := r.callPlanModel(ctx, accountID, planProfile, planModel, []*Message{
-			SystemMessage(replannerSystemPrompt),
-			UserMessage(replanUser),
-		})
+		// Same [system, history, carried] prefix as the steps; the
+		// replanner instructions move to the tail message.
+		rpMsgs := planPrefix(instruction, history, carried)
+		rpMsgs = append(rpMsgs, UserMessage(replannerSystemPrompt+"\n\n"+replanUser))
+		rpRaw, rpu, rperr := r.callPlanModel(ctx, accountID, planProfile, planModel, rpMsgs)
 		totalUsage.Prompt += rpu.Prompt
 		totalUsage.Completion += rpu.Completion
 		totalUsage.Cached += rpu.Cached
@@ -643,11 +657,7 @@ func (r *Runner) runPlanExecute(ctx context.Context, accountID string, p Profile
 			synthProfile = p
 		}
 	}
-	synthMsgs := make([]*Message, 0, len(history)+2)
-	if strings.TrimSpace(instruction) != "" {
-		synthMsgs = append(synthMsgs, SystemMessage(instruction))
-	}
-	synthMsgs = append(synthMsgs, history...)
+	synthMsgs := planPrefix(instruction, history, carried)
 	synthMsgs = append(synthMsgs, UserMessage(
 		"<plan-results>\n以下為多步驟排查與執行的實際結果：\n"+
 			formatExecutedSteps(executed)+
@@ -680,4 +690,98 @@ func (r *Runner) runPlanExecute(ctx context.Context, accountID string, p Profile
 		Usage:      totalUsage,
 		StopReason: lastStopReason,
 	}, nil
+}
+
+// planPrefix builds the shared prefix [system instruction?, history,
+// carried first-pass messages]. Pass instruction "" when the caller is a
+// ReAct run that prepends the system instruction itself.
+func planPrefix(instruction string, history, carried []*Message) []*Message {
+	out := make([]*Message, 0, len(history)+len(carried)+2)
+	if strings.TrimSpace(instruction) != "" {
+		out = append(out, SystemMessage(instruction))
+	}
+	out = append(out, history...)
+	out = append(out, carried...)
+	return out
+}
+
+// carryFirstPassMessages extracts the messages the initial ReAct pass
+// generated after its input (the conversation history plus the trailing
+// plan-decision guide), and removes the plan signal itself: the
+// submit_plan call with its "plan received" result, and a plan written as
+// reply text. Tool-call groups are kept only when every kept call has its
+// result, and submit_plan calls are dropped from parallel groups, so the
+// carried sequence stays valid for chat APIs.
+func carryFirstPassMessages(trace, input []*Message) []*Message {
+	start := 0
+	for start < len(trace) && trace[start] != nil && trace[start].Role == schema.System {
+		start++
+	}
+	start += len(input)
+	if start >= len(trace) {
+		return nil
+	}
+	gen := trace[start:]
+	var out []*Message
+	for i := 0; i < len(gen); {
+		m := gen[i]
+		if m == nil {
+			i++
+			continue
+		}
+		if m.Role == schema.Assistant && len(m.ToolCalls) > 0 {
+			j := i + 1
+			results := map[string]*Message{}
+			var order []*Message
+			for j < len(gen) && gen[j] != nil && gen[j].Role == schema.Tool {
+				results[gen[j].ToolCallID] = gen[j]
+				order = append(order, gen[j])
+				j++
+			}
+			var keepCalls []schema.ToolCall
+			var keepResults []*Message
+			complete := true
+			for k, tc := range m.ToolCalls {
+				if tc.Function.Name == submitPlanToolName {
+					continue
+				}
+				res, ok := results[tc.ID]
+				if !ok && tc.ID == "" && k < len(order) {
+					res, ok = order[k], true
+				}
+				if !ok {
+					complete = false
+					break
+				}
+				keepCalls = append(keepCalls, tc)
+				keepResults = append(keepResults, res)
+			}
+			if complete && len(keepCalls) > 0 {
+				cp := *m
+				cp.ToolCalls = keepCalls
+				out = append(out, &cp)
+				out = append(out, keepResults...)
+			}
+			i = j
+			continue
+		}
+		i++
+		if m.Role == schema.Tool || m.Role == schema.System {
+			continue // orphan tool result or stray system message
+		}
+		if strings.HasPrefix(strings.TrimSpace(m.Content), "<system-reminder>") {
+			continue // loop-control reminders are not findings
+		}
+		if m.Role == schema.User && strings.Contains(m.Content, "<plan-decision>") {
+			continue
+		}
+		if m.Role == schema.Assistant {
+			if _, isPlan := textualPlanSignal(m.Content); isPlan {
+				continue
+			}
+		}
+		cp := *m
+		out = append(out, &cp)
+	}
+	return out
 }

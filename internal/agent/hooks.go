@@ -144,6 +144,21 @@ func (mw *loopMiddleware) snapshot() (msgs []*schema.Message, stopReason string)
 	return cp, mw.stopReason
 }
 
+// AfterAgent records the final state, which includes tool results produced
+// after the last model call (for example when a ReturnDirectly tool such as
+// submit_plan ends the loop). Without it the snapshot would stop at the
+// assistant message that requested those tools.
+func (mw *loopMiddleware) AfterAgent(ctx context.Context, state *adk.ChatModelAgentState) (context.Context, error) {
+	if state == nil || len(state.Messages) == 0 {
+		return ctx, nil
+	}
+	mw.mu.Lock()
+	mw.lastMessages = make([]*schema.Message, len(state.Messages))
+	copy(mw.lastMessages, state.Messages)
+	mw.mu.Unlock()
+	return ctx, nil
+}
+
 func (mw *loopMiddleware) BeforeModelRewriteState(
 	ctx context.Context,
 	state *adk.ChatModelAgentState,
