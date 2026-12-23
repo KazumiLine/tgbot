@@ -9,7 +9,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -94,12 +93,22 @@ type Deps struct {
 	// HandoffDepth is the current delegation depth (0 = top-level
 	// run). message_bot is refused at depth >= 3; the pipeline
 	// sets depth+1 for the delegated run.
+	// OnToolStart / OnToolEnd are optional per-run lifecycle hooks for live job observability.
+	OnToolStart  func(runID, toolName, argsJSON string)
+	OnToolEnd    func(runID, toolName, argsJSON, result string, err error, durationMS int64)
 	HandoffDepth int
 	// SpawnSubagent launches a non-blocking background subagent for this
 	// account/chat (pipeline injects). Nil = unavailable.
 	SpawnSubagent func(ctx context.Context, tc core.ToolContext, task, expected string, readOnly bool) (string, error)
 	// NotifyOperator sends a message to the operator's private chat.
 	NotifyOperator func(ctx context.Context, accountID, text string) error
+	// NotifyOperatorMessage is NotifyOperator that also returns the
+	// operator DM chat id and the sent Telegram message id.
+	NotifyOperatorMessage func(ctx context.Context, accountID, text string) (int64, int, error)
+	// SendOperatorQuestion delivers an ask_person question (optionally
+	// with inline option buttons tagged by approvalID) to the operator DM
+	// and returns (chatID, sent message id).
+	SendOperatorQuestion func(ctx context.Context, accountID, approvalID, text string, options []string) (int64, int, error)
 	// RequestApproval records a pending approval (sudo/memory) and notifies operator.
 	// The payload must contain a comparable pattern (for sudo: the
 	// command verbatim) so approval grants can match future calls.
@@ -107,6 +116,9 @@ type Deps struct {
 	// MemoryGrant reports whether an approval grant auto-approves a
 	// memory proposal of this scope (pipeline.CheckGrant wiring).
 	MemoryGrant func(accountID string, chatID int64, scope string) bool
+
+	cursorOutMu sync.Mutex
+	cursorOut   map[string]CursorOutcome // per RunID, see cursor_handoff.go
 
 	mu      sync.Mutex
 	runs    map[string]*runState // per-RunID loop/handoff state
@@ -136,6 +148,16 @@ type runState struct {
 	warnings         int
 	stopReason       string // "", "repeating", "no_progress", "cycle"
 	handoffCount     int
+
+	// Browser retry early-stop guardrail (browser_retry_guard.go).
+	bURL           string // last observed page URL
+	bShots         int    // browser_screenshot calls on this page
+	bActs          int    // browser_eval/click/type/fill calls on this page
+	bActsSinceShot int    // interaction calls since the last screenshot
+	bShotSeen      bool   // a screenshot happened on this page
+	bRounds        int    // screenshot rounds preceded by >= 2 interactions
+	failTool       string // tool of the current consecutive failure streak
+	failStreak     int
 }
 
 func (d *Deps) runStateFor(runID string) *runState {
@@ -157,7 +179,7 @@ func (d *Deps) runStateFor(runID string) *runState {
 }
 
 // LoopStopReason returns the loop-guard stop reason for runID
-// ("repeating", "no_progress", "cycle"), or "" if the run may continue.
+// ("repeating", "no_progress", "cycle", "browser_retry_limit", "same_tool_failures"), or "" if the run may continue.
 func (d *Deps) LoopStopReason(runID string) string {
 	if d == nil || runID == "" {
 		return ""
@@ -280,7 +302,7 @@ type Spec struct {
 	// that are safe to run in parallel within a single model step even when
 	// not exposed to proactive ReadOnly runs.
 	ConcurrentSafe bool
-	Run      func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error)
+	Run            func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error)
 	// RunMulti optionally returns a multimodal ToolResult (e.g. text + image)
 	// via Eino's EnhancedInvokableTool interface.
 	RunMulti func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (*schema.ToolResult, error)
@@ -297,6 +319,7 @@ func Catalog() []Spec {
 	all = append(all, memorySpecs()...)
 	all = append(all, peopleSpecs()...)
 	all = append(all, vaultSpecs()...)
+	all = append(all, secretInputSpecs()...)
 	all = append(all, scheduleSpecs()...)
 	all = append(all, walletSpecs()...)
 	all = append(all, metaSpecs()...)
@@ -426,7 +449,11 @@ func truncatePreview(s string, max int) string {
 }
 
 func toolErrorAbortsRun(ctx context.Context, err error) bool {
-	return ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+	// Only abort the whole agent run when the parent run context itself
+	// was canceled or hit its deadline. A single tool's internal timeout
+	// (context.DeadlineExceeded / context.Canceled while ctx.Err() == nil)
+	// must be returned to the model as a normal tool error so it can adapt.
+	return ctx != nil && ctx.Err() != nil
 }
 
 func toolMultiResultForModel(ctx context.Context, res *schema.ToolResult, err error) (*schema.ToolResult, error) {
@@ -500,7 +527,14 @@ func ExecuteMulti(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, 
 	if d.Store != nil {
 		intentID = d.Store.AuditIntent(tc.AccountID, initiator, spec.Name, string(args))
 	}
+	if d.OnToolStart != nil {
+		d.OnToolStart(tc.RunID, spec.Name, string(args))
+	}
+	startedAt := time.Now()
 	res, err := executeMultiInner(ctx, d, tc, spec, args)
+	if d.OnToolEnd != nil {
+		d.OnToolEnd(tc.RunID, spec.Name, string(args), summarizeToolResult(res), err, time.Since(startedAt).Milliseconds())
+	}
 	if d.Store != nil {
 		errText := ""
 		if err != nil {
@@ -551,6 +585,12 @@ func executeMultiInner(ctx context.Context, d *Deps, tc core.ToolContext, spec S
 		rs.byCall[callKey] = rs.counts[key]
 	}
 	d.mu.Unlock()
+	// Multimodal tools (browser_screenshot) bypass recordToolCallOutcome;
+	// still feed the browser retry early-stop guardrail.
+	d.probeBrowserURLAfter(tc.RunID, spec.Name)
+	if bw := d.recordBrowserRetryGuard(rs, spec.Name, args, summary, err); bw != "" && res != nil {
+		res.Parts = append(res.Parts, schema.ToolOutputPart{Type: schema.ToolPartTypeText, Text: strings.TrimPrefix(bw, "\n")})
+	}
 	return res, err
 }
 
@@ -597,7 +637,14 @@ func Execute(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, args 
 	if d.Store != nil {
 		intentID = d.Store.AuditIntent(tc.AccountID, initiator, spec.Name, string(args))
 	}
+	if d.OnToolStart != nil {
+		d.OnToolStart(tc.RunID, spec.Name, string(args))
+	}
+	startedAt := time.Now()
 	out, err := executeInner(ctx, d, tc, spec, args)
+	if d.OnToolEnd != nil {
+		d.OnToolEnd(tc.RunID, spec.Name, string(args), out, err, time.Since(startedAt).Milliseconds())
+	}
 	if d.Store != nil {
 		errText := ""
 		if err != nil {
@@ -653,6 +700,10 @@ func executeInner(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, 
 	warn := ""
 	if spec.Name != "call_tool" {
 		warn = d.recordToolCallOutcome(rs, spec.Name, callKey, out, err)
+		d.probeBrowserURLAfter(tc.RunID, spec.Name)
+		if bw := d.recordBrowserRetryGuard(rs, spec.Name, args, out, err); bw != "" {
+			warn += bw
+		}
 	}
 	// Observation masking: long results are stored in tool_results
 	// and truncated with a result_id the model can read back via
@@ -715,7 +766,7 @@ func visibleSpecs(tc core.ToolContext, specs []Spec) []Spec {
 var coreToolNames = []string{
 	"search_tools", "skill_read", "ask_person", "memory_search",
 	"web_search", "web_fetch", "tg_history", "tg_search",
-	"send_buttons",
+	"send_buttons", "request_secret_input",
 }
 
 // BuildTools returns Eino tools for one run. Compatible wrapper:
@@ -741,7 +792,7 @@ func BuildToolsForQuery(d *Deps, tc core.ToolContext, query string) []tool.BaseT
 	}
 	loaded := visible
 	if len(visible) > threshold && !tc.ReadOnly {
-		loaded = narrowSpecs(d, query, visible, threshold)
+		loaded = narrowSpecs(d, tc, query, visible, threshold)
 	}
 	d.mu.Lock()
 	d.catalog = visible
@@ -765,7 +816,13 @@ func BuildToolsForQuery(d *Deps, tc core.ToolContext, query string) []tool.BaseT
 	return out
 }
 
-func narrowSpecs(d *Deps, query string, visible []Spec, threshold int) []Spec {
+// interactiveInitiator reports whether a run is a normal conversation
+// with a person (as opposed to an unattended background run).
+func interactiveInitiator(initiator string) bool {
+	return normalizeInitiator(initiator) == "person"
+}
+
+func narrowSpecs(d *Deps, tc core.ToolContext, query string, visible []Spec, threshold int) []Spec {
 	byName := make(map[string]Spec, len(visible))
 	for _, spec := range visible {
 		byName[spec.Name] = spec
@@ -782,6 +839,12 @@ func narrowSpecs(d *Deps, query string, visible []Spec, threshold int) []Spec {
 	// exceeds a very small threshold; the selected subset fills
 	// the remaining budget.
 	for _, name := range coreToolNames {
+		// ask_person is for unattended background runs only; in normal
+		// conversations it stays discoverable via search_tools but is
+		// not loaded by default.
+		if name == "ask_person" && interactiveInitiator(tc.Initiator) {
+			continue
+		}
 		add(name)
 	}
 	add("call_tool") // deferred execution for everything not loaded

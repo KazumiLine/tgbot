@@ -331,7 +331,7 @@ func TestSkillReadAndSearchAndNarrowing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := &Deps{Store: st, ToolThreshold: 11}
+	d := &Deps{Store: st, ToolThreshold: 12}
 	ctx := context.Background()
 	out, err := Execute(ctx, d, operatorTC, specByName(t, "skill_read"), json.RawMessage(`{"name":"deploy"}`))
 	if err != nil || out != "FULL SKILL TEXT" {
@@ -342,7 +342,7 @@ func TestSkillReadAndSearchAndNarrowing(t *testing.T) {
 	}
 	// Narrowing: threshold 11 (core tools incl. send_buttons + call_tool + room for one pick), query picks bash via keywords.
 	names := toolNames(t, d, operatorTC, "run a bash command on the host")
-	for _, want := range []string{"search_tools", "skill_read", "ask_person", "memory_search",
+	for _, want := range []string{"search_tools", "skill_read", "request_secret_input", "memory_search",
 		"web_search", "web_fetch", "tg_history", "tg_search", "call_tool", "bash"} {
 		if !names[want] {
 			t.Errorf("narrowed set missing %s (have %v)", want, names)
@@ -477,12 +477,11 @@ for line in sys.stdin:
 
 func TestAskPerson(t *testing.T) {
 	st := testStore(t)
-	idRe := regexp.MustCompile(`id=([a-z0-9]+)`)
 	var notified string
 	d := &Deps{Store: st, askPoll: 10 * time.Millisecond,
 		NotifyOperator: func(ctx context.Context, accountID, text string) error {
 			notified = text
-			id := idRe.FindStringSubmatch(text)[1]
+			id := latestAskID(st)
 			go func() {
 				time.Sleep(50 * time.Millisecond)
 				_, _ = st.DB().Exec(`UPDATE approvals SET answer=?,status='answered' WHERE id=?`, "用方案 B", id)
@@ -494,8 +493,8 @@ func TestAskPerson(t *testing.T) {
 	if err != nil || out != "用方案 B" {
 		t.Fatalf("ask_person = %q %v", out, err)
 	}
-	if !strings.Contains(notified, "answer ") {
-		t.Errorf("operator message lacks answer instruction: %q", notified)
+	if notified != "用哪個方案?" {
+		t.Errorf("operator message should be the plain question, got %q", notified)
 	}
 	var kind string
 	if err := st.DB().QueryRow(`SELECT kind FROM approvals ORDER BY created_at DESC LIMIT 1`).Scan(&kind); err != nil || kind != "ask_person" {
@@ -503,7 +502,7 @@ func TestAskPerson(t *testing.T) {
 	}
 	// Deny path.
 	d.NotifyOperator = func(ctx context.Context, accountID, text string) error {
-		id := idRe.FindStringSubmatch(text)[1]
+		id := latestAskID(st)
 		_, _ = st.DB().Exec(`UPDATE approvals SET status='rejected' WHERE id=?`, id)
 		return nil
 	}
@@ -526,7 +525,7 @@ func TestAskPerson(t *testing.T) {
 	}
 	// Timeout cap 1800 reflected in expires_at.
 	d.NotifyOperator = func(ctx context.Context, accountID, text string) error {
-		id := idRe.FindStringSubmatch(text)[1]
+		id := latestAskID(st)
 		_, _ = st.DB().Exec(`UPDATE approvals SET answer='ok' WHERE id=?`, id)
 		return nil
 	}
@@ -546,6 +545,12 @@ func TestAskPerson(t *testing.T) {
 }
 
 // --- 6. proactive read-only + heartbeat privilege removal ---
+
+func latestAskID(st *store.Store) string {
+	var id string
+	_ = st.DB().QueryRow(`SELECT id FROM approvals WHERE kind='ask_person' ORDER BY rowid DESC LIMIT 1`).Scan(&id)
+	return id
+}
 
 func TestReadOnlyMarkingAndGate(t *testing.T) {
 	wantRO := map[string]bool{

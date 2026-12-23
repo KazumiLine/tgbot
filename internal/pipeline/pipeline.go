@@ -8,14 +8,17 @@ package pipeline
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tgagent/internal/agent"
 	"tgagent/internal/core"
+	"tgagent/internal/jobs"
 	"tgagent/internal/memory"
 	"tgagent/internal/scheduler"
 	"tgagent/internal/secrets"
@@ -50,6 +53,7 @@ type Service struct {
 	Memory    *memory.Service
 	Runner    RunnerIface
 	Scheduler *scheduler.Service
+	Jobs      *jobs.Hub
 
 	BridgeFor func(accountID string) (core.Bridge, bool)
 	// Wallet/payment approval callbacks (wired in main).
@@ -134,6 +138,13 @@ type chatQueue struct {
 	// activeSender is the sender the running turn is answering (the
 	// turn target's sender), used to filter mid-turn steering.
 	activeSender int64
+	// activeBatch is the batch of the running turn; activeReplied is set
+	// once that turn has sent anything to the chat. activeStale is set
+	// when a message of the running turn was edited before the reply, so
+	// the reply based on the original text is withheld.
+	activeBatch   []core.IncomingMessage
+	activeReplied bool
+	activeStale   bool
 }
 
 func (s *Service) LoadAccount(id string) (*Account, error) {
@@ -174,13 +185,17 @@ type chatPolicy struct {
 	Accepted, FullAccess, Selective bool
 	Rules                           string
 	Found                           bool
+	// SelectiveConditions is the admin-configured natural-language list of
+	// conditions under which a selective group answers messages that
+	// neither @mention the assistant nor reply to it. Empty = never.
+	SelectiveConditions string
 }
 
 func (s *Service) policy(accountID string, chatID int64) chatPolicy {
 	var p chatPolicy
 	var acc, full, sel int
-	err := s.Store.DB().QueryRow(`SELECT accepted,full_access,selective,rules FROM chat_policies
-		WHERE account_id=? AND chat_id=?`, accountID, chatID).Scan(&acc, &full, &sel, &p.Rules)
+	err := s.Store.DB().QueryRow(`SELECT accepted,full_access,selective,rules,selective_conditions FROM chat_policies
+		WHERE account_id=? AND chat_id=?`, accountID, chatID).Scan(&acc, &full, &sel, &p.Rules, &p.SelectiveConditions)
 	if err != nil {
 		return p
 	}
@@ -215,13 +230,21 @@ func (s *Service) OnMessage(msg core.IncomingMessage) {
 
 	// Operator explicitly saying 「記住 X」: approved memory, no review.
 	if msg.IsOperator && s.handleRemember(msg) {
+		s.markConsumed(msg)
 		return
 	}
 	// Operator approval commands in private chat.
 	if msg.IsOperator && msg.ChatType == "private" {
 		if handled := s.handleOperatorCommand(msg); handled {
+			s.markConsumed(msg)
 			return
 		}
+	}
+	// Natural reply to a pending ask_person question: resolve it right
+	// away (no debounce) and consume the message so no duplicate turn runs.
+	if s.matchAskReply(msg) {
+		s.markConsumed(msg)
+		return
 	}
 	// Event-triggered routines observe every accepted message.
 	s.maybeEventRoutines(msg)
@@ -272,6 +295,9 @@ func (s *Service) flush(key string, q *chatQueue, pol chatPolicy) {
 	q.firstAt = time.Time{}
 	q.fast = false
 	q.running = true
+	q.activeBatch = msgs
+	q.activeReplied = false
+	q.activeStale = false
 	q.steerable = true
 	if len(msgs) > 0 {
 		q.activeSender = s.pickTurnTarget(msgs).SenderID
@@ -282,6 +308,8 @@ func (s *Service) flush(key string, q *chatQueue, pol chatPolicy) {
 		q.running = false
 		q.steerable = false
 		q.activeSender = 0
+		q.activeBatch = nil
+		q.activeStale = false
 		if len(q.pending) > 0 && len(q.steering) == 0 {
 			// Messages buffered (not steered) while the turn ran get
 			// their own next turn.
@@ -353,18 +381,36 @@ func (s *Service) processWithSteering(msgs []core.IncomingMessage, pol chatPolic
 	// Selective reply judgment: in selective chats everyone (the operator
 	// included) is judged, unless the batch @mentions us or directly
 	// replies to one of our own messages.
+	//
+	// Selective groups: a batch that does not address the assistant is
+	// NOT answered by default; it is answered only when admin-configured
+	// natural-language conditions exist and the decision model explicitly
+	// says the batch clearly satisfies one of them.
 	anyOperator := batchHasOperator(msgs)
+	batchIDs := msgIDsOf(msgs)
 	if pol.Selective && !s.isDirectlyAddressed(acct.ID, last.ChatID, msgs) {
-		decision := s.judgeReply(ctx, acct, msgs)
-		if decision == "ignore" {
-			return
-		}
-		if strings.HasPrefix(decision, "react:") {
-			if b, ok := s.BridgeFor(last.AccountID); ok {
-				_ = b.React(ctx, last.ChatID, last.MsgID, strings.TrimPrefix(decision, "react:"))
+		if isGroupChat(last.ChatType) {
+			if !s.judgeSelectiveConditions(ctx, acct, msgs, pol) {
+				s.markTurn(last.AccountID, last.ChatID, batchIDs, "silent")
+				return
 			}
-			return
+		} else {
+			decision := s.judgeReply(ctx, acct, msgs)
+			s.logSelective(acct.ID, last.ChatID, batchIDs, decision, "selective non-group chat: legacy judge")
+			if decision == "ignore" {
+				s.markTurn(last.AccountID, last.ChatID, batchIDs, "silent")
+				return
+			}
+			if strings.HasPrefix(decision, "react:") {
+				if b, ok := s.BridgeFor(last.AccountID); ok {
+					_ = b.React(ctx, last.ChatID, last.MsgID, strings.TrimPrefix(decision, "react:"))
+				}
+				s.markTurn(last.AccountID, last.ChatID, batchIDs, "silent")
+				return
+			}
 		}
+	} else if pol.Selective {
+		s.logSelective(acct.ID, last.ChatID, batchIDs, "reply", "directly addressed (@mention, reply to assistant, or button)")
 	}
 	// Initiator: pipeline passes the actual source; the tool gateway
 	// normalizes member/operator to "person" for permission purposes.
@@ -386,6 +432,10 @@ func (s *Service) processWithSteering(msgs []core.IncomingMessage, pol chatPolic
 		batch:         msgs,
 		drainSteering: drainSteering,
 	})
+	// Whatever the outcome (reply, error, withheld), a turn that sent
+	// nothing leaves its messages "silent"; replied ones are marked at
+	// send time.
+	s.markTurn(last.AccountID, last.ChatID, batchIDs, "silent")
 }
 
 // isDirectlyAddressed returns true when any message in the batch @mentions
@@ -545,6 +595,7 @@ type runOptions struct {
 	// can be injected.
 	batch         []core.IncomingMessage
 	drainSteering func() []agent.SteeringMessage
+	triggerSource string
 }
 
 // toolRegistry adapts tools.BuildToolsForQuery to agent.ToolRegistry.
@@ -578,6 +629,12 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		return "", err
 	}
 	instruction := s.buildInstruction(acct, msg, pol)
+	// Compress before building history so a chat that already reached the
+	// threshold (e.g. one summarized under the old rules) starts this turn
+	// from the compressed, stable prefix.
+	if opts.historyOverride == nil {
+		s.maybeCompact(ctx, acct, msg.ChatID)
+	}
 	buildHist := func() []*agent.Message {
 		var history []*agent.Message
 		if opts.historyOverride != nil {
@@ -624,7 +681,8 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	tc := core.ToolContext{AccountID: acct.ID, ChatID: msg.ChatID, ChatType: msg.ChatType,
 		Initiator: initiator, SenderID: msg.SenderID, SenderName: msg.SenderName,
 		FullAccess: opts.fullAccess || msg.IsOperator,
-		ReadOnly:   opts.readOnly, RunID: runID}
+		ReadOnly:   opts.readOnly, RunID: runID,
+		UserText: s.cursorUserText(msg, opts)}
 	// Handoff execution + tool narrowing selector injection.
 	depth := opts.handoffDepth
 	deps.HandoffDepth = depth
@@ -640,6 +698,12 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	}
 	if deps.NotifyOperator == nil {
 		deps.NotifyOperator = s.NotifyOperator
+		if deps.NotifyOperatorMessage == nil {
+			deps.NotifyOperatorMessage = s.NotifyOperatorMessage
+		}
+		if deps.SendOperatorQuestion == nil {
+			deps.SendOperatorQuestion = s.SendOperatorQuestion
+		}
 	}
 
 	query := msg.Text
@@ -650,6 +714,81 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 
 	s.setActive(acct.ID, activeRun{ChatID: msg.ChatID, Initiator: initiator, RunID: runID})
 	defer s.clearActive(acct.ID, runID)
+
+	// Live Job & per-loop tracking (Muse-style observability + admin cancel).
+	parentCtx := ctx
+	var currentIter atomic.Int32
+	jobFinalized := false
+	jobStatus := "done"
+	jobReply := ""
+	jobErrText := ""
+	if s.Jobs != nil {
+		trigger := opts.triggerSource
+		if trigger == "" {
+			switch initiator {
+			case "routine":
+				trigger = "cron"
+			case "heartbeat", "proactive", "handoff", "subagent":
+				trigger = initiator
+			default:
+				if strings.HasPrefix(opts.overridePrompt, "[密鑰表單") || strings.Contains(query, "密鑰表單") {
+					trigger = "secret_callback"
+				} else if msg.ChatType == "private" {
+					trigger = "telegram_dm"
+				} else if msg.ChatType != "" {
+					trigger = "telegram_group"
+				} else {
+					trigger = initiator
+				}
+			}
+		}
+		chatTitle := strings.TrimSpace(msg.ChatTitle)
+		if chatTitle == "" {
+			chatTitle = strings.TrimSpace(msg.SenderName)
+		}
+		ctx, _ = s.Jobs.StartJob(ctx, store.AgentJob{
+			ID:            runID,
+			AccountID:     acct.ID,
+			ChatID:        msg.ChatID,
+			ChatTitle:     chatTitle,
+			TriggerSource: trigger,
+			UserPrompt:    query,
+		})
+		defer func() {
+			if !jobFinalized {
+				s.Jobs.FinishJob(runID, jobStatus, jobReply, jobErrText)
+			}
+		}()
+		deps.OnToolStart = func(rID, toolName, argsJSON string) {
+			if rID != runID {
+				return
+			}
+			iter := int(currentIter.Load())
+			s.Jobs.RecordStep(runID, iter, "tool_start", toolName, argsJSON, 0, false)
+			if toolName == "request_secret_input" || toolName == "ask_person" {
+				s.Jobs.SetStatus(runID, "waiting_input", "等待使用者回覆："+toolName)
+			}
+		}
+		deps.OnToolEnd = func(rID, toolName, argsJSON, result string, toolErr error, durMS int64) {
+			if rID != runID {
+				return
+			}
+			iter := int(currentIter.Load())
+			summary := result
+			isErr := toolErr != nil
+			if toolErr != nil {
+				if summary != "" {
+					summary = "ERROR: " + toolErr.Error() + " | " + summary
+				} else {
+					summary = "ERROR: " + toolErr.Error()
+				}
+			}
+			s.Jobs.RecordStep(runID, iter, "tool_end", toolName, summary, durMS, isErr)
+			if toolName == "request_secret_input" || toolName == "ask_person" {
+				s.Jobs.SetStatus(runID, "running", "")
+			}
+		}
+	}
 
 	// Interactive chats get short progress lines the model writes
 	// alongside tool calls; unattended / handoff runs never do.
@@ -675,13 +814,71 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	if progress != nil {
 		hooks.OnProgressText = progress.onText
 	}
+	planQuery := turnUserText(msg, opts)
+	if strings.TrimSpace(planQuery) == "" {
+		planQuery = query
+	}
+	hooks.PlanExec = &agent.PlanExecConfig{
+		Enabled:          true,
+		UserQuery:        planQuery,
+		HasCursorOutcome: func() bool { return deps.HasCursorOutcome(runID) },
+		OnPlanEvent: func(_ context.Context, kind, detail string) {
+			if s.Jobs != nil {
+				s.Jobs.RecordStep(runID, int(currentIter.Load()), kind, "", detail, 0, false)
+			}
+			if kind == "plan_created" || kind == "plan_replan" || kind == "plan_early_finish" {
+				s.Store.LogChat("info", acct.ID, msg.ChatID, kind+": "+detail)
+			}
+		},
+	}
+	if s.Jobs != nil {
+		hooks.OnModelStart = func(_ context.Context, iter int, msgCount int) {
+			currentIter.Store(int32(iter))
+			s.Jobs.RecordStep(runID, iter, "model_start", "",
+				fmt.Sprintf("第 %d 輪模型推理開始（messages=%d）", iter, msgCount), 0, false)
+		}
+		hooks.OnModelEnd = func(_ context.Context, iter int, durMS int64, content string, toolCalls []string, pt, ct int) {
+			var parts []string
+			if len(toolCalls) > 0 {
+				parts = append(parts, "呼叫工具: "+strings.Join(toolCalls, ", "))
+			} else {
+				parts = append(parts, "產生最終回覆")
+			}
+			if pt > 0 || ct > 0 {
+				parts = append(parts, fmt.Sprintf("tokens=%d/%d", pt, ct))
+			}
+			s.Jobs.RecordStep(runID, iter, "model_end", "", strings.Join(parts, " · "), durMS, false)
+			if strings.TrimSpace(content) != "" && len(toolCalls) > 0 {
+				s.Jobs.RecordStep(runID, iter, "assistant_text", "", content, 0, false)
+			}
+		}
+	}
+	if cursorOutcomeTestHook != nil {
+		cursorOutcomeTestHook(runID)
+	}
 	runCtx := agent.WithRunHooks(ctx, hooks)
 	res, err := s.Runner.Run(runCtx, acct.ID, *profile, instruction, history, toolList, agent.DefaultMaxIterations)
 	if err != nil {
+		if s.Jobs != nil {
+			if (ctx.Err() == context.Canceled && parentCtx.Err() == nil) || errors.Is(err, context.Canceled) {
+				jobStatus = "canceled"
+				jobErrText = "已中止"
+			} else {
+				jobStatus = "failed"
+				jobErrText = err.Error()
+			}
+			s.Jobs.RecordStep(runID, int(currentIter.Load()), "error", "", err.Error(), 0, true)
+		}
 		// LLM/provider/runtime failures (e.g. HTTP 402) are recorded in
 		// app_logs for the admin Logs page and never sent to Telegram.
 		s.Store.LogChat("error", acct.ID, msg.ChatID,
 			fmt.Sprintf("agent run failed (initiator=%s, not sent to chat): %v", initiator, err))
+		// A cursor_task that was running when the run died (timeout,
+		// kill) must not vanish silently: tell the chat what Cursor
+		// produced, or that it failed.
+		if co, ok := deps.TakeCursorOutcome(runID); ok && !opts.suppressSend && msg.MsgID > 0 {
+			s.sendCursorOutcomeAfterFailure(acct, msg, co, progress)
+		}
 		return "", err
 	}
 	if res.StopReason != "" {
@@ -689,6 +886,14 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 			fmt.Sprintf("agent run wrapped up early (stop_reason=%s, tool_calls=%d)", res.StopReason, res.ToolCalls))
 	}
 	text := strings.TrimSpace(res.Text)
+	// Cursor handoff: when this turn dispatched cursor_task, the chat gets
+	// a short summary of Cursor's result instead of Cursor's long report
+	// or the chat model's own text.
+	if co, ok := deps.TakeCursorOutcome(runID); ok {
+		if ct := s.summarizeCursorOutcome(ctx, acct, co); ct != "" {
+			text = ct
+		}
+	}
 
 	// Stop-check: unattended runs that hand work back to a human
 	// without using tools get pushed back at most twice (nudge is not
@@ -705,7 +910,9 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 				agent.AssistantMessage(text),
 				agent.UserMessage("你剛才把事項丟回給人處理，但這是無人看守的排程執行，沒有人會接手。"+
 					"請自己用工具把未竟事項做完；真的做不到就明確回報卡在哪裡、已嘗試什麼。"))
-			res2, err2 := s.Runner.Run(runCtx, acct.ID, *profile, instruction, nudgeHist, toolList, agent.DefaultMaxIterations)
+			nudgeHooks := *hooks
+			nudgeHooks.PlanExec = nil
+			res2, err2 := s.Runner.Run(agent.WithRunHooks(ctx, &nudgeHooks), acct.ID, *profile, instruction, nudgeHist, toolList, agent.DefaultMaxIterations)
 			if err2 != nil {
 				break
 			}
@@ -716,6 +923,8 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		}
 	}
 
+	jobStatus = "done"
+	jobReply = text
 	if text == "" || text == "HEARTBEAT_OK" {
 		return text, nil
 	}
@@ -727,11 +936,23 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		// Agent replies to incoming chat messages are paced like a
 		// person typing; routine/scheduled posts are not.
 		paced := msg.MsgID > 0 && !isUnattended(initiator)
-		if progress.alreadySent(text) {
+		if msg.MsgID > 0 && !isUnattended(initiator) && s.withholdStaleReply(acct.ID, msg.ChatID) {
+			s.Store.LogChat("info", acct.ID, msg.ChatID, "message edited before reply; withholding reply based on the original text")
+		} else if progress != nil && progress.hasMessage() {
+			sentID := progress.deliverFinal(ctx, text, paced)
+			_ = s.Memory.Record(acct.ID, msg.ChatID, msg.ChatType, 0, acct.Name, "assistant", text, sentID)
+			if sentID != 0 {
+				s.noteTurnReplied(acct.ID, msg.ChatID)
+			}
+		} else if progress.alreadySent(text) {
 			s.Store.LogChat("info", acct.ID, msg.ChatID, "final reply identical to progress line already sent; not resent")
+			s.noteTurnReplied(acct.ID, msg.ChatID)
 		} else {
 			sentID := s.sendBubblesPaced(ctx, acct.ID, msg.ChatID, text, replyTo, paced)
 			_ = s.Memory.Record(acct.ID, msg.ChatID, msg.ChatType, 0, acct.Name, "assistant", text, sentID)
+			if sentID != 0 {
+				s.noteTurnReplied(acct.ID, msg.ChatID)
+			}
 		}
 	}
 	s.maybeCompact(ctx, acct, msg.ChatID)
@@ -854,7 +1075,11 @@ func (s *Service) buildHistoryBatch(ctx context.Context, acct *Account, msg core
 	if mems := s.Memory.ApprovedFor(acct.ID, msg.ChatID, msg.ChatType); len(mems) > 0 {
 		out = append(out, agent.UserMessage(memoryContextMessage(mems)))
 	}
-	entries, _ := s.Memory.Recent(acct.ID, msg.ChatID, 40)
+	// Every message after the summary point, not a sliding "latest 40":
+	// between compressions the summary point is fixed, so the prefix
+	// [summary, memories, messages after summary] is identical across
+	// turns and new messages only append (prompt-cache friendly).
+	entries, _ := s.Memory.After(acct.ID, msg.ChatID, upTo)
 	// Only inline base64 images for the last 3 media-bearing messages to keep context compact.
 	mediaIndices := map[int]bool{}
 	mediaFound := 0
@@ -942,42 +1167,57 @@ func (s *Service) turnTailContext(acct *Account, msg core.IncomingMessage, batch
 	return strings.Join(parts, "\n")
 }
 
-// maybeCompact summarizes old history when a chat grows long.
+// History compression thresholds (same for groups and private chats).
+// When the messages after the summary point reach historyCompressAt,
+// the older ones are folded into the stored summary and the newest
+// historyKeepVerbatim stay verbatim. Afterwards new messages only
+// append until the next compression, so the prompt prefix is stable.
+const (
+	historyCompressAt   = 40
+	historyKeepVerbatim = 10
+)
+
+// maybeCompact folds older messages into the chat summary once the
+// messages after the summary point reach historyCompressAt.
 func (s *Service) maybeCompact(ctx context.Context, acct *Account, chatID int64) {
-	if s.Memory.Count(acct.ID, chatID) < 120 {
-		return
-	}
-	s.compact(ctx, acct, chatID, 40, 80)
+	s.compact(ctx, acct, chatID, historyKeepVerbatim, historyCompressAt)
 }
 
-// compact summarizes all but the last keepRecent messages (when at
-// least minOld old messages exist) into the chat summary.
+// compact summarizes all but the last keepRecent messages after the
+// summary point (when at least minOld such messages exist) into the
+// chat summary. A batch that jumps past the threshold is handled the
+// same way: everything except the newest keepRecent is summarized.
 func (s *Service) compact(ctx context.Context, acct *Account, chatID int64, keepRecent, minOld int) {
-	_, upTo := s.Memory.GetSummary(acct.ID, chatID)
-	entries, _ := s.Memory.Recent(acct.ID, chatID, 200)
-	var old []memory.Entry
-	for _, e := range entries {
-		if e.ID > upTo {
-			old = append(old, e)
-		}
+	prev, upTo := s.Memory.GetSummary(acct.ID, chatID)
+	old, err := s.Memory.After(acct.ID, chatID, upTo)
+	if err != nil {
+		return
 	}
 	if len(old) < minOld || len(old) <= keepRecent {
 		return
 	}
 	var sb strings.Builder
-	if sum, _ := s.Memory.GetSummary(acct.ID, chatID); sum != "" {
-		sb.WriteString("既有摘要:\n" + sum + "\n\n")
+	if prev != "" {
+		sb.WriteString("既有摘要（請完整併入新摘要，不要遺漏其中的事實、決定與待辦）:\n" + prev + "\n\n")
 	}
 	toSummarize := old[:len(old)-keepRecent]
+	sb.WriteString("要併入摘要的較舊對話（依時間順序）:\n")
 	for _, e := range toSummarize {
 		fmt.Fprintf(&sb, "%s: %s\n", e.Sender, e.Content)
 	}
-	out, err := s.generateUtility(ctx, acct, "把對話壓縮成簡潔摘要，保留事實、決定與待辦。", sb.String())
-	if err != nil {
+	out, err := s.generateUtility(ctx, acct, historySummaryPrompt, sb.String())
+	if err != nil || strings.TrimSpace(out) == "" {
 		return
 	}
-	_ = s.Memory.SetSummary(acct.ID, chatID, toSummarize[len(toSummarize)-1].ID, out)
+	_ = s.Memory.SetSummary(acct.ID, chatID, toSummarize[len(toSummarize)-1].ID, strings.TrimSpace(out))
 }
+
+// historySummaryPrompt is the utility-model instruction for folding old
+// messages (and the previous summary) into the stored chat summary.
+const historySummaryPrompt = "把「既有摘要」和「較舊對話」合併壓縮成一份簡潔的對話摘要。" +
+	"保留事實、已做出的決定、待辦事項、未解決的問題，以及人名、數字、路徑、分支等具體資訊。" +
+	"既有摘要裡仍然有效的內容要保留；若較新的對話與較舊內容或既有摘要衝突，以較新的內容為準。" +
+	"只輸出摘要本身，不要加前言。"
 
 // sendBubbles splits text into natural consecutive short messages and
 // returns the Telegram message ID of the first sent bubble (0 on error).

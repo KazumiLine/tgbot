@@ -420,6 +420,7 @@ export function ChatsPage({ account }: ScopedProps) {
                 <th>Full Access</th>
                 <th>選擇性回覆</th>
                 <th>規則</th>
+                <th>選擇性回覆條件</th>
                 <th>操作</th>
               </tr>
             </thead>
@@ -441,6 +442,7 @@ export function ChatsPage({ account }: ScopedProps) {
                     <Toggle checked={p.selective} onChange={(v) => void quickToggle(p, { selective: v })} />
                   </td>
                   <td className="truncate">{p.rules || '—'}</td>
+                  <td className="truncate">{p.selective_conditions || '—'}</td>
                   <td>
                     <div className="row-actions">
                       <button className="btn btn-sm" onClick={() => setEditing(p)}>
@@ -618,6 +620,7 @@ function ChatPolicyForm({
   const [fullAccess, setFullAccess] = useState(policy?.full_access ?? false);
   const [selective, setSelective] = useState(policy?.selective ?? true);
   const [rules, setRules] = useState(policy?.rules ?? '');
+  const [selectiveConditions, setSelectiveConditions] = useState(policy?.selective_conditions ?? '');
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
 
@@ -637,6 +640,7 @@ function ChatPolicyForm({
       full_access: fullAccess,
       selective,
       rules,
+      selective_conditions: selectiveConditions,
     };
     try {
       if (policy) await api.put(`/api/chat-policies/${policy.id}`, body);
@@ -670,6 +674,16 @@ function ChatPolicyForm({
       </Field>
       <Field label="此聊天專屬規則" hint="例如：只回答訂單問題、不要主動發言…">
         <textarea value={rules} onChange={(e) => setRules(e.target.value)} />
+      </Field>
+      <Field
+        label="選擇性回覆條件（沒有 @ 也沒有回覆助理時）"
+        hint="只用於選擇性回覆的群組。沒有 @ 助理、也沒有回覆助理訊息的群組訊息，預設不回。這裡用自然語言寫下例外條件（一行一條），只有訊息明確符合其中一條時才會回覆。留空＝一律不回。@ 助理或回覆助理的訊息不受影響。"
+      >
+        <textarea
+          value={selectiveConditions}
+          onChange={(e) => setSelectiveConditions(e.target.value)}
+          placeholder={'例如：\n有人詢問 COGC 系統的狀況或進度\n有人請「助理」幫忙'}
+        />
       </Field>
       <div className="check-row">
         <Toggle checked={accepted} onChange={setAccepted} label="Accepted（可指揮 Agent）" />

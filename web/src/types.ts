@@ -75,6 +75,7 @@ export interface ChatPolicy {
   full_access: boolean;
   selective: boolean;
   rules: string;
+  selective_conditions?: string;
 }
 
 export interface ToolPermission {
@@ -218,6 +219,9 @@ export interface Settings {
   walletconnect_project_id?: string;
   helper_bot_token_set?: boolean;
   helper_bot_username?: string;
+  public_base_url?: string;
+  helper_bot_app_short_name?: string;
+  helper_bot_main_app_enabled?: string;
 }
 
 export interface Dashboard {
@@ -238,4 +242,39 @@ export interface Dashboard {
     cache_hit_rate?: number;
   };
   recent_audit: AuditEntry[];
+}
+
+export interface AgentJob {
+  id: string;
+  account_id: string;
+  chat_id: number;
+  chat_title: string;
+  trigger_source: string;
+  user_prompt: string;
+  status: 'running' | 'waiting_input' | 'done' | 'failed' | 'canceled' | string;
+  iteration_count: number;
+  tool_call_count: number;
+  final_reply: string;
+  error_text: string;
+  started_at: string;
+  updated_at: string;
+  finished_at: string;
+}
+
+export interface AgentJobStep {
+  id: number;
+  job_id: string;
+  seq: number;
+  iteration: number;
+  kind: 'model_start' | 'model_end' | 'tool_start' | 'tool_end' | 'assistant_text' | 'status' | 'error' | string;
+  tool_name: string;
+  summary: string;
+  duration_ms: number;
+  is_error: boolean;
+  created_at: string;
+}
+
+export interface AgentJobDetail {
+  job: AgentJob;
+  steps: AgentJobStep[];
 }

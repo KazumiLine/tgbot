@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"tgagent/internal/core"
+	"tgagent/internal/jobs"
 	"tgagent/internal/memory"
 	"tgagent/internal/scheduler"
 	"tgagent/internal/secrets"
@@ -60,6 +61,7 @@ type Server struct {
 	Scheduler *scheduler.Service
 	Memory    *memory.Service
 	Vault     *vault.Service
+	Jobs      *jobs.Hub
 	Static    http.Handler
 
 	mu        sync.Mutex
@@ -70,6 +72,8 @@ type Server struct {
 	OnSettingsChanged func()
 	// HelperBotUsername reports the helper bot @username (optional).
 	HelperBotUsername func() string
+	// OnSecretSubmitted is called after a Mini App secret form saves a credential.
+	OnSecretSubmitted func(req *vault.SecretInputRequest, cred *vault.Credential)
 }
 
 func (s *Server) Handler() http.Handler {
@@ -135,6 +139,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/audit", s.auth(s.audit))
 	mux.HandleFunc("GET /api/usage", s.auth(s.usage))
 	mux.HandleFunc("GET /api/logs", s.auth(s.logs))
+	mux.HandleFunc("GET /api/jobs", s.auth(s.listJobs))
+	mux.HandleFunc("GET /api/jobs/stream", s.auth(s.streamJobs))
+	mux.HandleFunc("GET /api/jobs/{id}", s.auth(s.getJob))
+	mux.HandleFunc("POST /api/jobs/{id}/cancel", s.auth(s.cancelJob))
 	// Memories: auto-learning saves them approved; the admin can review,
 	// edit, approve/reject or delete them here.
 	mux.HandleFunc("GET /api/memories", s.auth(s.listMemories))
@@ -152,6 +160,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/memories/{id}/reject", s.auth(s.setMemoryStatus("rejected")))
 	mux.HandleFunc("GET /api/settings", s.auth(s.getSettings))
 	mux.HandleFunc("PUT /api/settings", s.auth(s.putSettings))
+	// Public Telegram Mini App secret input endpoints (secured by one-time
+	// token + Telegram initData HMAC or Web Admin session cookie).
+	mux.HandleFunc("GET /tg-miniapp/secret", s.miniappSecretPage)
+	mux.HandleFunc("GET /tg-miniapp/api/secret-request", s.miniappGetSecretRequest)
+	mux.HandleFunc("POST /tg-miniapp/api/secret-submit", s.miniappSubmitSecret)
 	if s.Static != nil {
 		mux.Handle("/", s.Static)
 	}
@@ -245,8 +258,9 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 401, map[string]any{"error": "invalid credentials"})
 		return
 	}
+	isHTTPS := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 	http.SetCookie(w, &http.Cookie{Name: "tgagent_session", Value: s.sessionToken(),
-		Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: 7 * 24 * 3600})
+		Path: "/", HttpOnly: true, Secure: isHTTPS, SameSite: http.SameSiteLaxMode, MaxAge: 7 * 24 * 3600})
 	writeJSON(w, 200, map[string]any{"ok": true, "username": user})
 }
 

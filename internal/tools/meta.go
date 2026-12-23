@@ -136,19 +136,34 @@ func callToolSpec() Spec {
 
 func askPersonSpec() Spec {
 	return Spec{Name: "ask_person", Category: CatChat,
-		Desc: "Ask the operator a question in their private chat and wait for the answer. Use when a decision or missing information only the operator can provide blocks the task",
-		Schema: objSchema(`"question":`+strProp("question for the operator")+
+		Desc: "Pause an UNATTENDED background run (routine, scheduled task, heartbeat or background subagent) and wait for the operator to answer a question in their private chat. " +
+			"ONLY for unattended background/routine/subagent runs that must pause mid-execution to wait for the operator's input. " +
+			"During a normal interactive private or group conversation with the user, do NOT call ask_person: simply ask the question naturally in your normal reply " +
+			"(or call send_buttons if there are discrete choices) and end your turn so the user can reply naturally. " +
+			"The operator sees only the question text (plus optional choice buttons) and answers by replying naturally or pressing a button.",
+		Schema: objSchema(`"question":`+strProp("question for the operator, written naturally")+
+			`,"options":{"type":"array","items":{"type":"string"},"description":"optional discrete choices shown as inline buttons in the operator DM"}`+
 			`,"timeout_seconds":`+intProp("wait timeout, default 300, max 1800"), "question"),
 		Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
 			if d.Store == nil {
 				return "", fmt.Errorf("ask_person unavailable (no store)")
 			}
-			if d.NotifyOperator == nil {
+			if d.NotifyOperator == nil && d.NotifyOperatorMessage == nil && d.SendOperatorQuestion == nil {
 				return "", fmt.Errorf("ask_person unavailable (no operator channel)")
 			}
 			question := strings.TrimSpace(argStr(args, "question"))
 			if question == "" {
 				return "", fmt.Errorf("ask_person: question is required")
+			}
+			var in struct {
+				Options []string `json:"options"`
+			}
+			_ = json.Unmarshal(args, &in)
+			var options []string
+			for _, o := range in.Options {
+				if o = strings.TrimSpace(o); o != "" {
+					options = append(options, o)
+				}
 			}
 			timeout := argInt(args, "timeout_seconds")
 			if timeout <= 0 {
@@ -165,10 +180,31 @@ func askPersonSpec() Spec {
 				id, tc.AccountID, question, store.Now(), expires); err != nil {
 				return "", err
 			}
-			text := fmt.Sprintf("❓ 提問 id=%s\n%s\n回覆 answer %s <你的答案>，或 deny %s 拒絕回答", id, question, id, id)
-			if err := d.NotifyOperator(ctx, tc.AccountID, text); err != nil {
+			var chatID int64
+			var msgID int
+			var err error
+			switch {
+			case d.SendOperatorQuestion != nil:
+				chatID, msgID, err = d.SendOperatorQuestion(ctx, tc.AccountID, id, question, options)
+			case d.NotifyOperatorMessage != nil:
+				text := question
+				if len(options) > 0 {
+					text += "\n• " + strings.Join(options, "\n• ")
+				}
+				chatID, msgID, err = d.NotifyOperatorMessage(ctx, tc.AccountID, text)
+			default:
+				text := question
+				if len(options) > 0 {
+					text += "\n• " + strings.Join(options, "\n• ")
+				}
+				err = d.NotifyOperator(ctx, tc.AccountID, text)
+			}
+			if err != nil {
 				_, _ = d.Store.DB().Exec(`UPDATE approvals SET status='expired' WHERE id=? AND status='pending'`, id)
 				return "", fmt.Errorf("ask_person: notify operator failed: %w", err)
+			}
+			if chatID != 0 || msgID != 0 {
+				_, _ = d.Store.DB().Exec(`UPDATE approvals SET chat_id=?, tg_msg_id=? WHERE id=?`, chatID, msgID, id)
 			}
 			poll := d.askPoll
 			if poll <= 0 {
@@ -196,6 +232,7 @@ func askPersonSpec() Spec {
 				}
 				select {
 				case <-ctx.Done():
+					_, _ = d.Store.DB().Exec(`UPDATE approvals SET status='expired' WHERE id=? AND status='pending'`, id)
 					return "", ctx.Err()
 				case <-time.After(poll):
 				}

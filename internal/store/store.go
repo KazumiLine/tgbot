@@ -76,6 +76,9 @@ CREATE INDEX IF NOT EXISTS idx_messages_tg_msg ON messages(account_id, chat_id, 
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(content, content='messages', content_rowid='id');
 CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
  INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content); END;
+CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF content ON messages BEGIN
+ INSERT INTO messages_fts(messages_fts, rowid, content) VALUES ('delete', old.id, old.content);
+ INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content); END;
 CREATE TABLE IF NOT EXISTS summaries(
  account_id TEXT NOT NULL, chat_id INTEGER NOT NULL, summary TEXT NOT NULL DEFAULT '',
  up_to_id INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, PRIMARY KEY(account_id, chat_id));
@@ -133,6 +136,35 @@ CREATE TABLE IF NOT EXISTS inline_button_callbacks(
  label TEXT NOT NULL DEFAULT '', value TEXT NOT NULL DEFAULT '',
  clicked_by INTEGER NOT NULL DEFAULT 0, clicked_at TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
  message_id INTEGER NOT NULL DEFAULT 0, batch TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS agent_jobs(
+ id TEXT PRIMARY KEY,
+ account_id TEXT NOT NULL,
+ chat_id INTEGER NOT NULL DEFAULT 0,
+ chat_title TEXT NOT NULL DEFAULT '',
+ trigger_source TEXT NOT NULL DEFAULT '',
+ user_prompt TEXT NOT NULL DEFAULT '',
+ status TEXT NOT NULL DEFAULT 'running',
+ iteration_count INTEGER NOT NULL DEFAULT 0,
+ tool_call_count INTEGER NOT NULL DEFAULT 0,
+ final_reply TEXT NOT NULL DEFAULT '',
+ error_text TEXT NOT NULL DEFAULT '',
+ started_at TEXT NOT NULL,
+ updated_at TEXT NOT NULL,
+ finished_at TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS idx_agent_jobs_started ON agent_jobs(started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_agent_jobs_status ON agent_jobs(status, started_at DESC);
+CREATE TABLE IF NOT EXISTS agent_job_steps(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ job_id TEXT NOT NULL,
+ seq INTEGER NOT NULL,
+ iteration INTEGER NOT NULL DEFAULT 0,
+ kind TEXT NOT NULL,
+ tool_name TEXT NOT NULL DEFAULT '',
+ summary TEXT NOT NULL DEFAULT '',
+ duration_ms INTEGER NOT NULL DEFAULT 0,
+ is_error INTEGER NOT NULL DEFAULT 0,
+ created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_agent_job_steps_job_seq ON agent_job_steps(job_id, seq);
 `
 
 func (s *Store) migrate() error {
@@ -145,6 +177,8 @@ func (s *Store) migrate() error {
 	for _, c := range []struct{ table, column, ddl string }{
 		{"audit_logs", "status", `ALTER TABLE audit_logs ADD COLUMN status TEXT NOT NULL DEFAULT 'done'`},
 		{"approvals", "answer", `ALTER TABLE approvals ADD COLUMN answer TEXT NOT NULL DEFAULT ''`},
+		{"approvals", "chat_id", `ALTER TABLE approvals ADD COLUMN chat_id INTEGER NOT NULL DEFAULT 0`},
+		{"approvals", "tg_msg_id", `ALTER TABLE approvals ADD COLUMN tg_msg_id INTEGER NOT NULL DEFAULT 0`},
 		{"accounts", "daily_token_budget", `ALTER TABLE accounts ADD COLUMN daily_token_budget INTEGER DEFAULT 0`},
 		{"accounts", "auto_bio", `ALTER TABLE accounts ADD COLUMN auto_bio INTEGER DEFAULT 0`},
 		{"messages", "reply_to_id", `ALTER TABLE messages ADD COLUMN reply_to_id INTEGER NOT NULL DEFAULT 0`},
@@ -154,6 +188,15 @@ func (s *Store) migrate() error {
 		{"app_logs", "account_id", `ALTER TABLE app_logs ADD COLUMN account_id TEXT NOT NULL DEFAULT ''`},
 		{"app_logs", "chat_id", `ALTER TABLE app_logs ADD COLUMN chat_id INTEGER NOT NULL DEFAULT 0`},
 		{"usage_logs", "cached_tokens", `ALTER TABLE usage_logs ADD COLUMN cached_tokens INTEGER NOT NULL DEFAULT 0`},
+		// Message edits: when the stored text was last replaced by a Telegram edit.
+		{"messages", "edited_at", `ALTER TABLE messages ADD COLUMN edited_at TEXT NOT NULL DEFAULT ''`},
+		// Turn state of an incoming user message: pending (recorded, no
+		// outcome yet), replied (the assistant replied to a turn containing
+		// it), silent (turn finished without a reply / consumed by a command).
+		{"messages", "turn_state", `ALTER TABLE messages ADD COLUMN turn_state TEXT NOT NULL DEFAULT ''`},
+		// Natural-language conditions under which a selective group replies
+		// to messages that neither @mention the assistant nor reply to it.
+		{"chat_policies", "selective_conditions", `ALTER TABLE chat_policies ADD COLUMN selective_conditions TEXT NOT NULL DEFAULT ''`},
 	} {
 		if err := s.ensureColumn(c.table, c.column, c.ddl); err != nil {
 			return fmt.Errorf("migrate %s.%s: %w", c.table, c.column, err)

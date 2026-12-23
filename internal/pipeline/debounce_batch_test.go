@@ -134,15 +134,17 @@ func TestOperatorInBatchDoesNotBypassSelective(t *testing.T) {
 	op := core.IncomingMessage{AccountID: "a1", ChatID: -200, ChatType: "group", SenderID: 7, SenderName: "op", Text: "看一下", MsgID: 1, IsOperator: true}
 	member := core.IncomingMessage{AccountID: "a1", ChatID: -200, ChatType: "group", SenderID: 42, SenderName: "Alice", Text: "哈哈", MsgID: 2}
 
-	// Member-only batch: judge says ignore -> no run.
+	// Member-only batch in a selective group without configured reply
+	// conditions: ignored by default, no judge call, no run.
 	env.svc.process([]core.IncomingMessage{member}, pol)
-	if rec.runs != 0 || rec.gens != 1 {
+	if rec.runs != 0 || rec.gens != 0 {
 		t.Fatalf("member-only selective: runs=%d gens=%d", rec.runs, rec.gens)
 	}
 	// Operator in a selective batch no longer bypasses the judge:
 	// judge says ignore -> no run.
+	pol.SelectiveConditions = "有人請助理幫忙"
 	env.svc.process([]core.IncomingMessage{op, member}, pol)
-	if rec.runs != 0 || rec.gens != 2 {
+	if rec.runs != 0 || rec.gens != 1 {
 		t.Fatalf("operator-in-batch selective: runs=%d gens=%d", rec.runs, rec.gens)
 	}
 

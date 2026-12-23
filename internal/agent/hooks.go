@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/schema"
@@ -40,6 +41,39 @@ type RunHooks struct {
 	// step, e.g. a short opening ack before a multi-step investigation.
 	// Not called for background runs or for the final answer.
 	OnProgressText func(ctx context.Context, text string)
+	// OnModelStart / OnModelEnd report each ReAct loop model invocation for live job tracking.
+	OnModelStart func(ctx context.Context, iter int, msgCount int)
+	OnModelEnd   func(ctx context.Context, iter int, durationMS int64, text string, toolCalls []string, promptTokens, completionTokens int)
+	// PlanExec enables optional plan-execute-replan orchestration around
+	// per-step ReAct loops. When nil or !Enabled, Runner.Run runs a
+	// single ReAct loop.
+	PlanExec *PlanExecConfig
+}
+
+// PlanExecConfig configures the hybrid plan-execute-replan + ReAct loop.
+type PlanExecConfig struct {
+	Enabled bool
+	// UserQuery is the raw user text for this turn, shown to the
+	// replanner so volatile tail context messages are not misread.
+	UserQuery string
+	// PlannerProfile optionally overrides the model used for replanning
+	// and final synthesis; nil reuses the main run profile. Whether to
+	// plan is decided by the main model inside the initial ReAct pass.
+	PlannerProfile *Profile
+	// MaxSteps caps the number of steps in one plan (default 6).
+	MaxSteps int
+	// StepMaxIterations caps ReAct iterations per step (default 8).
+	StepMaxIterations int
+	// MaxReplans caps how many times the replanner may revise remaining
+	// steps (default 3).
+	MaxReplans int
+	// HasCursorOutcome, if set, is checked after each step so a step
+	// that handed work to cursor_task exits the plan loop immediately.
+	HasCursorOutcome func() bool
+	// OnPlanEvent reports plan lifecycle events (plan_skip, plan_created,
+	// plan_step_start, plan_step_end, plan_replan, plan_finish) for logs
+	// and the job monitor.
+	OnPlanEvent func(ctx context.Context, kind, detail string)
 }
 
 type runHooksKey struct{}
@@ -99,6 +133,7 @@ type loopMiddleware struct {
 	lastMsgCountAtReport int
 	summaryCache         tier2SummaryCache
 	currentStep          *stepCoordinator
+	modelStartAt         time.Time
 }
 
 func (mw *loopMiddleware) snapshot() (msgs []*schema.Message, stopReason string) {
@@ -107,6 +142,21 @@ func (mw *loopMiddleware) snapshot() (msgs []*schema.Message, stopReason string)
 	cp := make([]*schema.Message, len(mw.lastMessages))
 	copy(cp, mw.lastMessages)
 	return cp, mw.stopReason
+}
+
+// AfterAgent records the final state, which includes tool results produced
+// after the last model call (for example when a ReturnDirectly tool such as
+// submit_plan ends the loop). Without it the snapshot would stop at the
+// assistant message that requested those tools.
+func (mw *loopMiddleware) AfterAgent(ctx context.Context, state *adk.ChatModelAgentState) (context.Context, error) {
+	if state == nil || len(state.Messages) == 0 {
+		return ctx, nil
+	}
+	mw.mu.Lock()
+	mw.lastMessages = make([]*schema.Message, len(state.Messages))
+	copy(mw.lastMessages, state.Messages)
+	mw.mu.Unlock()
+	return ctx, nil
 }
 
 func (mw *loopMiddleware) BeforeModelRewriteState(
@@ -123,9 +173,13 @@ func (mw *loopMiddleware) BeforeModelRewriteState(
 	mw.mu.Lock()
 	mw.iteration++
 	iter := mw.iteration
+	mw.modelStartAt = time.Now()
 	lastReportedPrompt := mw.lastPromptTokens
 	lastReportedCount := mw.lastMsgCountAtReport
 	mw.mu.Unlock()
+	if hooks != nil && hooks.OnModelStart != nil {
+		hooks.OnModelStart(ctx, iter, len(state.Messages))
+	}
 
 	// 1. Mid-turn steering: inject new user messages right after tool results.
 	last := state.Messages[len(state.Messages)-1]
@@ -192,10 +246,17 @@ func (mw *loopMiddleware) BeforeModelRewriteState(
 	}
 	if wrapReason != "" {
 		state.ToolInfos = nil
-		state.Messages = append(state.Messages, schema.UserMessage(
-			fmt.Sprintf("<system-reminder>Stop calling tools (reason: %s). "+
-				"Do NOT request any more tool calls. Summarize your findings and answer the user directly "+
-				"using all the information you have gathered so far.</system-reminder>", wrapReason)))
+		reminder := fmt.Sprintf("<system-reminder>Stop calling tools (reason: %s). "+
+			"Do NOT request any more tool calls. Summarize your findings and answer the user directly "+
+			"using all the information you have gathered so far.</system-reminder>", wrapReason)
+		if wrapReason == "browser_retry_limit" || wrapReason == "same_tool_failures" {
+			reminder = fmt.Sprintf("<system-reminder>Stop calling tools (reason: %s). "+
+				"Do NOT request any more tool calls. The same browser step / CAPTCHA or the same tool kept failing or "+
+				"made no progress after repeated attempts. Reply to the user now: say clearly what you tried, "+
+				"what blocked you (e.g. the CAPTCHA or error), what you already found, and the next options "+
+				"(for example asking the user to complete the verification or choosing another approach).</system-reminder>", wrapReason)
+		}
+		state.Messages = append(state.Messages, schema.UserMessage(reminder))
 		mw.mu.Lock()
 		mw.stopReason = wrapReason
 		mw.mu.Unlock()
@@ -233,6 +294,26 @@ func (mw *loopMiddleware) AfterModelRewriteState(
 	} else {
 		mw.currentStep = nil
 	}
+	iter := mw.iteration
+	startedAt := mw.modelStartAt
 	mw.mu.Unlock()
+	if hooks := runHooksFromContext(ctx); hooks != nil && hooks.OnModelEnd != nil && last != nil {
+		var durMS int64
+		if !startedAt.IsZero() {
+			durMS = time.Since(startedAt).Milliseconds()
+		}
+		var tcNames []string
+		for _, tc := range last.ToolCalls {
+			if tc.Function.Name != "" {
+				tcNames = append(tcNames, tc.Function.Name)
+			}
+		}
+		pt, ct := 0, 0
+		if last.ResponseMeta != nil && last.ResponseMeta.Usage != nil {
+			pt = last.ResponseMeta.Usage.PromptTokens
+			ct = last.ResponseMeta.Usage.CompletionTokens
+		}
+		hooks.OnModelEnd(ctx, iter, durMS, last.Content, tcNames, pt, ct)
+	}
 	return ctx, state, nil
 }

@@ -69,8 +69,14 @@ func (a *account) EditText(ctx context.Context, chatID int64, msgID int, text st
 	if err := a.ready(); err != nil {
 		return err
 	}
+	if strings.TrimSpace(text) == "" {
+		return errors.New("telegram: text is empty")
+	}
 	peer, _, err := a.resolvePeer(ctx, chatID)
 	if err != nil {
+		return err
+	}
+	if err := a.limiter.wait(ctx, chatID); err != nil {
 		return err
 	}
 	_, err = withFloodRetry(ctx, realSleep, func() (tg.UpdatesClass, error) {
@@ -78,6 +84,9 @@ func (a *account) EditText(ctx context.Context, chatID int64, msgID int, text st
 		req.SetMessage(text)
 		return a.api.MessagesEditMessage(ctx, req)
 	})
+	if err != nil && strings.Contains(err.Error(), "MESSAGE_NOT_MODIFIED") {
+		return nil
+	}
 	return err
 }
 

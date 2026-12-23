@@ -75,6 +75,10 @@ func inlineResultID(r tg.BotInlineResultClass) string {
 // resulting message appears "via @bot" and may carry the bot's inline
 // keyboard, without the bot being a member of the chat.
 func (a *account) SendInlineBot(ctx context.Context, chatID int64, botUsername string, query string, replyToMsgID int) error {
+	return a.sendInlineBot(ctx, chatID, botUsername, query, replyToMsgID, nil)
+}
+
+func (a *account) sendInlineBot(ctx context.Context, chatID int64, botUsername string, query string, replyToMsgID int, sentMsgID *int) error {
 	if err := a.ready(); err != nil {
 		return err
 	}
@@ -107,7 +111,7 @@ func (a *account) SendInlineBot(ctx context.Context, chatID int64, botUsername s
 	if err := a.limiter.wait(ctx, chatID); err != nil {
 		return err
 	}
-	_, err = withFloodRetry(ctx, realSleep, func() (tg.UpdatesClass, error) {
+	upd, err := withFloodRetry(ctx, realSleep, func() (tg.UpdatesClass, error) {
 		req := &tg.MessagesSendInlineBotResultRequest{
 			Peer:     peer,
 			RandomID: randomID(),
@@ -122,5 +126,16 @@ func (a *account) SendInlineBot(ctx context.Context, chatID int64, botUsername s
 	if err != nil {
 		return fmt.Errorf("telegram: send inline bot result: %w", err)
 	}
+	if sentMsgID != nil {
+		*sentMsgID = extractSentMsgID(upd)
+	}
 	return nil
+}
+
+// SendInlineBotMsg is SendInlineBot and also returns the sent message id
+// (0 if the result did not carry one).
+func (a *account) SendInlineBotMsg(ctx context.Context, chatID int64, botUsername string, query string, replyToMsgID int) (int, error) {
+	var id int
+	err := a.sendInlineBot(ctx, chatID, botUsername, query, replyToMsgID, &id)
+	return id, err
 }

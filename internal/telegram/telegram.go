@@ -49,9 +49,14 @@ type Config struct {
 // goroutines and must not block for long; queue internally if needed.
 type Handler func(msg core.IncomingMessage)
 
+// SetEditHandler registers the receiver of Telegram message-edit updates
+// (UpdateEditMessage / UpdateEditChannelMessage). Set before Start.
+func (m *Manager) SetEditHandler(h Handler) { m.onEdit = h }
+
 // Manager owns all running accounts and login wizards.
 type Manager struct {
 	onMessage   Handler
+	onEdit      Handler
 	saveSession func(accountID string, session []byte) error
 
 	// BioCheck reports whether the AI bio marker should be ensured for
@@ -172,6 +177,14 @@ func (m *Manager) startAccount(ctx context.Context, cfg Config, waitReady bool, 
 	})
 	dispatcher.OnNewChannelMessage(func(ctx context.Context, e tg.Entities, u *tg.UpdateNewChannelMessage) error {
 		a.handleMessage(e, u.Message)
+		return nil
+	})
+	dispatcher.OnEditMessage(func(ctx context.Context, e tg.Entities, u *tg.UpdateEditMessage) error {
+		a.handleEdit(e, u.Message)
+		return nil
+	})
+	dispatcher.OnEditChannelMessage(func(ctx context.Context, e tg.Entities, u *tg.UpdateEditChannelMessage) error {
+		a.handleEdit(e, u.Message)
 		return nil
 	})
 
@@ -327,6 +340,30 @@ func (a *account) handleMessage(e tg.Entities, msgClass tg.MessageClass) {
 		return
 	}
 	a.mgr.onMessage(in)
+}
+
+// handleEdit forwards an edited message (with its new text) to the edit
+// handler. Own edits are dropped unless the operator is this account.
+func (a *account) handleEdit(e tg.Entities, msgClass tg.MessageClass) {
+	if a.mgr.onEdit == nil {
+		return
+	}
+	a.peers.learnEntities(e)
+	msg, ok := msgClass.(*tg.Message)
+	if !ok {
+		return
+	}
+	selfUsername, _ := a.selfUsername.Load().(string)
+	in, ok := messageToIncomingWithSelf(a.cfg.AccountID, a.cfg.OperatorUserID, a.selfID.Load(), selfUsername, msg, e)
+	if !ok {
+		return
+	}
+	if msg.Out && !in.IsOperator {
+		return
+	}
+	in.Edited = true
+	in.EditHide = msg.EditHide
+	a.mgr.onEdit(in)
 }
 
 // sessionStorage is an in-memory gotd session.Storage that forwards every

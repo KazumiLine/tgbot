@@ -355,6 +355,14 @@ const DefaultMaxIterations = 40
 // maxIterations bounds the loop (budget/loop guard); ctx timeout bounds time.
 func (r *Runner) NewAgent(ctx context.Context, p Profile, instruction string,
 	tools []Tool, maxIterations int) (Agent, error) {
+	return r.newAgent(ctx, p, instruction, tools, maxIterations, nil)
+}
+
+// newAgent is NewAgent with optional tools that end the ReAct loop as soon
+// as they are called (ReturnDirectly), used by the initial plan-exec pass
+// for submit_plan.
+func (r *Runner) newAgent(ctx context.Context, p Profile, instruction string,
+	tools []Tool, maxIterations int, returnDirectly map[string]bool) (Agent, error) {
 	m, err := r.buildModel(ctx, accountIDFromContext(ctx), p)
 	if err != nil {
 		return nil, err
@@ -375,7 +383,7 @@ func (r *Runner) NewAgent(ctx context.Context, p Profile, instruction string,
 		ToolsConfig: adk.ToolsConfig{ToolsNodeConfig: compose.ToolsNodeConfig{
 			Tools:               tools,
 			UnknownToolsHandler: unknownToolHandler,
-		}},
+		}, ReturnDirectly: returnDirectly},
 		Handlers: []adk.ChatModelAgentMiddleware{mw},
 	})
 	if err != nil {
@@ -384,16 +392,17 @@ func (r *Runner) NewAgent(ctx context.Context, p Profile, instruction string,
 	return &chatAgent{runner: r, profile: p, instruction: instruction, baseModel: m, mw: mw, adk: ag}, nil
 }
 
-// Run is NewAgent + Agent.Run in one call.
+// Run executes one agent turn. When RunHooks.PlanExec is enabled,
+// the request enters a normal ReAct loop that may itself signal a plan
+// (submit_plan); only then multi-step tasks run through
+// plan-execute-replan with per-step ReAct loops.
 func (r *Runner) Run(ctx context.Context, accountID string, p Profile, instruction string,
 	history []*Message, tools []Tool, maxIterations int) (*Result, error) {
 	ctx = withAccountID(ctx, accountID)
-	ag, err := r.NewAgent(ctx, p, instruction, tools, maxIterations)
-	if err != nil {
-		r.emit(accountID, "run_error", err.Error())
-		return nil, err
+	if h := runHooksFromContext(ctx); h != nil && h.PlanExec != nil && h.PlanExec.Enabled {
+		return r.runPlanExecute(ctx, accountID, p, instruction, history, tools, maxIterations, h.PlanExec)
 	}
-	return ag.Run(ctx, accountID, history)
+	return r.runSingleReAct(ctx, accountID, p, instruction, history, tools, maxIterations)
 }
 
 // Generate is a plain utility-model call (selective reply, summaries,
