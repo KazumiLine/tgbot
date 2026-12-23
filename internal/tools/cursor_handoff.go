@@ -28,6 +28,18 @@ func (d *Deps) noteCursorOutcome(runID string, o CursorOutcome) {
 	d.cursorOut[runID] = o
 }
 
+// HasCursorOutcome reports whether runID has recorded a cursor_task outcome
+// without clearing it.
+func (d *Deps) HasCursorOutcome(runID string) bool {
+	if d == nil || runID == "" {
+		return false
+	}
+	d.cursorOutMu.Lock()
+	defer d.cursorOutMu.Unlock()
+	_, ok := d.cursorOut[runID]
+	return ok
+}
+
 // TakeCursorOutcome returns and clears the cursor_task outcome recorded
 // for runID during this run.
 func (d *Deps) TakeCursorOutcome(runID string) (CursorOutcome, bool) {

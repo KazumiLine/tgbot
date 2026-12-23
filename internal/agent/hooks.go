@@ -44,6 +44,35 @@ type RunHooks struct {
 	// OnModelStart / OnModelEnd report each ReAct loop model invocation for live job tracking.
 	OnModelStart func(ctx context.Context, iter int, msgCount int)
 	OnModelEnd   func(ctx context.Context, iter int, durationMS int64, text string, toolCalls []string, promptTokens, completionTokens int)
+	// PlanExec enables optional plan-execute-replan orchestration around
+	// per-step ReAct loops. When nil or !Enabled, Runner.Run runs a
+	// single ReAct loop.
+	PlanExec *PlanExecConfig
+}
+
+// PlanExecConfig configures the hybrid plan-execute-replan + ReAct loop.
+type PlanExecConfig struct {
+	Enabled bool
+	// UserQuery is the raw user text for this turn, used by the fast
+	// planning gate so volatile tail context messages are not misread.
+	UserQuery string
+	// PlannerProfile optionally overrides the model used for planning,
+	// replanning, and synthesis; nil reuses the main run profile.
+	PlannerProfile *Profile
+	// MaxSteps caps the number of steps in one plan (default 6).
+	MaxSteps int
+	// StepMaxIterations caps ReAct iterations per step (default 8).
+	StepMaxIterations int
+	// MaxReplans caps how many times the replanner may revise remaining
+	// steps (default 3).
+	MaxReplans int
+	// HasCursorOutcome, if set, is checked after each step so a step
+	// that handed work to cursor_task exits the plan loop immediately.
+	HasCursorOutcome func() bool
+	// OnPlanEvent reports plan lifecycle events (plan_skip, plan_created,
+	// plan_step_start, plan_step_end, plan_replan, plan_finish) for logs
+	// and the job monitor.
+	OnPlanEvent func(ctx context.Context, kind, detail string)
 }
 
 type runHooksKey struct{}

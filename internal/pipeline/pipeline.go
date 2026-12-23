@@ -814,6 +814,23 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	if progress != nil {
 		hooks.OnProgressText = progress.onText
 	}
+	planQuery := turnUserText(msg, opts)
+	if strings.TrimSpace(planQuery) == "" {
+		planQuery = query
+	}
+	hooks.PlanExec = &agent.PlanExecConfig{
+		Enabled:          true,
+		UserQuery:        planQuery,
+		HasCursorOutcome: func() bool { return deps.HasCursorOutcome(runID) },
+		OnPlanEvent: func(_ context.Context, kind, detail string) {
+			if s.Jobs != nil {
+				s.Jobs.RecordStep(runID, int(currentIter.Load()), kind, "", detail, 0, false)
+			}
+			if kind == "plan_created" || kind == "plan_replan" || kind == "plan_early_finish" {
+				s.Store.LogChat("info", acct.ID, msg.ChatID, kind+": "+detail)
+			}
+		},
+	}
 	if s.Jobs != nil {
 		hooks.OnModelStart = func(_ context.Context, iter int, msgCount int) {
 			currentIter.Store(int32(iter))
@@ -860,7 +877,7 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		// kill) must not vanish silently: tell the chat what Cursor
 		// produced, or that it failed.
 		if co, ok := deps.TakeCursorOutcome(runID); ok && !opts.suppressSend && msg.MsgID > 0 {
-			s.sendCursorOutcomeAfterFailure(acct, msg, co)
+			s.sendCursorOutcomeAfterFailure(acct, msg, co, progress)
 		}
 		return "", err
 	}
@@ -893,7 +910,9 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 				agent.AssistantMessage(text),
 				agent.UserMessage("你剛才把事項丟回給人處理，但這是無人看守的排程執行，沒有人會接手。"+
 					"請自己用工具把未竟事項做完；真的做不到就明確回報卡在哪裡、已嘗試什麼。"))
-			res2, err2 := s.Runner.Run(runCtx, acct.ID, *profile, instruction, nudgeHist, toolList, agent.DefaultMaxIterations)
+			nudgeHooks := *hooks
+			nudgeHooks.PlanExec = nil
+			res2, err2 := s.Runner.Run(agent.WithRunHooks(ctx, &nudgeHooks), acct.ID, *profile, instruction, nudgeHist, toolList, agent.DefaultMaxIterations)
 			if err2 != nil {
 				break
 			}
@@ -919,6 +938,12 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		paced := msg.MsgID > 0 && !isUnattended(initiator)
 		if msg.MsgID > 0 && !isUnattended(initiator) && s.withholdStaleReply(acct.ID, msg.ChatID) {
 			s.Store.LogChat("info", acct.ID, msg.ChatID, "message edited before reply; withholding reply based on the original text")
+		} else if progress != nil && progress.hasMessage() {
+			sentID := progress.deliverFinal(ctx, text, paced)
+			_ = s.Memory.Record(acct.ID, msg.ChatID, msg.ChatType, 0, acct.Name, "assistant", text, sentID)
+			if sentID != 0 {
+				s.noteTurnReplied(acct.ID, msg.ChatID)
+			}
 		} else if progress.alreadySent(text) {
 			s.Store.LogChat("info", acct.ID, msg.ChatID, "final reply identical to progress line already sent; not resent")
 			s.noteTurnReplied(acct.ID, msg.ChatID)

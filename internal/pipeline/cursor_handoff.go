@@ -66,18 +66,27 @@ func cursorOutcomeText(co tools.CursorOutcome) string {
 
 // sendCursorOutcomeAfterFailure reports a cursor_task outcome when the
 // agent run itself failed, because run errors are otherwise only logged.
-func (s *Service) sendCursorOutcomeAfterFailure(acct *Account, msg core.IncomingMessage, co tools.CursorOutcome) {
+func (s *Service) sendCursorOutcomeAfterFailure(acct *Account, msg core.IncomingMessage, co tools.CursorOutcome, progressList ...*progressForwarder) {
+	var progress *progressForwarder
+	if len(progressList) > 0 {
+		progress = progressList[0]
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	text := s.summarizeCursorOutcome(ctx, acct, co)
 	if text == "" {
 		return
 	}
-	replyTo := 0
-	if msg.MsgID > 0 && (msg.ChatType != "private" || msg.ReplyToID > 0 || msg.Mentioned) {
-		replyTo = msg.MsgID
+	var sentID int
+	if progress != nil && progress.hasMessage() {
+		sentID = progress.deliverFinal(ctx, text, false)
+	} else {
+		replyTo := 0
+		if msg.MsgID > 0 && (msg.ChatType != "private" || msg.ReplyToID > 0 || msg.Mentioned) {
+			replyTo = msg.MsgID
+		}
+		sentID = s.sendBubblesPaced(ctx, acct.ID, msg.ChatID, text, replyTo, false)
 	}
-	sentID := s.sendBubblesPaced(ctx, acct.ID, msg.ChatID, text, replyTo, false)
 	_ = s.Memory.Record(acct.ID, msg.ChatID, msg.ChatType, 0, acct.Name, "assistant", text, sentID)
 	if sentID != 0 {
 		s.noteTurnReplied(acct.ID, msg.ChatID)
