@@ -61,7 +61,7 @@ export default function AccountsPage({ accounts, reloadAccounts }: Props) {
     }
   };
 
-  const profileName = (id: number) => profiles.data?.find((p) => p.id === id)?.name ?? (id ? `#${id}` : '未設定');
+  const profileName = (id: string | number) => profiles.data?.find((p) => String(p.id) === String(id))?.name ?? (id ? `#${id}` : '未設定');
 
   return (
     <>
@@ -172,6 +172,12 @@ export default function AccountsPage({ accounts, reloadAccounts }: Props) {
   );
 }
 
+// 模型 Profile id 是文字；舊資料未設定時可能是空字串、0 或 "0"，一律當成未設定。
+const normProfileId = (v: unknown) => {
+  const s = v === undefined || v === null ? '' : String(v);
+  return s === '0' ? '' : s;
+};
+
 function AccountForm({
   account,
   profiles,
@@ -187,8 +193,8 @@ function AccountForm({
   const [phone, setPhone] = useState(account?.phone ?? '');
   const [persona, setPersona] = useState(account?.persona ?? '');
   const [operatorId, setOperatorId] = useState(account?.operator_user_id ? String(account.operator_user_id) : '');
-  const [modelId, setModelId] = useState(account?.model_profile_id ?? 0);
-  const [utilityId, setUtilityId] = useState(account?.utility_profile_id ?? 0);
+  const [modelId, setModelId] = useState(normProfileId(account?.model_profile_id));
+  const [utilityId, setUtilityId] = useState(normProfileId(account?.utility_profile_id));
   const [selectorId, setSelectorId] = useState(String(account?.tool_selector_profile_id || ''));
   const [selectorFallbackId, setSelectorFallbackId] = useState(String(account?.tool_selector_fallback_profile_id || ''));
   const [enabled, setEnabled] = useState(account?.enabled ?? true);
@@ -256,8 +262,8 @@ function AccountForm({
           <input type="number" value={operatorId} onChange={(e) => setOperatorId(e.target.value)} placeholder="例如 123456789" />
         </Field>
         <Field label="主模型 Profile">
-          <select value={modelId} onChange={(e) => setModelId(Number(e.target.value))}>
-            <option value={0}>未設定</option>
+          <select value={modelId} onChange={(e) => setModelId(e.target.value)}>
+            <option value="">未設定</option>
             {profiles.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.name}（{p.model}）
@@ -266,8 +272,8 @@ function AccountForm({
           </select>
         </Field>
         <Field label="工具/輕量模型 Profile">
-          <select value={utilityId} onChange={(e) => setUtilityId(Number(e.target.value))}>
-            <option value={0}>未設定（用主模型）</option>
+          <select value={utilityId} onChange={(e) => setUtilityId(e.target.value)}>
+            <option value="">未設定（用主模型）</option>
             {profiles.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.name}（{p.model}）

@@ -7,8 +7,8 @@ export interface Account {
   status: string;
   persona: string;
   operator_user_id: number;
-  model_profile_id: number;
-  utility_profile_id: number;
+  model_profile_id: string;
+  utility_profile_id: string;
   // 選工具模型：主選 / 備選（空字串 = 未設定，沿用工具/輕量模型）
   tool_selector_profile_id?: string;
   tool_selector_fallback_profile_id?: string;
