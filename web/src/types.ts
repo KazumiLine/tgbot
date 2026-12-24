@@ -9,6 +9,9 @@ export interface Account {
   operator_user_id: number;
   model_profile_id: number;
   utility_profile_id: number;
+  // 選工具模型：主選 / 備選（空字串 = 未設定，沿用工具/輕量模型）
+  tool_selector_profile_id?: string;
+  tool_selector_fallback_profile_id?: string;
   enabled: boolean;
   // 後端以 0/1 回傳；是否自動在 bio 標明 AI 助理（預設開）
   auto_bio: boolean | number;
@@ -54,6 +57,8 @@ export interface ModelProfile {
   has_key: boolean;
   temperature: number;
   max_tokens: number;
+  // 思考：後端以 0/1 回傳，預設 1（開，不送 reasoning_effort）
+  thinking?: boolean | number;
 }
 
 export interface Skill {

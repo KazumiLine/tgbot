@@ -435,12 +435,25 @@ var coreToolNames = map[string]bool{
 	"search_tools": true, "call_tool": true, "skill_read": true, "ask_person": true,
 }
 
-// makeToolSelector builds the utility-model tool selector: the utility
-// model picks relevant tool names for the query; any failure falls
-// back to keyword scoring. Core discovery tools are always kept.
+// toolSelectorTimeout bounds one tool-selection model call so an
+// unreachable or hung selector endpoint cannot stall the turn.
+// Overridable in tests.
+var toolSelectorTimeout = 18 * time.Second
+
+// makeToolSelector builds the tool selector. Model order:
+//
+//	primary selector profile (if set) -> fallback selector profile (if
+//	set) -> utility model (only when the primary is not set, or the
+//	utility model was not already tried) -> keyword scoring.
+//
+// With both selector profiles empty this is exactly the old behavior:
+// utility model, then keyword scoring. A call fails when the profile
+// cannot be loaded, the request errors or times out, the output is not
+// a JSON array, or it contains no valid tool names. Core discovery
+// tools are always kept.
 func (s *Service) makeToolSelector(ctx context.Context, acct *Account) func(query string, catalog []tools.Spec) []string {
 	return func(query string, catalog []tools.Spec) []string {
-		names := s.selectToolsUtility(ctx, acct, query, catalog)
+		names := s.selectTools(ctx, acct, query, catalog)
 		if len(names) == 0 {
 			names = keywordSelectTools(query, catalog, 12)
 		}
@@ -448,26 +461,95 @@ func (s *Service) makeToolSelector(ctx context.Context, acct *Account) func(quer
 	}
 }
 
+func (s *Service) selectTools(ctx context.Context, acct *Account, query string, catalog []tools.Spec) []string {
+	primary := acct.ToolSelectorProfileID
+	fallback := acct.ToolSelectorFallbackProfileID
+	if primary == "" && fallback == "" {
+		return s.selectToolsUtility(ctx, acct, query, catalog)
+	}
+	tried := map[string]bool{}
+	attempt := func(role, id string) []string {
+		if id == "" || tried[id] {
+			return nil
+		}
+		tried[id] = true
+		p, err := s.LoadProfile(id)
+		if err != nil {
+			s.Store.LogChat("warn", acct.ID, 0, fmt.Sprintf("tool selector: %s profile %s unavailable: %v", role, id, err))
+			return nil
+		}
+		cctx, cancel := context.WithTimeout(ctx, toolSelectorTimeout)
+		defer cancel()
+		names, reason := s.selectToolsWithProfile(cctx, acct, *p, query, catalog)
+		if len(names) == 0 {
+			s.Store.LogChat("warn", acct.ID, 0, fmt.Sprintf("tool selector: %s model %s (%s) failed: %s", role, p.Name, p.Model, reason))
+			return nil
+		}
+		s.Store.LogChat("info", acct.ID, 0, fmt.Sprintf("tool selector: used %s model %s (%s), thinking=%s, picked=%d", role, p.Name, p.Model, thinkingLabel(p.DisableThinking), len(names)))
+		return names
+	}
+	if names := attempt("primary", primary); len(names) > 0 {
+		return names
+	}
+	if names := attempt("fallback", fallback); len(names) > 0 {
+		return names
+	}
+	// Never worse than before: the utility model gets a try unless it
+	// was already tried as primary/fallback.
+	utilID := acct.UtilityProfileID
+	if utilID == "" {
+		utilID = acct.ModelProfileID
+	}
+	if utilID != "" && !tried[utilID] {
+		if names := attempt("utility", utilID); len(names) > 0 {
+			return names
+		}
+	}
+	s.Store.LogChat("warn", acct.ID, 0, "tool selector: all model attempts failed, using keyword selection")
+	return nil
+}
+
+func thinkingLabel(disabled bool) string {
+	if disabled {
+		return "off"
+	}
+	return "on"
+}
+
 func (s *Service) selectToolsUtility(ctx context.Context, acct *Account, query string, catalog []tools.Spec) []string {
+	util, err := s.utilityProfile(acct)
+	if err != nil {
+		return nil
+	}
+	names, _ := s.selectToolsWithProfile(ctx, acct, *util, query, catalog)
+	return names
+}
+
+// selectToolsWithProfile asks profile p to pick tools. It returns the
+// valid picked names, or nil plus a short failure reason.
+func (s *Service) selectToolsWithProfile(ctx context.Context, acct *Account, p agent.Profile, query string, catalog []tools.Spec) ([]string, string) {
 	var sb strings.Builder
 	for _, spec := range catalog {
 		fmt.Fprintf(&sb, "- %s: %s\n", spec.Name, spec.Desc)
 	}
-	out, err := s.generateUtility(ctx, acct,
+	out, err := s.Runner.Generate(ctx, acct.ID, p,
 		"你是工具選擇器。依使用者需求從目錄挑最相關的工具（最多12個）。"+
 			"只輸出 JSON 陣列的工具名，例如 [\"bash\",\"file_read\"]。",
 		"需求："+query+"\n工具目錄：\n"+sb.String())
 	if err != nil {
-		return nil
+		if ctx.Err() == context.DeadlineExceeded {
+			return nil, "timeout"
+		}
+		return nil, "request error: " + err.Error()
 	}
 	start := strings.Index(out, "[")
 	end := strings.LastIndex(out, "]")
 	if start < 0 || end <= start {
-		return nil
+		return nil, "output is not a JSON array"
 	}
 	var picked []string
 	if err := json.Unmarshal([]byte(out[start:end+1]), &picked); err != nil {
-		return nil
+		return nil, "output is not a JSON array of tool names"
 	}
 	valid := map[string]bool{}
 	for _, spec := range catalog {
@@ -479,7 +561,10 @@ func (s *Service) selectToolsUtility(ctx context.Context, acct *Account, query s
 			names = append(names, n)
 		}
 	}
-	return names
+	if len(names) == 0 {
+		return nil, "no valid tool names"
+	}
+	return names, ""
 }
 
 // keywordSelectTools scores catalog entries by token overlap with the

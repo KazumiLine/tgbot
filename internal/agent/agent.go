@@ -94,6 +94,10 @@ type Profile struct {
 	Temperature     float32
 	MaxTokens       int
 	FallbackProfile *Profile
+	// DisableThinking: when true, OpenAI-compatible requests carry
+	// "reasoning_effort":"none". False (default) sends no
+	// reasoning_effort, leaving the model's own default.
+	DisableThinking bool
 }
 
 // ModelFactory builds Eino chat models from profiles.
@@ -107,11 +111,15 @@ func (ModelFactory) Build(ctx context.Context, p Profile) (model.ToolCallingChat
 	}
 	switch strings.ToLower(p.Provider) {
 	case "openai", "openai-compatible", "":
-		return openai.NewChatModel(ctx, &openai.ChatModelConfig{
+		cfg := &openai.ChatModelConfig{
 			APIKey: p.APIKey, BaseURL: p.BaseURL, Model: p.Model,
 			Temperature: &temp, MaxTokens: &maxTok, Timeout: 180 * time.Second,
 			HTTPClient: &http.Client{Timeout: 180 * time.Second, Transport: cacheUsageTransport{}},
-		})
+		}
+		if p.DisableThinking {
+			cfg.ExtraFields = map[string]any{"reasoning_effort": "none"}
+		}
+		return openai.NewChatModel(ctx, cfg)
 	case "anthropic", "claude":
 		cfg := &claude.Config{APIKey: p.APIKey, Model: p.Model, MaxTokens: maxTok, Temperature: &temp}
 		if p.BaseURL != "" {

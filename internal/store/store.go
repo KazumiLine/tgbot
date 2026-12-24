@@ -197,6 +197,14 @@ func (s *Store) migrate() error {
 		// Natural-language conditions under which a selective group replies
 		// to messages that neither @mention the assistant nor reply to it.
 		{"chat_policies", "selective_conditions", `ALTER TABLE chat_policies ADD COLUMN selective_conditions TEXT NOT NULL DEFAULT ''`},
+		// Tool-selection model profiles (account level): primary and
+		// fallback. Empty = not set (tool selection uses the utility model).
+		{"accounts", "tool_selector_profile_id", `ALTER TABLE accounts ADD COLUMN tool_selector_profile_id TEXT NOT NULL DEFAULT ''`},
+		{"accounts", "tool_selector_fallback_profile_id", `ALTER TABLE accounts ADD COLUMN tool_selector_fallback_profile_id TEXT NOT NULL DEFAULT ''`},
+		// Per-model thinking switch. 1 (default) = send no reasoning_effort
+		// (model default, same as before this column existed); 0 = send
+		// "reasoning_effort":"none".
+		{"model_profiles", "thinking", `ALTER TABLE model_profiles ADD COLUMN thinking INTEGER NOT NULL DEFAULT 1`},
 	} {
 		if err := s.ensureColumn(c.table, c.column, c.ddl); err != nil {
 			return fmt.Errorf("migrate %s.%s: %w", c.table, c.column, err)

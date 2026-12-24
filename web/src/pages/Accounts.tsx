@@ -189,6 +189,8 @@ function AccountForm({
   const [operatorId, setOperatorId] = useState(account?.operator_user_id ? String(account.operator_user_id) : '');
   const [modelId, setModelId] = useState(account?.model_profile_id ?? 0);
   const [utilityId, setUtilityId] = useState(account?.utility_profile_id ?? 0);
+  const [selectorId, setSelectorId] = useState(String(account?.tool_selector_profile_id || ''));
+  const [selectorFallbackId, setSelectorFallbackId] = useState(String(account?.tool_selector_fallback_profile_id || ''));
   const [enabled, setEnabled] = useState(account?.enabled ?? true);
   const [autoBio, setAutoBio] = useState(account ? Boolean(Number(account.auto_bio ?? 0)) : false);
   const [dailyBudget, setDailyBudget] = useState(account?.daily_token_budget ? String(account.daily_token_budget) : '');
@@ -209,6 +211,8 @@ function AccountForm({
       operator_user_id: operatorId.trim() ? Number(operatorId) : 0,
       model_profile_id: modelId,
       utility_profile_id: utilityId,
+      tool_selector_profile_id: selectorId,
+      tool_selector_fallback_profile_id: selectorFallbackId,
       enabled,
       auto_bio: autoBio,
       daily_token_budget: dailyBudget.trim() ? Number(dailyBudget) : 0,
@@ -266,6 +270,28 @@ function AccountForm({
             <option value={0}>未設定（用主模型）</option>
             {profiles.map((p) => (
               <option key={p.id} value={p.id}>
+                {p.name}（{p.model}）
+              </option>
+            ))}
+          </select>
+        </Field>
+      </div>
+      <div className="form-row">
+        <Field label="選工具模型（主選）" hint="挑選本輪要載入的工具時優先使用的模型。未設定時沿用工具/輕量模型。">
+          <select value={selectorId} onChange={(e) => setSelectorId(e.target.value)}>
+            <option value="">未設定（用工具/輕量模型）</option>
+            {profiles.map((p) => (
+              <option key={p.id} value={String(p.id)}>
+                {p.name}（{p.model}）
+              </option>
+            ))}
+          </select>
+        </Field>
+        <Field label="選工具模型（備選）" hint="主選連不上、逾時或輸出無效時改用這個模型；備選也失敗時，再改用工具/輕量模型，最後才用關鍵字比對。">
+          <select value={selectorFallbackId} onChange={(e) => setSelectorFallbackId(e.target.value)}>
+            <option value="">未設定</option>
+            {profiles.map((p) => (
+              <option key={p.id} value={String(p.id)}>
                 {p.name}（{p.model}）
               </option>
             ))}

@@ -58,6 +58,9 @@ type accountIn struct {
 	OperatorUserID   int64      `json:"operator_user_id"`
 	ModelProfileID   flexString `json:"model_profile_id"`
 	UtilityProfileID flexString `json:"utility_profile_id"`
+	// Tool selector profiles (nil = field omitted: keep stored value).
+	ToolSelectorProfileID         *flexString `json:"tool_selector_profile_id"`
+	ToolSelectorFallbackProfileID *flexString `json:"tool_selector_fallback_profile_id"`
 	Enabled          *bool      `json:"enabled"`
 	// AutoBio: ensure the "AI 助理" bio marker on connect (default off;
 	// when off, a previously added marker is removed on connect).
@@ -69,6 +72,8 @@ type accountIn struct {
 func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) {
 	rows, err := queryMaps(s.Store.DB(), `SELECT id,name,phone,tg_user_id,api_id,status,persona,
 		operator_user_id,model_profile_id,utility_profile_id,enabled,
+		COALESCE(tool_selector_profile_id,'') AS tool_selector_profile_id,
+		COALESCE(tool_selector_fallback_profile_id,'') AS tool_selector_fallback_profile_id,
 		COALESCE(auto_bio,0) AS auto_bio,COALESCE(daily_token_budget,0) AS daily_token_budget,
 		(session_enc!='') AS has_session,created_at FROM accounts ORDER BY created_at`)
 	if err != nil {
@@ -97,10 +102,12 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) {
 	id := secrets.NewID()
 	now := store.Now()
 	_, err := s.Store.DB().Exec(`INSERT INTO accounts(id,name,phone,persona,operator_user_id,
-		model_profile_id,utility_profile_id,enabled,auto_bio,daily_token_budget,created_at,updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+		model_profile_id,utility_profile_id,enabled,auto_bio,daily_token_budget,
+		tool_selector_profile_id,tool_selector_fallback_profile_id,created_at,updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		id, in.Name, in.Phone, in.Persona, in.OperatorUserID, string(in.ModelProfileID), string(in.UtilityProfileID),
-		boolInt(in.Enabled, 1), boolInt(in.AutoBio, 0), int64Or(in.DailyTokenBudget, 0), now, now)
+		boolInt(in.Enabled, 1), boolInt(in.AutoBio, 0), int64Or(in.DailyTokenBudget, 0),
+		flexStr(in.ToolSelectorProfileID), flexStr(in.ToolSelectorFallbackProfileID), now, now)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -123,11 +130,15 @@ func (s *Server) updateAccount(w http.ResponseWriter, r *http.Request) {
 		model_profile_id=?,utility_profile_id=?,enabled=?,
 		auto_bio=CASE WHEN ? IS NULL THEN auto_bio ELSE ? END,
 		daily_token_budget=CASE WHEN ? IS NULL THEN daily_token_budget ELSE ? END,
+		tool_selector_profile_id=CASE WHEN ? IS NULL THEN tool_selector_profile_id ELSE ? END,
+		tool_selector_fallback_profile_id=CASE WHEN ? IS NULL THEN tool_selector_fallback_profile_id ELSE ? END,
 		updated_at=? WHERE id=?`,
 		in.Name, in.Phone, in.Persona, in.OperatorUserID, string(in.ModelProfileID), string(in.UtilityProfileID),
 		boolInt(in.Enabled, 1),
 		boolPtrInt(in.AutoBio), boolPtrInt(in.AutoBio),
 		in.DailyTokenBudget, in.DailyTokenBudget,
+		flexPtrStr(in.ToolSelectorProfileID), flexPtrStr(in.ToolSelectorProfileID),
+		flexPtrStr(in.ToolSelectorFallbackProfileID), flexPtrStr(in.ToolSelectorFallbackProfileID),
 		store.Now(), r.PathValue("id"))
 	if err != nil {
 		writeErr(w, err)
@@ -358,11 +369,13 @@ type profileIn struct {
 	APIKey      string  `json:"api_key"`
 	Temperature float64 `json:"temperature"`
 	MaxTokens   int     `json:"max_tokens"`
+	// Thinking: nil = omitted (create: default on; update: unchanged).
+	Thinking *bool `json:"thinking"`
 }
 
 func (s *Server) listProfiles(w http.ResponseWriter, r *http.Request) {
 	rows, err := queryMaps(s.Store.DB(), `SELECT id,name,provider,base_url,model,
-		(api_key_enc!='') AS has_key,temperature,max_tokens,created_at FROM model_profiles ORDER BY created_at`)
+		(api_key_enc!='') AS has_key,temperature,max_tokens,COALESCE(thinking,1) AS thinking,created_at FROM model_profiles ORDER BY created_at`)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -377,8 +390,8 @@ func (s *Server) createProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	enc, _ := s.Secrets.EncryptString(in.APIKey)
 	id := secrets.NewID()
-	_, err := s.Store.DB().Exec(`INSERT INTO model_profiles(id,name,provider,base_url,model,api_key_enc,temperature,max_tokens,created_at)
-		VALUES(?,?,?,?,?,?,?,?,?)`, id, in.Name, in.Provider, in.BaseURL, in.Model, enc, in.Temperature, in.MaxTokens, store.Now())
+	_, err := s.Store.DB().Exec(`INSERT INTO model_profiles(id,name,provider,base_url,model,api_key_enc,temperature,max_tokens,thinking,created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?)`, id, in.Name, in.Provider, in.BaseURL, in.Model, enc, in.Temperature, in.MaxTokens, boolInt(in.Thinking, 1), store.Now())
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -394,15 +407,19 @@ func (s *Server) updateProfile(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if in.APIKey != "" {
 		enc, _ := s.Secrets.EncryptString(in.APIKey)
-		_, err := s.Store.DB().Exec(`UPDATE model_profiles SET name=?,provider=?,base_url=?,model=?,api_key_enc=?,temperature=?,max_tokens=? WHERE id=?`,
-			in.Name, in.Provider, in.BaseURL, in.Model, enc, in.Temperature, in.MaxTokens, id)
+		_, err := s.Store.DB().Exec(`UPDATE model_profiles SET name=?,provider=?,base_url=?,model=?,api_key_enc=?,temperature=?,max_tokens=?,
+				thinking=CASE WHEN ? IS NULL THEN thinking ELSE ? END WHERE id=?`,
+			in.Name, in.Provider, in.BaseURL, in.Model, enc, in.Temperature, in.MaxTokens,
+				boolPtrInt(in.Thinking), boolPtrInt(in.Thinking), id)
 		if err != nil {
 			writeErr(w, err)
 			return
 		}
 	} else {
-		_, err := s.Store.DB().Exec(`UPDATE model_profiles SET name=?,provider=?,base_url=?,model=?,temperature=?,max_tokens=? WHERE id=?`,
-			in.Name, in.Provider, in.BaseURL, in.Model, in.Temperature, in.MaxTokens, id)
+		_, err := s.Store.DB().Exec(`UPDATE model_profiles SET name=?,provider=?,base_url=?,model=?,temperature=?,max_tokens=?,
+				thinking=CASE WHEN ? IS NULL THEN thinking ELSE ? END WHERE id=?`,
+			in.Name, in.Provider, in.BaseURL, in.Model, in.Temperature, in.MaxTokens,
+				boolPtrInt(in.Thinking), boolPtrInt(in.Thinking), id)
 		if err != nil {
 			writeErr(w, err)
 			return
@@ -452,6 +469,23 @@ type skillIn struct {
 }
 
 // flexString accepts JSON string or number.
+// flexStr returns the string value of an optional flexString ("" if nil).
+func flexStr(f *flexString) string {
+	if f == nil {
+		return ""
+	}
+	return string(*f)
+}
+
+// flexPtrStr returns nil when the field was omitted, else its string value,
+// so omitted fields keep their stored value on update.
+func flexPtrStr(f *flexString) any {
+	if f == nil {
+		return nil
+	}
+	return string(*f)
+}
+
 type flexString string
 
 func (f *flexString) UnmarshalJSON(b []byte) error {

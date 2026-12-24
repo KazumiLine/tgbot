@@ -33,6 +33,12 @@ type Account struct {
 	OperatorUserID   int64
 	ModelProfileID   string
 	UtilityProfileID string
+	// ToolSelectorProfileID / ToolSelectorFallbackProfileID: model
+	// profiles used for tool selection (primary, then fallback). Empty =
+	// not set; when both are empty tool selection uses the utility model
+	// exactly as before.
+	ToolSelectorProfileID         string
+	ToolSelectorFallbackProfileID string
 	Enabled          bool
 	// DailyTokenBudget caps prompt+completion tokens per UTC day
 	// (accounts.daily_token_budget); 0 = unlimited.
@@ -151,9 +157,11 @@ func (s *Service) LoadAccount(id string) (*Account, error) {
 	var a Account
 	var en int
 	var budget *int64
-	err := s.Store.DB().QueryRow(`SELECT id,name,persona,operator_user_id,model_profile_id,utility_profile_id,enabled,daily_token_budget
+	err := s.Store.DB().QueryRow(`SELECT id,name,persona,operator_user_id,model_profile_id,utility_profile_id,enabled,daily_token_budget,
+		COALESCE(tool_selector_profile_id,''),COALESCE(tool_selector_fallback_profile_id,'')
 		FROM accounts WHERE id=?`, id).Scan(&a.ID, &a.Name, &a.Persona, &a.OperatorUserID,
-		&a.ModelProfileID, &a.UtilityProfileID, &en, &budget)
+		&a.ModelProfileID, &a.UtilityProfileID, &en, &budget,
+		&a.ToolSelectorProfileID, &a.ToolSelectorFallbackProfileID)
 	if err != nil {
 		return nil, err
 	}
@@ -168,9 +176,11 @@ func (s *Service) LoadProfile(id string) (*agent.Profile, error) {
 	var p agent.Profile
 	var keyEnc string
 	var temp float64
-	err := s.Store.DB().QueryRow(`SELECT id,name,provider,base_url,model,api_key_enc,temperature,max_tokens
+	thinking := 1
+	err := s.Store.DB().QueryRow(`SELECT id,name,provider,base_url,model,api_key_enc,temperature,max_tokens,COALESCE(thinking,1)
 		FROM model_profiles WHERE id=?`, id).Scan(&p.ID, &p.Name, &p.Provider, &p.BaseURL, &p.Model,
-		&keyEnc, &temp, &p.MaxTokens)
+		&keyEnc, &temp, &p.MaxTokens, &thinking)
+	p.DisableThinking = thinking == 0
 	if err != nil {
 		return nil, err
 	}

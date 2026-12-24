@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { api, asArray, errMsg } from '../api';
 import type { ModelProfile } from '../types';
-import { Badge, Empty, ErrorBox, Field, Loading, Modal, OkBox, PageHead, confirmDelete, useLoad } from '../ui';
+import { Badge, Empty, ErrorBox, Field, Loading, Modal, OkBox, PageHead, Toggle, confirmDelete, useLoad } from '../ui';
 
 const PROVIDERS = [
   { value: 'openai', label: 'OpenAI（或 OpenAI 相容）' },
@@ -58,6 +58,7 @@ export default function ModelsPage() {
                 <th>API Key</th>
                 <th>Temperature</th>
                 <th>Max Tokens</th>
+                <th>思考</th>
                 <th>操作</th>
               </tr>
             </thead>
@@ -75,6 +76,7 @@ export default function ModelsPage() {
                   <td>{p.has_key ? <Badge tone="ok">已設定</Badge> : <Badge tone="warn">未設定</Badge>}</td>
                   <td>{p.temperature}</td>
                   <td>{p.max_tokens || '—'}</td>
+                  <td>{p.thinking === undefined || Number(p.thinking) !== 0 ? <Badge tone="ok">開</Badge> : <Badge>關</Badge>}</td>
                   <td>
                     <div className="row-actions">
                       <button className="btn btn-sm" onClick={() => setEditing(p)}>
@@ -126,6 +128,7 @@ function ProfileForm({
   const [apiKey, setApiKey] = useState('');
   const [temperature, setTemperature] = useState(String(profile?.temperature ?? 0.7));
   const [maxTokens, setMaxTokens] = useState(String(profile?.max_tokens ?? 4096));
+  const [thinking, setThinking] = useState(profile ? !(profile.thinking !== undefined && Number(profile.thinking) === 0) : true);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
 
@@ -143,6 +146,7 @@ function ProfileForm({
       model: model.trim(),
       temperature: Number(temperature) || 0,
       max_tokens: Number(maxTokens) || 0,
+      thinking,
     };
     if (apiKey.trim()) body.api_key = apiKey.trim();
     try {
@@ -199,6 +203,10 @@ function ProfileForm({
           <input type="number" step="1" min="0" value={maxTokens} onChange={(e) => setMaxTokens(e.target.value)} />
         </Field>
       </div>
+      <div className="check-row">
+        <Toggle checked={thinking} onChange={setThinking} label="開啟思考（預設）" />
+      </div>
+      <p className="muted small">開啟時不送 reasoning_effort，由模型自己決定是否思考。關閉時，使用這個 Profile 的 OpenAI 相容請求會加上 "reasoning_effort": "none"。</p>
       <div className="modal-foot">
         <button className="btn" onClick={onClose}>
           取消
