@@ -12,12 +12,16 @@ import (
 	"tgagent/internal/store"
 )
 
-type Service struct{ st *store.Store }
+type Service struct {
+	st      *store.Store
+	decrypt DecryptFunc
+}
 
 func New(st *store.Store) *Service {
 	s := &Service{st: st}
 	s.migrate()
 	s.migratePeople()
+	s.migrateRetrieval()
 	return s
 }
 
@@ -254,6 +258,14 @@ type LongTerm struct {
 	// e.g. "operator:12345" or "learning:operator:12345".
 	Source    string `json:"source"`
 	CreatedAt string `json:"created_at"`
+	// Pinned marks a core memory that stays in the stable prompt prefix
+	// in retrieval mode.
+	Pinned bool `json:"pinned"`
+	// ReplacesID is set on a proposal that, once approved, supersedes
+	// the approved memory with this id.
+	ReplacesID string `json:"replaces_id"`
+	// SupersededBy is set on a memory whose status is "superseded".
+	SupersededBy string `json:"superseded_by"`
 }
 
 // Propose records a pending-review long-term memory. source is the

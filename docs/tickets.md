@@ -46,6 +46,7 @@
 ## 7. 記憶（無 RAG）
 - [done] 短期歷史、摘要壓縮（utility 模型）、長期記憶待審（TG/後台核准）、FTS5 搜尋
 - [done] 私聊記憶不進群組（測試覆蓋）
+- [done] 可選 retrieval 模式：核心記憶留在穩定前綴、相關記憶 Top-K 注入尾段、embedding＋2-gram 混合檢索、取代提案待審、後台釘選與設定（預設 legacy）
 
 ## 8. 排程
 - [done] routines/proactive/heartbeat、15 分鐘下限、fatigue 10 次自動關、錯過不重播、SQLite work queue

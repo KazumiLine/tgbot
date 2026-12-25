@@ -208,11 +208,15 @@ export interface LogEntry {
 }
 
 export interface Memory {
-  id: number;
+  id: string;
   scope: string;
   content: string;
   status: string;
   created_at: string;
+  source?: string;
+  pinned?: boolean;
+  replaces_id?: string;
+  superseded_by?: string;
 }
 
 export interface Settings {
@@ -227,6 +231,17 @@ export interface Settings {
   public_base_url?: string;
   helper_bot_app_short_name?: string;
   helper_bot_main_app_enabled?: string;
+  memory_retrieval_mode?: string;
+  memory_embedding_provider?: string;
+  memory_embedding_profile_id?: string;
+  memory_embedding_base_url?: string;
+  memory_embedding_model?: string;
+  memory_embedding_api_key_set?: boolean;
+  memory_retrieval_top_k?: string;
+  memory_core_max_items?: string;
+  memory_core_max_runes?: string;
+  memory_learning_profile_id?: string;
+  memory_embedding_resolved?: { provider: string; base_url: string; model: string; source: string; has_key: boolean };
 }
 
 export interface Dashboard {

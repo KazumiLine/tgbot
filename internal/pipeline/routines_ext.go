@@ -404,10 +404,14 @@ func (s *Service) handoff(ctx context.Context, tc core.ToolContext, to, task, bo
 	// History: target's own approved memories as context data + task.
 	// Deliberately not the source chat history (no cross-account leak).
 	var history []*agent.Message
-	if mems := s.Memory.ApprovedFor(target.ID, tc.ChatID, "private"); len(mems) > 0 {
+	if mems := s.prefixMemories(target, tc.ChatID, "private"); len(mems) > 0 {
 		history = append(history, agent.UserMessage(memoryContextMessage(mems)))
 	}
 	history = append(history, agent.UserMessage(taskText.String()))
+	// Retrieval mode: relevant memories last, after the task text.
+	if rb := s.retrievedMemoryBlock(context.Background(), target, tc.ChatID, "private", taskText.String()); rb != "" {
+		history = append(history, agent.UserMessage(rb))
+	}
 	pol := chatPolicy{Found: true, Accepted: true}
 	text, err := s.runAgent(ctx, target, profile, msg, pol, runOptions{
 		initiator:       "handoff",

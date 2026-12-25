@@ -158,6 +158,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/vault/{id}", s.auth(s.deleteVault))
 	mux.HandleFunc("POST /api/memories/{id}/approve", s.auth(s.setMemoryStatus("approved")))
 	mux.HandleFunc("POST /api/memories/{id}/reject", s.auth(s.setMemoryStatus("rejected")))
+	mux.HandleFunc("POST /api/memories/{id}/pin", s.auth(s.setMemoryPinned(true)))
+	mux.HandleFunc("POST /api/memories/{id}/unpin", s.auth(s.setMemoryPinned(false)))
 	mux.HandleFunc("GET /api/settings", s.auth(s.getSettings))
 	mux.HandleFunc("PUT /api/settings", s.auth(s.putSettings))
 	// Public Telegram Mini App secret input endpoints (secured by one-time

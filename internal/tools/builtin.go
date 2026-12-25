@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"tgagent/internal/core"
+	"tgagent/internal/memory"
 )
 
 func needBridge(d *Deps) (core.Bridge, error) {
@@ -350,7 +351,8 @@ func webSpecs() []Spec {
 func memorySpecs() []Spec {
 	return []Spec{
 		{Name: "memory_propose", Category: CatChat, Desc: "Propose a long-term memory (needs operator approval before it takes effect)",
-			Schema: objSchema(`"content":`+strProp("fact to remember")+`,"scope":`+strProp("global|private|group"), "content"),
+			Schema: objSchema(`"content":`+strProp("fact to remember")+`,"scope":`+strProp("global|private|group")+
+				`,"replaces_id":`+strProp("optional id of an existing approved memory that this proposal replaces once approved (always reviewed by the operator)"), "content"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
 				if d.Memory == nil {
 					return "", fmt.Errorf("memory unavailable")
@@ -360,16 +362,38 @@ func memorySpecs() []Spec {
 					scope = "global"
 				}
 				source := fmt.Sprintf("%s:%d:%s", tc.Initiator, tc.SenderID, tc.SenderName)
-				lt, err := d.Memory.Propose(tc.AccountID, scope, tc.ChatID, argStr(args, "content"), source)
+				replaces := strings.TrimSpace(argStr(args, "replaces_id"))
+				if replaces != "" {
+					if _, ok := d.Memory.ValidReplaceTarget(tc.AccountID, replaces, tc.ChatID, tc.ChatType); !ok {
+						replaces = ""
+					}
+				}
+				var lt *memory.LongTerm
+				var err error
+				if replaces != "" {
+					lt, err = d.Memory.ProposeReplacing(tc.AccountID, scope, tc.ChatID, argStr(args, "content"), source, replaces)
+				} else {
+					lt, err = d.Memory.Propose(tc.AccountID, scope, tc.ChatID, argStr(args, "content"), source)
+				}
 				if err != nil {
 					return "", err
 				}
-				if d.MemoryGrant != nil && d.MemoryGrant(tc.AccountID, tc.ChatID, scope) {
+				// Supersede proposals are never auto-approved by a grant.
+				if replaces == "" && d.MemoryGrant != nil && d.MemoryGrant(tc.AccountID, tc.ChatID, scope) {
+					_ = d.Memory.SetStatus(lt.ID, "approved")
+					d.Memory.EmbedMemoryAsync(lt.ID)
 					_ = d.Memory.SetStatus(lt.ID, "approved")
 					return "approved by grant id=" + lt.ID, nil
 				}
 				if d.NotifyMemoryReview != nil {
 					_ = d.NotifyMemoryReview(ctx, tc.AccountID, lt.ID, scope, lt.Content)
+				} else if d.NotifyOperator != nil && replaces != "" {
+					old := "（舊記憶已不存在）"
+					if t, err := d.Memory.GetFull(replaces); err == nil {
+						old = t.Content
+					}
+					_ = d.NotifyOperator(ctx, tc.AccountID,
+						fmt.Sprintf("記憶待審（取代舊記憶） id=%s scope=%s\n舊：%s\n新：%s\n回覆 approve %s 或 deny %s", lt.ID, scope, old, lt.Content, lt.ID, lt.ID))
 				} else if d.NotifyOperator != nil {
 					_ = d.NotifyOperator(ctx, tc.AccountID,
 						fmt.Sprintf("記憶待審 id=%s scope=%s\n%s\n回覆 approve %s [once|chat|always] 或 deny %s", lt.ID, scope, lt.Content, lt.ID, lt.ID))
@@ -546,7 +570,7 @@ func walletSpecs() []Spec {
 				return wc.WCStatusJSON(argStr(args, "id"))
 			}},
 		{Name: "wallet_connect_list", Category: CatWallet, ReadOnly: true, Desc: "List recent WalletConnect payment requests",
-			Schema: objSchema(`"limit":`+intProp("max items (default 20)")),
+			Schema: objSchema(`"limit":` + intProp("max items (default 20)")),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
 				if d.Wallet == nil {
 					return "", fmt.Errorf("wallet unavailable")

@@ -237,6 +237,8 @@ func run() error {
 		return err
 	}
 	mem := memory.New(st)
+	mem.SetDecrypt(sec.DecryptString)
+	mem.StartBackfill(context.Background())
 	vaultSvc := vault.New(st, sec)
 	walletSvc := wallet.New(st, sec)
 	walletSvc.DataDir = cfg.DataDir

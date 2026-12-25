@@ -29,9 +29,38 @@ func MemoryReviewNotice(id, scope, content string) string {
 		id, scope, content, id, id)
 }
 
+// MemorySupersedeNotice is the plain-text notice for a proposal that
+// replaces an existing approved memory.
+func MemorySupersedeNotice(id, scope, oldContent, content string) string {
+	return fmt.Sprintf("記憶待審（取代舊記憶） id=%s scope=%s\n舊：%s\n新：%s\n核准後舊記憶會標記為已被取代。回覆 approve %s [once|chat|always] 或 deny %s",
+		id, scope, oldContent, content, id, id)
+}
+
 func memoryReviewButtonText(id, scope, content string) string {
 	return fmt.Sprintf("記憶待審 id=%s scope=%s\n%s\n請按下方按鈕，或直接回覆 approve %s [once|chat|always] 或 deny %s",
 		id, scope, content, id, id)
+}
+
+func memorySupersedeButtonText(id, scope, oldContent, content string) string {
+	return fmt.Sprintf("記憶待審（取代舊記憶） id=%s scope=%s\n舊：%s\n新：%s\n核准後舊記憶會標記為已被取代。請按下方按鈕，或直接回覆 approve %s 或 deny %s",
+		id, scope, oldContent, content, id, id)
+}
+
+// supersedeTarget returns the old memory content when id is a pending
+// supersede proposal whose target still exists.
+func (s *Service) supersedeTarget(id string) (string, bool) {
+	if s.Memory == nil {
+		return "", false
+	}
+	lt, err := s.Memory.GetFull(id)
+	if err != nil || lt.ReplacesID == "" {
+		return "", false
+	}
+	old, err := s.Memory.GetFull(lt.ReplacesID)
+	if err != nil {
+		return "（舊記憶已不存在）", true
+	}
+	return old.Content, true
 }
 
 func memoryReviewButtons(id string) [][]inlinebot.Button {
@@ -65,6 +94,9 @@ func (s *Service) NotifyMemoryReview(ctx context.Context, accountID, id, scope, 
 			return nil
 		}
 	}
+	if old, ok := s.supersedeTarget(id); ok {
+		return s.NotifyOperator(ctx, accountID, MemorySupersedeNotice(id, scope, old, content))
+	}
 	return s.NotifyOperator(ctx, accountID, MemoryReviewNotice(id, scope, content))
 }
 
@@ -92,7 +124,16 @@ func (s *Service) sendMemoryReviewButtons(ctx context.Context, accountID string,
 		return false
 	}
 	text := memoryReviewButtonText(id, scope, content)
-	qtoken, err := ib.PrepareInline(accountID, chatID, text, memoryReviewButtons(id))
+	buttons := memoryReviewButtons(id)
+	if old, ok := s.supersedeTarget(id); ok {
+		text = memorySupersedeButtonText(id, scope, old, content)
+		// Supersede proposals never create auto-approve grants.
+		buttons = [][]inlinebot.Button{{
+			{Label: "核准取代", Value: MemoryReviewButtonPrefix + "approve " + id},
+			{Label: "拒絕", Value: MemoryReviewButtonPrefix + "deny " + id},
+		}}
+	}
+	qtoken, err := ib.PrepareInline(accountID, chatID, text, buttons)
 	if err != nil {
 		s.Store.LogChat("warn", accountID, chatID, "memory review buttons failed, sending plain notice: "+err.Error())
 		return false

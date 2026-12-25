@@ -1108,7 +1108,7 @@ func (s *Service) buildHistoryBatch(ctx context.Context, acct *Account, msg core
 	if sum != "" {
 		out = append(out, agent.UserMessage("[先前對話摘要，僅供參考]\n"+sum))
 	}
-	if mems := s.Memory.ApprovedFor(acct.ID, msg.ChatID, msg.ChatType); len(mems) > 0 {
+	if mems := s.prefixMemories(acct, msg.ChatID, msg.ChatType); len(mems) > 0 {
 		out = append(out, agent.UserMessage(memoryContextMessage(mems)))
 	}
 	// Every message after the summary point, not a sliding "latest 40":
@@ -1167,7 +1167,17 @@ func (s *Service) buildHistoryBatch(ctx context.Context, acct *Account, msg core
 	// so the prefix [system, summary, memories, history incl. the
 	// previous turns] stays byte-identical across turns and providers'
 	// automatic prefix caches keep hitting.
-	if tail := s.turnTailContext(acct, msg, batch); tail != "" {
+	tail := s.turnTailContext(acct, msg, batch)
+	// Retrieval mode: Top-K relevant memories go into the volatile tail,
+	// AFTER all history (and after an override prompt such as a routine
+	// task, see runAgent), so the stable prefix is unchanged by retrieval.
+	if rb := s.retrievedMemoryBlock(ctx, acct, msg.ChatID, msg.ChatType, turnQueryText(msg, batch)); rb != "" {
+		if tail != "" {
+			tail += "\n"
+		}
+		tail += rb
+	}
+	if tail != "" {
 		out = append(out, agent.UserMessage(tail))
 	}
 	return out

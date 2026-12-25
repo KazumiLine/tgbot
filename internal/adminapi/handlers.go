@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -928,7 +929,7 @@ func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, rows)
 }
 func (s *Server) listMemories(w http.ResponseWriter, r *http.Request) {
-	ms, err := s.Memory.List(r.URL.Query().Get("account_id"))
+	ms, err := s.Memory.ListFull(r.URL.Query().Get("account_id"))
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -1036,7 +1037,26 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 		"public_base_url":             s.Store.GetSetting("public_base_url"),
 		"helper_bot_app_short_name":   s.Store.GetSetting("helper_bot_app_short_name"),
 		"helper_bot_main_app_enabled": s.Store.GetSetting("helper_bot_main_app_enabled"),
+
+		"memory_retrieval_mode":         memoryModeOrLegacy(s.Store.GetSetting("memory_retrieval_mode")),
+		"memory_embedding_provider":     s.Store.GetSetting("memory_embedding_provider"),
+		"memory_embedding_profile_id":   s.Store.GetSetting("memory_embedding_profile_id"),
+		"memory_embedding_base_url":     s.Store.GetSetting("memory_embedding_base_url"),
+		"memory_embedding_model":        s.Store.GetSetting("memory_embedding_model"),
+		"memory_embedding_api_key_set":  s.Store.GetSetting("memory_embedding_api_key_enc") != "",
+		"memory_retrieval_top_k":        s.Store.GetSetting("memory_retrieval_top_k"),
+		"memory_core_max_items":         s.Store.GetSetting("memory_core_max_items"),
+		"memory_core_max_runes":         s.Store.GetSetting("memory_core_max_runes"),
+		"memory_learning_profile_id":    s.Store.GetSetting("memory_learning_profile_id"),
+		"memory_embedding_resolved":     s.Memory.EmbeddingStatus(),
 	})
+}
+
+func memoryModeOrLegacy(v string) string {
+	if strings.EqualFold(strings.TrimSpace(v), "retrieval") {
+		return "retrieval"
+	}
+	return "legacy"
 }
 
 func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
@@ -1047,6 +1067,58 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	for _, k := range []string{"global_instructions", "web_search_url", "energy_provider", "eth_rpc_url", "walletconnect_project_id", "public_base_url", "helper_bot_app_short_name", "helper_bot_main_app_enabled"} {
 		if v, ok := in[k]; ok {
 			_ = s.Store.SetSetting(k, strings.TrimSpace(v))
+		}
+	}
+	if v, ok := in["memory_retrieval_mode"]; ok {
+		v = strings.ToLower(strings.TrimSpace(v))
+		if v != "legacy" && v != "retrieval" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "memory_retrieval_mode must be legacy or retrieval"})
+			return
+		}
+		_ = s.Store.SetSetting("memory_retrieval_mode", v)
+	}
+	if v, ok := in["memory_embedding_provider"]; ok {
+		v = strings.ToLower(strings.TrimSpace(v))
+		switch v {
+		case "", "auto", "openai", "ollama", "off":
+			if v == "auto" {
+				v = ""
+			}
+			_ = s.Store.SetSetting("memory_embedding_provider", v)
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "memory_embedding_provider must be auto, openai, ollama or off"})
+			return
+		}
+	}
+	for _, k := range []string{"memory_embedding_profile_id", "memory_embedding_base_url", "memory_embedding_model", "memory_learning_profile_id"} {
+		if v, ok := in[k]; ok {
+			_ = s.Store.SetSetting(k, strings.TrimSpace(v))
+		}
+	}
+	for _, k := range []string{"memory_retrieval_top_k", "memory_core_max_items", "memory_core_max_runes"} {
+		if v, ok := in[k]; ok {
+			v = strings.TrimSpace(v)
+			if v != "" {
+				if n, err := strconv.Atoi(v); err != nil || n <= 0 || n > 100000 {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": k + " must be a positive integer"})
+					return
+				}
+			}
+			_ = s.Store.SetSetting(k, v)
+		}
+	}
+	if v, ok := in["memory_embedding_api_key"]; ok {
+		switch v = strings.TrimSpace(v); v {
+		case "":
+		case "-", "clear":
+			_ = s.Store.SetSetting("memory_embedding_api_key_enc", "")
+		default:
+			enc, err := s.Secrets.EncryptString(v)
+			if err != nil {
+				writeErr(w, err)
+				return
+			}
+			_ = s.Store.SetSetting("memory_embedding_api_key_enc", enc)
 		}
 	}
 	for _, k := range []string{"tron_grid_api_key", "cursor_api_key", "tronsave_api_key", "catfee_api_key", "catfee_secret"} {

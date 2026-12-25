@@ -47,6 +47,10 @@ func (s *Service) handleRemember(msg core.IncomingMessage) bool {
 	source := fmt.Sprintf("operator:%d", msg.SenderID)
 	auditID := s.Store.AuditIntent(msg.AccountID, "operator", "memory_remember", content)
 	lt, err := s.Memory.AddApproved(msg.AccountID, scope, msg.ChatID, content, source)
+	if err == nil {
+		_ = s.Memory.SetPinned(lt.ID, true)
+		s.Memory.EmbedMemoryAsync(lt.ID)
+	}
 	if err != nil {
 		s.Store.AuditFinish(auditID, "", err.Error())
 		s.Store.LogChat("error", msg.AccountID, msg.ChatID, "記住 failed: "+err.Error())
@@ -165,18 +169,36 @@ func (s *Service) handleOperatorCommand(msg core.IncomingMessage) bool {
 	}
 
 	// Long-term memory?
-	if lt, err := s.Memory.Get(id); err == nil {
+	if lt, err := s.Memory.GetFull(id); err == nil {
 		auditID := s.Store.AuditIntent(accountID, "operator", "memory_"+verb, id)
 		st := "approved"
 		if !approve {
 			st = "rejected"
 		}
 		errText := ""
-		if err := s.Memory.SetStatus(id, st); err != nil {
+		superseded := false
+		if approve {
+			superseded, err = s.Memory.ApproveMemory(id)
+			if err != nil {
+				errText = err.Error()
+			}
+		} else if err := s.Memory.SetStatus(id, st); err != nil {
 			errText = err.Error()
 		}
+		if approve && errText == "" {
+			s.Memory.EmbedMemoryAsync(id)
+			if superseded {
+				if full, ferr := s.Memory.GetFull(id); ferr == nil && full.ReplacesID != "" {
+					s.Memory.DeleteVector(full.ReplacesID)
+				}
+			}
+		}
 		reply := "記憶已" + st
-		if errText == "" {
+		if superseded {
+			reply = "記憶已核准，舊記憶已標記為被取代"
+		}
+		// Supersede approvals do not create auto-approve grants.
+		if errText == "" && lt.ReplacesID == "" {
 			reply += maybeGrant("memory", MemoryPattern(lt.Scope))
 		}
 		s.Store.AuditFinish(auditID, reply, errText)
