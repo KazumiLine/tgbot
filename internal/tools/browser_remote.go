@@ -5,12 +5,14 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/chromedp/cdproto/cdp"
+	"github.com/chromedp/cdproto/emulation"
 	"github.com/chromedp/cdproto/input"
 	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/chromedp"
@@ -19,16 +21,33 @@ import (
 const (
 	DefaultRemoteViewportW = 1280
 	DefaultRemoteViewportH = 800
-	defaultScreencastQual  = int64(65)
+	remoteScreencastQual   = int64(75)
 	maxRemoteTypeLen       = 4096
+
+	RemoteModeMobile  = "mobile"
+	RemoteModeDesktop = "desktop"
+
+	mobileMinW           = 320
+	mobileMaxW           = 480
+	mobileMinH           = 500
+	mobileMaxH           = 960
+	mobileMaxScreencastW = 960
+
+	mobileSafariUA  = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1"
+	desktopChromeUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
 // RemoteState describes the current browser page and viewport.
+// Width/Height are the live CSS viewport size; ViewportWidth/ViewportHeight mirror them.
 type RemoteState struct {
-	URL    string `json:"url"`
-	Title  string `json:"title"`
-	Width  int    `json:"width"`
-	Height int    `json:"height"`
+	URL            string  `json:"url"`
+	Title          string  `json:"title"`
+	Width          int     `json:"width"`
+	Height         int     `json:"height"`
+	Mode           string  `json:"mode"`
+	ViewportWidth  int     `json:"viewport_width"`
+	ViewportHeight int     `json:"viewport_height"`
+	DPR            float64 `json:"dpr"`
 }
 
 // RemoteFrame is one JPEG frame pushed to a connected remote viewer.
@@ -38,6 +57,53 @@ type RemoteFrame struct {
 	Height int    `json:"height"`
 	URL    string `json:"url,omitempty"`
 	Title  string `json:"title,omitempty"`
+	Mode   string `json:"mode,omitempty"`
+}
+
+// RemoteModeSpec is a clamped device-emulation request.
+type RemoteModeSpec struct {
+	Mode   string
+	Width  int
+	Height int
+	DPR    float64
+}
+
+// ClampRemoteMode normalizes a requested viewer mode and viewport.
+// Mobile: width 320..480 (default 390), height 500..960 (default 844), dpr 1..2 (default 2).
+// Desktop: always 1280x800 at dpr 1. Unknown modes fall back to desktop.
+func ClampRemoteMode(mode string, width, height int, dpr float64) RemoteModeSpec {
+	if strings.EqualFold(strings.TrimSpace(mode), RemoteModeMobile) {
+		if width <= 0 {
+			width = 390
+		}
+		if height <= 0 {
+			height = 844
+		}
+		width = min(max(width, mobileMinW), mobileMaxW)
+		height = min(max(height, mobileMinH), mobileMaxH)
+		if dpr <= 0 || math.IsNaN(dpr) {
+			dpr = 2
+		}
+		dpr = math.Min(math.Max(dpr, 1), 2)
+		return RemoteModeSpec{Mode: RemoteModeMobile, Width: width, Height: height, DPR: dpr}
+	}
+	return RemoteModeSpec{Mode: RemoteModeDesktop, Width: DefaultRemoteViewportW, Height: DefaultRemoteViewportH, DPR: 1}
+}
+
+// screencastBounds returns the max JPEG size for a spec. Mobile frames are rendered
+// at device-pixel resolution (CSS size * dpr) so text stays sharp on phones.
+func screencastBounds(spec RemoteModeSpec) (int64, int64) {
+	if spec.Mode != RemoteModeMobile {
+		return DefaultRemoteViewportW, DefaultRemoteViewportH
+	}
+	scale := math.Min(math.Max(spec.DPR, 1), 2)
+	w := float64(spec.Width) * scale
+	h := float64(spec.Height) * scale
+	if w > mobileMaxScreencastW {
+		h = h * mobileMaxScreencastW / w
+		w = mobileMaxScreencastW
+	}
+	return int64(math.Round(w)), int64(math.Round(h))
 }
 
 // RemoteBrowser shares the persistent chromedp instance used by browser_* tools
@@ -50,9 +116,15 @@ type RemoteBrowser struct {
 	activeDone   chan struct{}
 	viewportW    int
 	viewportH    int
+	mode         string
+	dpr          float64
+	emulated     bool
+	onFrame      func(RemoteFrame)
 	lastURL      string
 	lastTitle    string
 	lastMetaAt   time.Time
+
+	opMu sync.Mutex // serializes emulation changes / screencast restarts
 }
 
 // NewRemoteBrowser creates a controller bound to the same UserDataDir as browser_* tools.
@@ -61,6 +133,8 @@ func NewRemoteBrowser(dir string) *RemoteBrowser {
 		dir:       dir,
 		viewportW: DefaultRemoteViewportW,
 		viewportH: DefaultRemoteViewportH,
+		mode:      RemoteModeDesktop,
+		dpr:       1,
 	}
 }
 
@@ -108,6 +182,9 @@ func ValidateRemoteURL(raw string) (string, error) {
 // StartSession begins streaming CDP screencast frames to onFrame until ctx is
 // cancelled or another viewer replaces this session. Only one remote viewer is
 // active at a time; a new connection cleanly replaces the previous one.
+// When the session ends, screencast is stopped and any device emulation applied
+// by the viewer is cleared (without reloading) so the bot's own browser_* tools
+// return to the normal desktop viewport while cookies and page state stay intact.
 func (r *RemoteBrowser) StartSession(ctx context.Context, onFrame func(RemoteFrame)) (RemoteState, error) {
 	bctx, err := browserContext(r.dir)
 	if err != nil {
@@ -129,7 +206,15 @@ func (r *RemoteBrowser) StartSession(ctx context.Context, onFrame func(RemoteFra
 		}
 	}
 
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
+
 	r.ensureViewport(bctx)
+	r.mu.Lock()
+	r.mode = RemoteModeDesktop
+	r.dpr = 1
+	r.onFrame = onFrame
+	r.mu.Unlock()
 	state, _ := r.refreshState(bctx)
 
 	// Send an immediate screenshot so static pages render right away.
@@ -140,6 +225,7 @@ func (r *RemoteBrowser) StartSession(ctx context.Context, onFrame func(RemoteFra
 			Height: state.Height,
 			URL:    state.URL,
 			Title:  state.Title,
+			Mode:   state.Mode,
 		})
 	}
 
@@ -155,20 +241,13 @@ func (r *RemoteBrowser) StartSession(ctx context.Context, onFrame func(RemoteFra
 
 	events := chromedp.Events(subCtx, page.ScreencastFrame)
 
-	qual := defaultScreencastQual
-	startCtx, startCancel := context.WithTimeout(bctx, 10*time.Second)
-	_, err = chromedp.Call(startCtx, page.StartScreencast, page.StartScreencastParams{
-		Format:        page.StartScreencastFormatJpeg,
-		Quality:       &qual,
-		MaxWidth:      DefaultRemoteViewportW,
-		MaxHeight:     DefaultRemoteViewportH,
-		EveryNthFrame: 1,
-	})
-	startCancel()
-	if err != nil {
+	if err := r.startScreencast(bctx); err != nil {
 		subCancel()
 		close(done)
 		r.clearActive(done)
+		r.mu.Lock()
+		r.onFrame = nil
+		r.mu.Unlock()
 		return state, fmt.Errorf("start screencast: %w", err)
 	}
 
@@ -183,6 +262,12 @@ func (r *RemoteBrowser) StartSession(ctx context.Context, onFrame func(RemoteFra
 			_, _ = chromedp.Call(stopCtx, page.StopScreencast, cdp.Empty{})
 			stopCancel()
 			subCancel()
+			r.restoreDesktop(bctx)
+			r.mu.Lock()
+			if r.activeDone == done {
+				r.onFrame = nil
+			}
+			r.mu.Unlock()
 			close(done)
 			r.clearActive(done)
 		}()
@@ -200,12 +285,29 @@ func (r *RemoteBrowser) StartSession(ctx context.Context, onFrame func(RemoteFra
 				ackCancel()
 			}()
 
-			if len(ev.Data) == 0 || onFrame == nil {
+			if len(ev.Data) == 0 {
 				continue
+			}
+			data := ev.Data
+			// Screencast frames are CSS-pixel sized; on mobile (dpr > 1) grab a
+			// device-pixel CaptureScreenshot instead so text stays sharp on phones.
+			r.mu.Lock()
+			hiRes := r.mode == RemoteModeMobile && r.dpr > 1
+			r.mu.Unlock()
+			if hiRes {
+				if shot, err := r.captureJPEG(bctx); err == nil && len(shot) > 0 {
+					data = shot
+				}
 			}
 
 			w, h := r.viewportSize()
-			if ev.Metadata != nil {
+			// While the viewer emulates a device, screencast metadata reports the
+			// device-pixel size (e.g. 780x1400 for 390x700 @2x), so keep the CSS
+			// viewport recorded by SetMode for coordinate mapping.
+			r.mu.Lock()
+			emulated := r.emulated
+			r.mu.Unlock()
+			if ev.Metadata != nil && !emulated {
 				if ev.Metadata.DeviceWidth > 0 {
 					w = int(ev.Metadata.DeviceWidth)
 				}
@@ -216,17 +318,175 @@ func (r *RemoteBrowser) StartSession(ctx context.Context, onFrame func(RemoteFra
 			}
 
 			u, t := r.cachedMeta(bctx)
-			onFrame(RemoteFrame{
-				Data:   base64.StdEncoding.EncodeToString(ev.Data),
+			r.mu.Lock()
+			cb := r.onFrame
+			mode := r.mode
+			r.mu.Unlock()
+			if cb == nil {
+				continue
+			}
+			cb(RemoteFrame{
+				Data:   base64.StdEncoding.EncodeToString(data),
 				Width:  w,
 				Height: h,
 				URL:    u,
 				Title:  t,
+				Mode:   mode,
 			})
 		}
 	}()
 
 	return state, nil
+}
+
+func (r *RemoteBrowser) startScreencast(bctx context.Context) error {
+	r.mu.Lock()
+	spec := RemoteModeSpec{Mode: r.mode, Width: r.viewportW, Height: r.viewportH, DPR: r.dpr}
+	r.mu.Unlock()
+	maxW, maxH := screencastBounds(spec)
+	qual := remoteScreencastQual
+	startCtx, cancel := context.WithTimeout(bctx, 10*time.Second)
+	defer cancel()
+	_, err := chromedp.Call(startCtx, page.StartScreencast, page.StartScreencastParams{
+		Format:        page.StartScreencastFormatJpeg,
+		Quality:       &qual,
+		MaxWidth:      maxW,
+		MaxHeight:     maxH,
+		EveryNthFrame: 1,
+	})
+	return err
+}
+
+// SetMode applies mobile or desktop device emulation for the connected viewer.
+// Metrics/UA/touch overrides take effect immediately without reloading, so a
+// half-filled form or captcha survives the initial connect (reload=false).
+// When reload is true (user tapped the mode toggle) the page is reloaded so
+// server-side UA detection switches too.
+func (r *RemoteBrowser) SetMode(ctx context.Context, mode string, width, height int, dpr float64, reload bool) (RemoteState, error) {
+	spec := ClampRemoteMode(mode, width, height, dpr)
+	bctx, err := browserContext(r.dir)
+	if err != nil {
+		return RemoteState{}, err
+	}
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
+
+	ectx, cancel := context.WithTimeout(bctx, 10*time.Second)
+	mobile := spec.Mode == RemoteModeMobile
+	ua, platform := desktopChromeUA, "Win32"
+	if mobile {
+		ua, platform = mobileSafariUA, "iPhone"
+	}
+	tp := int64(1)
+	if mobile {
+		tp = 5
+	}
+	for _, call := range []func(context.Context) error{
+		func(ctx context.Context) error {
+			_, err := chromedp.Call(ctx, emulation.SetDeviceMetricsOverride, emulation.SetDeviceMetricsOverrideParams{
+				Width: int64(spec.Width), Height: int64(spec.Height), DeviceScaleFactor: spec.DPR, Mobile: mobile,
+			})
+			return err
+		},
+		func(ctx context.Context) error {
+			_, err := chromedp.Call(ctx, emulation.SetUserAgentOverride, emulation.SetUserAgentOverrideParams{UserAgent: ua, Platform: platform})
+			return err
+		},
+		func(ctx context.Context) error {
+			_, err := chromedp.Call(ctx, emulation.SetTouchEmulationEnabled, emulation.SetTouchEmulationEnabledParams{Enabled: mobile, MaxTouchPoints: tp})
+			return err
+		},
+	} {
+		if err = call(ectx); err != nil {
+			break
+		}
+	}
+	cancel()
+	if err != nil {
+		return RemoteState{}, fmt.Errorf("套用裝置模擬失敗: %w", err)
+	}
+	r.mu.Lock()
+	r.emulated = true
+	r.mode = spec.Mode
+	r.dpr = spec.DPR
+	r.viewportW = spec.Width
+	r.viewportH = spec.Height
+	active := r.activeCancel != nil
+	r.mu.Unlock()
+
+	if reload {
+		rctx, rcancel := context.WithTimeout(bctx, 20*time.Second)
+		_ = chromedp.Do(rctx, chromedp.Reload())
+		rcancel()
+	}
+
+	// Read back the real layout viewport (mobile pages without a viewport meta
+	// tag may lay out wider than the emulated device width).
+	r.syncLiveViewport(bctx)
+
+	if active {
+		stopCtx, scancel := context.WithTimeout(bctx, 5*time.Second)
+		_, _ = chromedp.Call(stopCtx, page.StopScreencast, cdp.Empty{})
+		scancel()
+		if err := r.startScreencast(bctx); err != nil {
+			return RemoteState{}, fmt.Errorf("重新啟動畫面串流失敗: %w", err)
+		}
+	}
+
+	st, err := r.refreshState(bctx)
+	if err == nil {
+		r.pushSnapshot(bctx)
+	}
+	return st, err
+}
+
+func (r *RemoteBrowser) syncLiveViewport(bctx context.Context) {
+	vctx, cancel := context.WithTimeout(bctx, 5*time.Second)
+	defer cancel()
+	res, err := chromedp.Run(vctx, chromedp.Evaluate[map[string]float64](`({w: window.innerWidth || 0, h: window.innerHeight || 0})`))
+	if err != nil {
+		return
+	}
+	r.setViewportSize(int(res["w"]), int(res["h"]))
+}
+
+func (r *RemoteBrowser) pushSnapshot(bctx context.Context) {
+	r.mu.Lock()
+	cb := r.onFrame
+	mode := r.mode
+	r.mu.Unlock()
+	if cb == nil {
+		return
+	}
+	data, err := r.captureJPEG(bctx)
+	if err != nil || len(data) == 0 {
+		return
+	}
+	u, t := r.cachedMeta(bctx)
+	w, h := r.viewportSize()
+	cb(RemoteFrame{Data: base64.StdEncoding.EncodeToString(data), Width: w, Height: h, URL: u, Title: t, Mode: mode})
+}
+
+// restoreDesktop clears viewer device emulation after disconnect, without reloading.
+func (r *RemoteBrowser) restoreDesktop(bctx context.Context) {
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
+	r.mu.Lock()
+	emulated := r.emulated
+	r.emulated = false
+	r.mode = RemoteModeDesktop
+	r.dpr = 1
+	r.mu.Unlock()
+	if !emulated {
+		return
+	}
+	ectx, cancel := context.WithTimeout(bctx, 8*time.Second)
+	defer cancel()
+	_, _ = chromedp.Call(ectx, emulation.ClearDeviceMetricsOverride, cdp.Empty{})
+	_, _ = chromedp.Call(ectx, emulation.SetUserAgentOverride, emulation.SetUserAgentOverrideParams{UserAgent: ""})
+	_, _ = chromedp.Call(ectx, emulation.SetTouchEmulationEnabled, emulation.SetTouchEmulationEnabledParams{Enabled: false})
+	// Bot tools expect a desktop-sized window; re-apply the default if needed.
+	r.ensureViewport(bctx)
 }
 
 func (r *RemoteBrowser) clearActive(done chan struct{}) {
@@ -281,7 +541,7 @@ func (r *RemoteBrowser) ensureViewport(bctx context.Context) {
 func (r *RemoteBrowser) captureJPEG(bctx context.Context) ([]byte, error) {
 	cctx, cancel := context.WithTimeout(bctx, 10*time.Second)
 	defer cancel()
-	qual := defaultScreencastQual
+	qual := remoteScreencastQual
 	res, err := chromedp.Call(cctx, page.CaptureScreenshot, page.CaptureScreenshotParams{
 		Format:  page.CaptureScreenshotFormatJpeg,
 		Quality: &qual,
@@ -307,6 +567,20 @@ func (r *RemoteBrowser) cachedMeta(bctx context.Context) (string, string) {
 	return st.URL, st.Title
 }
 
+func (r *RemoteBrowser) currentMode() (string, float64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	mode := r.mode
+	if mode == "" {
+		mode = RemoteModeDesktop
+	}
+	dpr := r.dpr
+	if dpr <= 0 {
+		dpr = 1
+	}
+	return mode, dpr
+}
+
 func (r *RemoteBrowser) refreshState(bctx context.Context) (RemoteState, error) {
 	sctx, cancel := context.WithTimeout(bctx, 5*time.Second)
 	defer cancel()
@@ -321,7 +595,8 @@ func (r *RemoteBrowser) refreshState(bctx context.Context) (RemoteState, error) 
 	r.lastTitle = t
 	r.lastMetaAt = time.Now()
 	r.mu.Unlock()
-	return RemoteState{URL: u, Title: t, Width: w, Height: h}, nil
+	mode, dpr := r.currentMode()
+	return RemoteState{URL: u, Title: t, Width: w, Height: h, Mode: mode, ViewportWidth: w, ViewportHeight: h, DPR: dpr}, nil
 }
 
 // CurrentState returns the browser's current URL, title, and viewport size.

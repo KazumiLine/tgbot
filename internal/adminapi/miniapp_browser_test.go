@@ -19,7 +19,16 @@ import (
 	"tgagent/internal/tools"
 )
 
+type fakeModeCall struct {
+	Mode   string
+	Width  int
+	Height int
+	DPR    float64
+	Reload bool
+}
+
 type fakeRemoteBrowser struct {
+	modes     []fakeModeCall
 	mu        sync.Mutex
 	state     tools.RemoteState
 	clicks    [][2]float64
@@ -322,5 +331,105 @@ func TestMiniAppBrowserWebSocketCommandsAndOneTimeTicket(t *testing.T) {
 	}
 	if fake.backs != 1 || fake.reloads != 1 {
 		t.Fatalf("backs=%d reloads=%d", fake.backs, fake.reloads)
+	}
+}
+
+func (f *fakeRemoteBrowser) SetMode(ctx context.Context, mode string, width, height int, dpr float64, reload bool) (tools.RemoteState, error) {
+	spec := tools.ClampRemoteMode(mode, width, height, dpr)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.modes = append(f.modes, fakeModeCall{spec.Mode, spec.Width, spec.Height, spec.DPR, reload})
+	f.state.Mode = spec.Mode
+	f.state.Width, f.state.Height = spec.Width, spec.Height
+	f.state.ViewportWidth, f.state.ViewportHeight = spec.Width, spec.Height
+	f.state.DPR = spec.DPR
+	return f.state, nil
+}
+
+func TestMiniAppBrowserSetModeAndSafariUI(t *testing.T) {
+	const botToken = "777:MODE-TEST-TOKEN"
+	const operatorID int64 = 7818297399
+	srv, fake, now := newBrowserTestServer(t, botToken, operatorID)
+	h := srv.Handler()
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/miniapp/browser", nil))
+	body := rec.Body.String()
+	for _, want := range []string{
+		`id="btnMode"`, `id="btnKeyboard"`, `id="btnForward"`, `id="btnBack"`,
+		`id="drawer"`, `class="pill"`, `backdrop-filter: blur(20px)`, `safe-area-inset-bottom`,
+		`type: "set_mode"`, `viewport_width`, `disableVerticalSwipes`, `tg.platform`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("miniapp browser HTML missing %q", want)
+		}
+	}
+	if strings.Contains(body, "nx * viewportW") == false {
+		t.Errorf("coordinate mapping should use live viewportW")
+	}
+
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+	opInit := buildSignedInitData(botToken, operatorID, *now)
+	b, _ := json.Marshal(map[string]any{"init_data": opInit})
+	res, err := http.Post(ts.URL+"/miniapp/browser/session", "application/json", bytes.NewReader(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sess struct {
+		Ticket string `json:"ticket"`
+	}
+	_ = json.NewDecoder(res.Body).Decode(&sess)
+	res.Body.Close()
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(ts.URL, "http")+"/miniapp/browser/ws?ticket="+sess.Ticket, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	readMsg := func() map[string]any {
+		t.Helper()
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		var m map[string]any
+		if err := conn.ReadJSON(&m); err != nil {
+			t.Fatalf("read ws json: %v", err)
+		}
+		return m
+	}
+	readMsg()
+	readMsg()
+
+	// Initial connect from a phone: mobile, no reload, oversized dpr clamped to 2.
+	_ = conn.WriteJSON(map[string]any{"type": "set_mode", "mode": "mobile", "width": 393, "height": 690, "dpr": 3, "reload": false})
+	m := readMsg()
+	if m["type"] != "meta" || m["mode"] != "mobile" || m["viewport_width"] != float64(393) || m["viewport_height"] != float64(690) || m["dpr"] != float64(2) {
+		t.Fatalf("mobile meta = %v", m)
+	}
+	// Out-of-range mobile dimensions are clamped.
+	_ = conn.WriteJSON(map[string]any{"type": "set_viewport", "mode": "mobile", "width": 1000, "height": 100, "dpr": 2})
+	m = readMsg()
+	if m["type"] != "meta" || m["viewport_width"] != float64(480) || m["viewport_height"] != float64(500) {
+		t.Fatalf("clamped mobile meta = %v", m)
+	}
+	// Manual toggle to desktop reloads and uses 1280x800.
+	_ = conn.WriteJSON(map[string]any{"type": "set_mode", "mode": "desktop", "width": 393, "height": 690, "dpr": 3, "reload": true})
+	m = readMsg()
+	if m["type"] != "meta" || m["mode"] != "desktop" || m["viewport_width"] != float64(1280) || m["viewport_height"] != float64(800) {
+		t.Fatalf("desktop meta = %v", m)
+	}
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	want := []fakeModeCall{
+		{"mobile", 393, 690, 2, false},
+		{"mobile", 480, 500, 2, false},
+		{"desktop", 1280, 800, 1, true},
+	}
+	if len(fake.modes) != len(want) {
+		t.Fatalf("modes = %+v", fake.modes)
+	}
+	for i := range want {
+		if fake.modes[i] != want[i] {
+			t.Errorf("mode call %d = %+v, want %+v", i, fake.modes[i], want[i])
+		}
 	}
 }

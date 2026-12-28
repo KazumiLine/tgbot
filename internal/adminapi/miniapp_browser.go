@@ -34,6 +34,7 @@ type RemoteBrowserController interface {
 	Back(ctx context.Context) (tools.RemoteState, error)
 	Forward(ctx context.Context) (tools.RemoteState, error)
 	Reload(ctx context.Context) (tools.RemoteState, error)
+	SetMode(ctx context.Context, mode string, width, height int, dpr float64, reload bool) (tools.RemoteState, error)
 }
 
 type browserTicket struct {
@@ -215,6 +216,11 @@ type browserWSCommand struct {
 	Text       string  `json:"text"`
 	Key        string  `json:"key"`
 	URL        string  `json:"url"`
+	Mode       string  `json:"mode"`
+	Width      int     `json:"width"`
+	Height     int     `json:"height"`
+	DPR        float64 `json:"dpr"`
+	Reload     bool    `json:"reload"`
 }
 
 func (s *Server) miniappBrowserWS(w http.ResponseWriter, r *http.Request) {
@@ -258,12 +264,15 @@ func (s *Server) miniappBrowserWS(w http.ResponseWriter, r *http.Request) {
 
 	state, err := s.RemoteBrowser.StartSession(sessCtx, func(frame tools.RemoteFrame) {
 		if err := sendJSON(map[string]any{
-			"type":   "frame",
-			"data":   frame.Data,
-			"width":  frame.Width,
-			"height": frame.Height,
-			"url":    frame.URL,
-			"title":  frame.Title,
+			"type":            "frame",
+			"data":            frame.Data,
+			"width":           frame.Width,
+			"height":          frame.Height,
+			"url":             frame.URL,
+			"title":           frame.Title,
+			"mode":            frame.Mode,
+			"viewport_width":  frame.Width,
+			"viewport_height": frame.Height,
 		}); err != nil {
 			sessCancel()
 		}
@@ -272,13 +281,7 @@ func (s *Server) miniappBrowserWS(w http.ResponseWriter, r *http.Request) {
 		_ = sendJSON(map[string]any{"type": "error", "error": "啟動瀏覽器串流失敗: " + err.Error()})
 		return
 	}
-	_ = sendJSON(map[string]any{
-		"type":   "state",
-		"url":    state.URL,
-		"title":  state.Title,
-		"width":  state.Width,
-		"height": state.Height,
-	})
+	_ = sendJSON(browserStateMsg("state", state))
 
 	// Keepalive pings for mobile networks and reverse proxies.
 	go func() {
@@ -342,29 +345,63 @@ func (s *Server) handleBrowserWSCommand(ctx context.Context, cmd browserWSComman
 			_ = sendJSON(map[string]any{"type": "error", "error": err.Error()})
 			return
 		}
-		_ = sendJSON(map[string]any{"type": "state", "url": st.URL, "title": st.Title, "width": st.Width, "height": st.Height})
+		_ = sendJSON(browserStateMsg("state", st))
 	case "back":
 		st, err := s.RemoteBrowser.Back(ctx)
 		if err != nil {
 			_ = sendJSON(map[string]any{"type": "error", "error": err.Error()})
 			return
 		}
-		_ = sendJSON(map[string]any{"type": "state", "url": st.URL, "title": st.Title, "width": st.Width, "height": st.Height})
+		_ = sendJSON(browserStateMsg("state", st))
 	case "forward":
 		st, err := s.RemoteBrowser.Forward(ctx)
 		if err != nil {
 			_ = sendJSON(map[string]any{"type": "error", "error": err.Error()})
 			return
 		}
-		_ = sendJSON(map[string]any{"type": "state", "url": st.URL, "title": st.Title, "width": st.Width, "height": st.Height})
+		_ = sendJSON(browserStateMsg("state", st))
 	case "reload":
 		st, err := s.RemoteBrowser.Reload(ctx)
 		if err != nil {
 			_ = sendJSON(map[string]any{"type": "error", "error": err.Error()})
 			return
 		}
-		_ = sendJSON(map[string]any{"type": "state", "url": st.URL, "title": st.Title, "width": st.Width, "height": st.Height})
+		_ = sendJSON(browserStateMsg("state", st))
+	case "set_mode", "set_viewport":
+		st, err := s.RemoteBrowser.SetMode(ctx, cmd.Mode, cmd.Width, cmd.Height, cmd.DPR, cmd.Reload)
+		if err != nil {
+			_ = sendJSON(map[string]any{"type": "error", "error": err.Error()})
+			return
+		}
+		_ = sendJSON(browserStateMsg("meta", st))
 	default:
 		_ = sendJSON(map[string]any{"type": "error", "error": "unknown command: " + cmd.Type})
+	}
+}
+
+// browserStateMsg builds a state/meta message that always carries the live CSS
+// viewport so the Mini App maps touch coordinates against the real viewport.
+func browserStateMsg(kind string, st tools.RemoteState) map[string]any {
+	mode := st.Mode
+	if mode == "" {
+		mode = tools.RemoteModeDesktop
+	}
+	vw, vh := st.ViewportWidth, st.ViewportHeight
+	if vw <= 0 {
+		vw = st.Width
+	}
+	if vh <= 0 {
+		vh = st.Height
+	}
+	return map[string]any{
+		"type":            kind,
+		"url":             st.URL,
+		"title":           st.Title,
+		"width":           st.Width,
+		"height":          st.Height,
+		"mode":            mode,
+		"viewport_width":  vw,
+		"viewport_height": vh,
+		"dpr":             st.DPR,
 	}
 }
