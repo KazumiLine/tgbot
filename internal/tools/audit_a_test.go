@@ -631,8 +631,13 @@ func TestObservationMasking(t *testing.T) {
 	id, _ := strconv.ParseInt(m[1], 10, 64)
 	back, err := Execute(context.Background(), d, operatorTC, specByName(t, "tool_result_read"),
 		json.RawMessage(fmt.Sprintf(`{"result_id":%d}`, id)))
-	if err != nil || back != long {
-		t.Fatalf("tool_result_read len=%d err=%v, want full %d", len(back), err, len(long))
+	if err != nil || !strings.HasPrefix(back, long[:4000]) || !strings.Contains(back, "offset=4000") {
+		t.Fatalf("tool_result_read default page wrong: len=%d err=%v", len(back), err)
+	}
+	backFull, err := Execute(context.Background(), d, operatorTC, specByName(t, "tool_result_read"),
+		json.RawMessage(fmt.Sprintf(`{"result_id":%d,"limit":9000}`, id)))
+	if err != nil || backFull != long {
+		t.Fatalf("tool_result_read full limit len=%d err=%v, want %d", len(backFull), err, len(long))
 	}
 	// Cross-account read blocked.
 	other := operatorTC

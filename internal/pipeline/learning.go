@@ -167,6 +167,12 @@ func (s *Service) learnFromRun(ctx context.Context, acct *Account, msg core.Inco
 			continue
 		}
 		content := strings.TrimSpace(lm.Content)
+		if redacted, changed := memory.RedactSecrets(content); changed {
+			content = redacted
+			if s.Store != nil {
+				s.Store.LogChat("warn", acct.ID, msg.ChatID, "auto-learn: redacted sensitive data from learned memory candidate")
+			}
+		}
 		if content == "" || len([]rune(content)) > 500 || s.memoryExists(acct.ID, content) {
 			continue
 		}

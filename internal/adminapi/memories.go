@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+
+	"tgagent/internal/memory"
 )
 
 func (s *Server) setMemoryStatus(status string) http.HandlerFunc {
@@ -53,6 +55,10 @@ func (s *Server) updateMemory(w http.ResponseWriter, r *http.Request) {
 	if content == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "content required"})
 		return
+	}
+	if redacted, changed := memory.RedactSecrets(content); changed {
+		content = redacted
+		s.Store.Log("warn", "admin memory update: redacted sensitive data id="+id)
 	}
 	res, err := s.Store.DB().Exec(`UPDATE memories SET content=? WHERE id=?`, content, id)
 	if err != nil {

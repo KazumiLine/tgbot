@@ -49,6 +49,8 @@ func TestDecisionToolSelectionAndFallback(t *testing.T) {
 				ans := map[string]decision.Answer{}
 				for id, q := range req.Questions {
 					switch {
+					case id == "needs_tool":
+						ans[id] = decision.Answer{Type: "noul", Noul: 0.95}
 					case strings.Contains(q.Instructions, "bash"):
 						ans[id] = decision.Answer{Type: "noul", Noul: 0.92}
 					case strings.Contains(q.Instructions, "file_read"):
@@ -277,5 +279,111 @@ func TestDecisionMemoryRerankPrefixStabilityScopeAndFallback(t *testing.T) {
 	tFail := histTexts(env, acct, operatorMsg("部署備份檢查"))
 	if !strings.Contains(tFail[len(tFail)-1], "/root/backups") {
 		t.Fatalf("expected hybrid fallback on rerank error, got tail: %q", tFail[len(tFail)-1])
+	}
+}
+
+func TestDecisionToolSelectionAbstention(t *testing.T) {
+	env := newTestEnv(t)
+	_ = env.st.SetSetting("decision_provider", "gemini")
+	_ = env.st.SetSetting("decision_tool_selection", "true")
+	_ = env.st.SetSetting("decision_tool_threshold", "0.5")
+
+	catalog := []tools.Spec{
+		{Name: "search_tools", Desc: "discover"},
+		{Name: "call_tool", Desc: "call"},
+		{Name: "bash", Desc: "run shell commands"},
+		{Name: "file_read", Desc: "read files"},
+		{Name: "web_search", Desc: "search web"},
+	}
+
+	var utilityCalls atomic.Int32
+	env.runner.genFunc = func(system, user string) (string, error) {
+		utilityCalls.Add(1)
+		return `["web_search"]`, nil
+	}
+
+	// Case 1: needs_tool < threshold -> abstains! Neither utility LLM nor keyword fallback runs.
+	env.svc.Decision = &decision.Service{
+		Store:   env.st,
+		Secrets: env.svc.Secrets,
+		Override: &fakeDecider{
+			provider: "gemini",
+			model:    "gemini-decision-2",
+			fn: func(ctx context.Context, req decision.Request) (*decision.Response, error) {
+				if _, ok := req.Questions["needs_tool"]; !ok {
+					t.Error("expected needs_tool question in decision request")
+				}
+				ans := map[string]decision.Answer{}
+				for id := range req.Questions {
+					ans[id] = decision.Answer{Type: "noul", Noul: 0.08}
+				}
+				return &decision.Response{Provider: "gemini", Model: "gemini-decision-2", Answers: ans}, nil
+			},
+		},
+	}
+
+	acct, _ := env.svc.LoadAccount("a1")
+	sel := env.svc.makeToolSelector(context.Background(), acct)
+	// Query even contains "bash" to prove keyword fallback is NOT triggered on abstention.
+	got := sel("你好呀，聊一下 bash 是什麼", catalog)
+	if utilityCalls.Load() != 0 {
+		t.Fatalf("expected utility LLM NOT to be called on abstention, got %d calls", utilityCalls.Load())
+	}
+	joined := strings.Join(got, ",")
+	if strings.Contains(joined, "bash") || strings.Contains(joined, "file_read") || strings.Contains(joined, "web_search") {
+		t.Fatalf("expected only core tools on abstention, got %v", got)
+	}
+	if !strings.Contains(joined, "search_tools") || !strings.Contains(joined, "call_tool") {
+		t.Fatalf("expected core tools to remain loaded, got %v", got)
+	}
+
+	// Case 2: needs_tool >= threshold, but 0 tools pass threshold -> falls back to utility LLM.
+	env.svc.Decision = &decision.Service{
+		Store:   env.st,
+		Secrets: env.svc.Secrets,
+		Override: &fakeDecider{
+			provider: "gemini",
+			model:    "gemini-decision-2",
+			fn: func(ctx context.Context, req decision.Request) (*decision.Response, error) {
+				ans := map[string]decision.Answer{}
+				for id := range req.Questions {
+					if id == "needs_tool" {
+						ans[id] = decision.Answer{Type: "noul", Noul: 0.88}
+					} else {
+						ans[id] = decision.Answer{Type: "noul", Noul: 0.20}
+					}
+				}
+				return &decision.Response{Provider: "gemini", Model: "gemini-decision-2", Answers: ans}, nil
+			},
+		},
+	}
+	sel = env.svc.makeToolSelector(context.Background(), acct)
+	gotFallback := sel("幫我查一下最新匯率", catalog)
+	if utilityCalls.Load() != 1 {
+		t.Fatalf("expected utility fallback when needs_tool high & 0 tools picked, got %d calls", utilityCalls.Load())
+	}
+	if !strings.Contains(strings.Join(gotFallback, ","), "web_search") {
+		t.Fatalf("expected utility fallback result web_search, got %v", gotFallback)
+	}
+
+	// Case 3: decision API error -> falls back to utility LLM.
+	env.svc.Decision = &decision.Service{
+		Store:   env.st,
+		Secrets: env.svc.Secrets,
+		Override: &fakeDecider{
+			provider: "gemini",
+			model:    "gemini-decision-2",
+			fn: func(ctx context.Context, req decision.Request) (*decision.Response, error) {
+				return nil, errors.New("upstream timeout")
+			},
+		},
+	}
+	sel = env.svc.makeToolSelector(context.Background(), acct)
+	gotErr := sel("再查一次匯率", catalog)
+	if utilityCalls.Load() != 2 {
+		t.Fatalf("expected utility fallback on API error, got %d calls", utilityCalls.Load())
+	}
+	if !strings.Contains(strings.Join(gotErr, ","), "web_search") {
+		t.Fatalf("expected utility fallback result on error, got %v", gotErr)
 	}
 }

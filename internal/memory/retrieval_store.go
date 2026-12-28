@@ -123,6 +123,12 @@ func (s *Service) SetPinned(id string, pinned bool) error {
 // ProposeReplacing records a pending proposal that supersedes replacesID
 // once approved.
 func (s *Service) ProposeReplacing(accountID, scope string, chatID int64, content, source, replacesID string) (*LongTerm, error) {
+	if redacted, changed := RedactSecrets(content); changed {
+		content = redacted
+		if s.st != nil {
+			s.st.LogChat("warn", accountID, chatID, "memory: redacted sensitive data before proposing replacement memory")
+		}
+	}
 	lt := &LongTerm{ID: secrets.NewID(), AccountID: accountID, Scope: scope, ChatID: chatID,
 		Content: content, Status: "pending", Source: source, CreatedAt: store.Now(), ReplacesID: replacesID}
 	_, err := s.st.DB().Exec(`INSERT INTO memories(id,account_id,scope,chat_id,content,status,source,created_at,replaces_id)

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
@@ -714,7 +715,7 @@ func executeInner(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, 
 	// tool_result_read. Exempt: tool_result_read (would re-mask
 	// itself), skill_read (must return the full skill), call_tool
 	// (the inner call already masked).
-	if err == nil && len(out) > maskThreshold &&
+	if err == nil && utf8.RuneCountInString(out) > maskThreshold &&
 		spec.Name != "tool_result_read" && spec.Name != "skill_read" && spec.Name != "call_tool" {
 		out = d.maskResult(tc, spec.Name, args, out)
 	}
@@ -724,23 +725,75 @@ func executeInner(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, 
 	return out, err
 }
 
-// maskThreshold is the result length above which observation
-// masking stores the full text and truncates the returned copy.
-const maskThreshold = 4000
+// maskThreshold is the result length (in UTF-8 runes) above which
+// observation masking stores the full text and returns a compact preview.
+const (
+	maskThreshold    = 4000
+	maskPreviewRunes = 1200
+)
+
+// truncateRunes returns at most maxRunes valid UTF-8 runes from s without
+// ever splitting a multi-byte character.
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i]
+		}
+		count++
+	}
+	return s
+}
+
+// summarizeToolOutput builds a compact structural summary (rune count,
+// line count, and JSON top-level shape when valid JSON).
+func summarizeToolOutput(out string, totalRunes int) string {
+	lines := strings.Count(out, "\n") + 1
+	summary := fmt.Sprintf("共 %d 字元 / %d 行", totalRunes, lines)
+	trimmed := strings.TrimSpace(out)
+	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return summary
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		return summary
+	}
+	switch v := parsed.(type) {
+	case map[string]any:
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		if len(keys) > 10 {
+			keys = append(keys[:10], fmt.Sprintf("...+%d", len(keys)-10))
+		}
+		return fmt.Sprintf("%s | JSON object(%d keys: %s)", summary, len(v), strings.Join(keys, ", "))
+	case []any:
+		return fmt.Sprintf("%s | JSON array(%d items)", summary, len(v))
+	default:
+		return summary
+	}
+}
 
 func (d *Deps) maskResult(tc core.ToolContext, toolName string, args json.RawMessage, out string) string {
-	head := out[:maskThreshold]
+	totalRunes := utf8.RuneCountInString(out)
+	head := truncateRunes(out, maskPreviewRunes)
+	summary := summarizeToolOutput(out, totalRunes)
 	if d.Store == nil {
-		return head + "\n...[結果過長已截斷]"
+		return fmt.Sprintf("%s\n...[結果過長已截斷 | %s]", head, summary)
 	}
 	res, err := d.Store.DB().Exec(`INSERT INTO tool_results(account_id,run_id,tool,args,result,created_at)
 		VALUES(?,?,?,?,?,?)`, tc.AccountID, tc.RunID, toolName,
-		truncate(string(args), 4000), out, store.Now())
+		truncateRunes(string(args), 4000), out, store.Now())
 	if err != nil {
-		return head + "\n...[結果過長已截斷]"
+		return fmt.Sprintf("%s\n...[結果過長已截斷 | %s]", head, summary)
 	}
 	id, _ := res.LastInsertId()
-	return fmt.Sprintf("%s\n...[結果過長已截斷 result_id=%d，完整結果可用 tool_result_read 讀回]", head, id)
+	return fmt.Sprintf("%s\n...[結果過長已截斷 result_id=%d | %s；請優先用 tool_result_read(result_id=%d, pattern=\"關鍵字\") 搜尋相關行，或用 offset/limit 分段讀取，不要一次讀回全文]", head, id, summary, id)
 }
 
 // fullCatalog is builtins + this account's MCP tools (MCP tools

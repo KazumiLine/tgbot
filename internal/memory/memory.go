@@ -276,6 +276,12 @@ func (s *Service) Propose(accountID, scope string, chatID int64, content string,
 	if len(source) > 0 {
 		src = source[0]
 	}
+	if redacted, changed := RedactSecrets(content); changed {
+		content = redacted
+		if s.st != nil {
+			s.st.LogChat("warn", accountID, chatID, "memory: redacted sensitive data before proposing memory")
+		}
+	}
 	lt := &LongTerm{ID: secrets.NewID(), AccountID: accountID, Scope: scope, ChatID: chatID,
 		Content: content, Status: "pending", Source: src, CreatedAt: store.Now()}
 	_, err := s.st.DB().Exec(`INSERT INTO memories(id,account_id,scope,chat_id,content,status,source,created_at)

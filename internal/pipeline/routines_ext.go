@@ -458,22 +458,24 @@ var toolSelectorTimeout = 18 * time.Second
 // tools are always kept.
 func (s *Service) makeToolSelector(ctx context.Context, acct *Account) func(query string, catalog []tools.Spec) []string {
 	return func(query string, catalog []tools.Spec) []string {
-		names := s.selectTools(ctx, acct, query, catalog)
-		if len(names) == 0 {
+		names, abstained := s.selectTools(ctx, acct, query, catalog)
+		if !abstained && len(names) == 0 {
 			names = keywordSelectTools(query, catalog, 12)
 		}
 		return withCoreTools(names, catalog)
 	}
 }
 
-func (s *Service) selectTools(ctx context.Context, acct *Account, query string, catalog []tools.Spec) []string {
-	if names := s.selectToolsDecision(ctx, acct, query, catalog); len(names) > 0 {
-		return names
+func (s *Service) selectTools(ctx context.Context, acct *Account, query string, catalog []tools.Spec) ([]string, bool) {
+	if names, abstained := s.selectToolsDecision(ctx, acct, query, catalog); abstained {
+		return nil, true
+	} else if len(names) > 0 {
+		return names, false
 	}
 	primary := acct.ToolSelectorProfileID
 	fallback := acct.ToolSelectorFallbackProfileID
 	if primary == "" && fallback == "" {
-		return s.selectToolsUtility(ctx, acct, query, catalog)
+		return s.selectToolsUtility(ctx, acct, query, catalog), false
 	}
 	tried := map[string]bool{}
 	attempt := func(role, id string) []string {
@@ -497,10 +499,10 @@ func (s *Service) selectTools(ctx context.Context, acct *Account, query string, 
 		return names
 	}
 	if names := attempt("primary", primary); len(names) > 0 {
-		return names
+		return names, false
 	}
 	if names := attempt("fallback", fallback); len(names) > 0 {
-		return names
+		return names, false
 	}
 	// Never worse than before: the utility model gets a try unless it
 	// was already tried as primary/fallback.
@@ -510,30 +512,43 @@ func (s *Service) selectTools(ctx context.Context, acct *Account, query string, 
 	}
 	if utilID != "" && !tried[utilID] {
 		if names := attempt("utility", utilID); len(names) > 0 {
-			return names
+			return names, false
 		}
 	}
 	s.Store.LogChat("warn", acct.ID, 0, "tool selector: all model attempts failed, using keyword selection")
-	return nil
+	return nil, false
 }
 
 
 // selectToolsDecision scores catalog tools with the configured decision model
-// (Gemini Decision 2 or Cloudflare Clef-2). Returns nil on disabled/error/empty
-// so selectTools falls back cleanly to the existing selector chain.
-func (s *Service) selectToolsDecision(ctx context.Context, acct *Account, query string, catalog []tools.Spec) []string {
+// (Gemini Decision 2 or Cloudflare Clef-2), including a needs_tool abstention
+// question in the same request.
+//
+// Returns (nil, true) when the model explicitly decides no external/non-core
+// tools are needed so selectTools skips utility/keyword fallbacks.
+// Returns (nil, false) on disabled/error or when needs_tool >= threshold yet
+// zero catalog tools passed the threshold, allowing fallback to the legacy chain.
+func (s *Service) selectToolsDecision(ctx context.Context, acct *Account, query string, catalog []tools.Spec) ([]string, bool) {
 	dec := s.decisionService()
 	if dec == nil || len(catalog) == 0 || strings.TrimSpace(query) == "" {
-		return nil
+		return nil, false
 	}
 	cfg := dec.Config()
 	if dec.Override == nil && (cfg.Provider == decision.ProviderOff || !cfg.ToolSelection) {
-		return nil
+		return nil, false
 	}
 	if dec.Override != nil && !cfg.ToolSelection {
-		return nil
+		return nil, false
 	}
-	qs := make(map[string]decision.Question, len(catalog))
+	qs := make(map[string]decision.Question, len(catalog)+1)
+	qs["needs_tool"] = decision.Question{
+		Type:         "noul",
+		Instructions: "回答這個使用者需求是否需要呼叫任何外部工具或非核心工具？（純聊天、問候、簡單知識問答、可直接依對話回覆的問題不需要工具）",
+		NoulCriteria: &decision.NoulCriteria{
+			True:  "需要呼叫外部或非核心工具（例如查詢系統、讀寫檔案、執行指令、查資料庫、操作瀏覽器/排程/錢包等）才能完成",
+			False: "不需要呼叫額外工具，直接對話回覆或僅用核心工具即可處理",
+		},
+	}
 	idToName := make(map[string]string, len(catalog))
 	for i, spec := range catalog {
 		qid := fmt.Sprintf("t_%d", i)
@@ -555,8 +570,9 @@ func (s *Service) selectToolsDecision(ctx context.Context, acct *Account, query 
 		if s.Store != nil {
 			s.Store.LogChat("warn", acct.ID, 0, fmt.Sprintf("tool selector: decision provider=%s failed (%v), falling back", cfg.Provider, err))
 		}
-		return nil
+		return nil, false
 	}
+	needsAns, hasNeeds := resp.Answers["needs_tool"]
 	type scoredTool struct {
 		name string
 		prob float64
@@ -576,20 +592,26 @@ func (s *Service) selectToolsDecision(ctx context.Context, acct *Account, query 
 	if len(picked) > 12 {
 		picked = picked[:12]
 	}
+	if hasNeeds && needsAns.Noul < cfg.ToolThreshold {
+		if s.Store != nil {
+			s.Store.LogChat("info", acct.ID, 0, fmt.Sprintf("tool selector: decision provider=%s model=%s needs_tool=%.3f abstained=true (thresh=%.2f, raw_picked=%d)", resp.Provider, resp.Model, needsAns.Noul, cfg.ToolThreshold, len(picked)))
+		}
+		return nil, true
+	}
 	if len(picked) == 0 {
 		if s.Store != nil {
-			s.Store.LogChat("warn", acct.ID, 0, fmt.Sprintf("tool selector: decision provider=%s model=%s picked 0 tools (thresh=%.2f), falling back", resp.Provider, resp.Model, cfg.ToolThreshold))
+			s.Store.LogChat("warn", acct.ID, 0, fmt.Sprintf("tool selector: decision provider=%s model=%s needs_tool=%.3f abstained=false picked 0 tools (thresh=%.2f), falling back", resp.Provider, resp.Model, needsAns.Noul, cfg.ToolThreshold))
 		}
-		return nil
+		return nil, false
 	}
 	names := make([]string, len(picked))
 	for i, p := range picked {
 		names[i] = p.name
 	}
 	if s.Store != nil {
-		s.Store.LogChat("info", acct.ID, 0, fmt.Sprintf("tool selector: used decision provider=%s model=%s picked=%d (thresh=%.2f)", resp.Provider, resp.Model, len(names), cfg.ToolThreshold))
+		s.Store.LogChat("info", acct.ID, 0, fmt.Sprintf("tool selector: used decision provider=%s model=%s needs_tool=%.3f abstained=false picked=%d (thresh=%.2f)", resp.Provider, resp.Model, needsAns.Noul, len(names), cfg.ToolThreshold))
 	}
-	return names
+	return names, false
 }
 
 func thinkingLabel(disabled bool) string {
