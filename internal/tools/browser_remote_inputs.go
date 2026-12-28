@@ -3,13 +3,11 @@ package tools
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math"
 	"strings"
 	"time"
 
-	"github.com/chromedp/cdproto/input"
 	"github.com/chromedp/chromedp"
 )
 
@@ -52,6 +50,8 @@ const listVisibleInputsJS = `(() => {
   const out = [];
   const seen = new Set();
   const keyCount = new Map();
+  const elMap = new Map();
+  const elList = [];
 
   function editableKind(el) {
     const tag = (el.tagName || "").toLowerCase();
@@ -174,12 +174,21 @@ const listVisibleInputsJS = `(() => {
       };
       if (kind.type !== "password") item.value = val.slice(0, 4096);
       out.push(item);
+      elList.push(el);
     }
   }
 
   visit(document, 0, 0, {l: 0, t: 0, r: vw, b: vh}, "", 0);
-  out.sort((a, b) => (a.y - b.y) || (a.x - b.x));
-  return {viewport_w: vw, viewport_h: vh, items: out.slice(0, ` + "MAXFIELDS" + `)};
+  const order = out.map((_, i) => i).sort((a, b) => (out[a].y - out[b].y) || (out[a].x - out[b].x));
+  const items = [];
+  for (const i of order.slice(0, ` + "MAXFIELDS" + `)) {
+    items.push(out[i]);
+    elMap.set(out[i].key, elList[i]);
+  }
+  // Keep direct references so overlay_focus / set_input_value can target the
+  // exact element by key instead of relying on elementFromPoint.
+  try { window.__tgOverlayEls = elMap; } catch (_) {}
+  return {viewport_w: vw, viewport_h: vh, items: items};
 })()`
 
 // ListVisibleInputs scans the current page for visible editable fields.
@@ -204,11 +213,26 @@ func (r *RemoteBrowser) ListVisibleInputs(ctx context.Context) (RemoteInputList,
 	return list, nil
 }
 
-// FocusInputAt clicks the editable field at (x, y) so it receives focus in
-// Chrome, mirroring a tap on the transparent overlay input.
-func (r *RemoteBrowser) FocusInputAt(ctx context.Context, x, y float64) error {
+// FocusInputAt focuses the editable field identified by key (from the last
+// ListVisibleInputs scan) or, if that is unavailable, the one at (x, y).
+func (r *RemoteBrowser) FocusInputAt(ctx context.Context, x, y float64, key string) error {
 	if math.IsNaN(x) || math.IsNaN(y) {
-		return errors.New("座標無效")
+		x, y = 0, 0
+	}
+	bctx, err := browserContext(r.dir)
+	if err != nil {
+		return err
+	}
+	cctx, cancel := context.WithTimeout(bctx, 5*time.Second)
+	defer cancel()
+	kb, _ := json.Marshal(key)
+	expr := fmt.Sprintf("%s(%s, %s, \"\", %s, true)", syncInputValueJS, jsonNum(x), jsonNum(y), string(kb))
+	res, err := chromedp.Run(cctx, chromedp.Evaluate[syncInputResult](expr))
+	if err == nil && res.OK {
+		return nil
+	}
+	if x == 0 && y == 0 {
+		return err
 	}
 	return r.Click(ctx, x, y, "left", 1)
 }
@@ -218,7 +242,7 @@ func (r *RemoteBrowser) FocusInputAt(ctx context.Context, x, y float64) error {
 // Inputs/textareas use the native prototype value setter so React/Vue/Angular
 // controlled inputs observe the change, then fire input + change. Rich text
 // editors get their contents selected so the caller can insert via CDP.
-const syncInputValueJS = `((x, y, val, prepareOnly) => {
+const syncInputValueJS = `((x, y, val, key, focusOnly) => {
   function deep(px, py) {
     let el = document.elementFromPoint(px, py);
     let offX = 0, offY = 0;
@@ -242,7 +266,15 @@ const syncInputValueJS = `((x, y, val, prepareOnly) => {
     }
     return el;
   }
-  let el = deep(x, y);
+  let el = null;
+  if (key) {
+    try {
+      const m = window.__tgOverlayEls;
+      const cand = m && m.get ? m.get(key) : null;
+      if (cand && cand.isConnected) el = cand;
+    } catch (_) {}
+  }
+  if (!el) el = deep(x, y);
   const nonText = new Set(["button","submit","reset","checkbox","radio","file","hidden","range","color","image"]);
   const isEdit = (n) => {
     if (!n || n.nodeType !== 1) return false;
@@ -262,11 +294,19 @@ const syncInputValueJS = `((x, y, val, prepareOnly) => {
       if (isEdit(n)) found = n;
     }
     if (!found && el.querySelector) { const q = el.querySelector("input,textarea,[contenteditable=true]"); if (isEdit(q)) found = q; }
+    if (!found && el.closest) { const c = el.closest("input,textarea,[contenteditable]"); if (isEdit(c)) found = c; }
     if (found && isEdit(found)) el = found;
   }
   if (!isEdit(el)) return {ok: false, reason: "no editable element at point"};
   const tag = (el.tagName || "").toLowerCase();
   try { el.focus({preventScroll: true}); } catch (_) { try { el.focus(); } catch (_) {} }
+  if (focusOnly) {
+    // Put the caret at the end, like tapping into a filled field.
+    try {
+      if (tag === "input" || tag === "textarea") { const n = (el.value || "").length; el.setSelectionRange(n, n); }
+    } catch (_) {}
+    return {ok: true, rich: false, value: ""};
+  }
   if (tag === "input" || tag === "textarea") {
     const proto = tag === "textarea" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
     const desc = Object.getOwnPropertyDescriptor(proto, "value");
@@ -286,16 +326,20 @@ const syncInputValueJS = `((x, y, val, prepareOnly) => {
     try { el.setSelectionRange(end, end); } catch (_) {}
     return {ok: true, rich: false, value: el.value};
   }
-  // contenteditable / role=textbox: select all, then let CDP insertText replace.
+  // contenteditable / role=textbox: replace text and notify listeners.
+  try { el.textContent = val; } catch (_) { try { el.innerText = val; } catch (_) {} }
   try {
     const doc = el.ownerDocument;
     const sel = doc.getSelection();
     const range = doc.createRange();
     range.selectNodeContents(el);
+    range.collapse(false);
     sel.removeAllRanges();
     sel.addRange(range);
   } catch (_) {}
-  return {ok: true, rich: true, empty: (el.textContent || "").length === 0};
+  try { el.dispatchEvent(new InputEvent("input", {bubbles: true, composed: true, inputType: "insertText", data: val})); }
+  catch (_) { el.dispatchEvent(new Event("input", {bubbles: true, composed: true})); }
+  return {ok: true, rich: false, value: el.textContent || ""};
 })`
 
 type syncInputResult struct {
@@ -309,9 +353,9 @@ type syncInputResult struct {
 // SyncInputValue replaces the content of the editable field at viewport point
 // (x, y) with value. It works for plain inputs, password inputs, textareas,
 // React/Vue controlled inputs and contenteditable editors.
-func (r *RemoteBrowser) SyncInputValue(ctx context.Context, x, y float64, value string) error {
+func (r *RemoteBrowser) SyncInputValue(ctx context.Context, x, y float64, value string, key string) error {
 	if math.IsNaN(x) || math.IsNaN(y) {
-		return errors.New("座標無效")
+		x, y = 0, 0
 	}
 	if len(value) > maxRemoteTypeLen {
 		value = value[:maxRemoteTypeLen]
@@ -323,28 +367,20 @@ func (r *RemoteBrowser) SyncInputValue(ctx context.Context, x, y float64, value 
 	cctx, cancel := context.WithTimeout(bctx, 10*time.Second)
 	defer cancel()
 	vb, _ := json.Marshal(value)
-	expr := fmt.Sprintf("%s(%s, %s, %s, false)", syncInputValueJS, jsonNum(x), jsonNum(y), string(vb))
+	kb, _ := json.Marshal(key)
+	expr := fmt.Sprintf("%s(%s, %s, %s, %s, false)", syncInputValueJS, jsonNum(x), jsonNum(y), string(vb), string(kb))
 	res, err := chromedp.Run(cctx, chromedp.Evaluate[syncInputResult](expr))
 	if err != nil {
 		return err
 	}
 	if !res.OK {
-		// Fall back to a click + select-all + insertText, which still helps
-		// widgets whose value setter is guarded.
-		if err := r.Click(ctx, x, y, "left", 1); err != nil {
-			return err
+		// Fall back to a click, which still helps widgets at that point.
+		if x != 0 || y != 0 {
+			if err := r.Click(ctx, x, y, "left", 1); err != nil {
+				return err
+			}
 		}
 		return fmt.Errorf("無法同步輸入欄位: %s", res.Reason)
-	}
-	if res.Rich {
-		if value == "" {
-			if !res.Empty {
-				return r.KeyPress(ctx, "Backspace")
-			}
-			return nil
-		}
-		_, err = chromedp.Call(cctx, input.InsertText, input.InsertTextParams{Text: value})
-		return err
 	}
 	return nil
 }

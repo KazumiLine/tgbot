@@ -49,10 +49,15 @@
     background: var(--stage-bg); overflow: hidden; touch-action: none;
     padding-bottom: var(--chrome-h);
   }
+  /* The remote screen always spans the full stage width. Its height follows the
+     image aspect ratio, so a keyboard-shrunk stage never narrows the picture;
+     the stage scrolls vertically instead (programmatically, to keep the focused
+     field above the keyboard). */
+  .stage.kb-open { overflow-y: auto; }
   .stage.letterbox { align-items: center; }
   #screen {
-    display: block; max-width: 100%; max-height: 100%; width: auto; height: auto;
-    object-fit: contain; touch-action: none; user-select: none;
+    display: block; width: 100%; max-width: 100%; height: auto; max-height: none;
+    flex: 0 0 auto; touch-action: none; user-select: none;
     -webkit-user-select: none; -webkit-user-drag: none; -webkit-touch-callout: none;
     background: #fff;
     transition: opacity 0.15s ease;
@@ -434,13 +439,52 @@
   window.addEventListener("resize", syncChromeHeight);
   syncChromeHeight();
 
+  // Largest layout height seen while no text field is focused = height without
+  // the on-screen keyboard. Mobile emulation height is always derived from it,
+  // so opening the keyboard never resizes the remote viewport.
+  let fullWinH = 0;
+  let fullWinW = 0;
+  let chromeBaseH = 0;
+
+  function localEditableFocused() {
+    const a = document.activeElement;
+    if (!a) return false;
+    const tag = (a.tagName || "").toLowerCase();
+    return tag === "input" || tag === "textarea" || !!a.isContentEditable;
+  }
+
+  function trackFullHeight() {
+    const w = Math.round(window.innerWidth);
+    const h = Math.round(window.innerHeight);
+    if (fullWinW && Math.abs(w - fullWinW) > 40) {
+      // Rotation / real width change: start over.
+      fullWinW = w; fullWinH = h; chromeBaseH = 0;
+      return;
+    }
+    fullWinW = w;
+    if (h > fullWinH) fullWinH = h;
+    else if (!localEditableFocused() && h >= fullWinH * 0.9) fullWinH = h;
+  }
+
+  function keyboardOpen() {
+    const h = Math.round(window.innerHeight);
+    const vv = window.visualViewport;
+    const vh = vv ? Math.round(vv.height) : h;
+    if (!fullWinH) return false;
+    return (h < fullWinH - 120 || vh < fullWinH - 120) && localEditableFocused();
+  }
+
   function visibleArea() {
     syncChromeHeight();
+    trackFullHeight();
     const rect = stage.getBoundingClientRect();
     const chromeH = chrome.getBoundingClientRect().height;
+    if (!localEditableFocused() && chromeH > 0) chromeBaseH = chromeH;
+    const baseChrome = chromeBaseH || chromeH;
+    const baseH = Math.max(window.innerHeight, fullWinH || 0);
     return {
       width: Math.max(1, Math.round(rect.width)),
-      height: Math.max(1, Math.round(window.innerHeight - chromeH)),
+      height: Math.max(1, Math.round(baseH - baseChrome)),
     };
   }
 
@@ -567,6 +611,42 @@
     }
   }
 
+  // ---- On-screen keyboard: keep full width, keep the focused field visible ----
+  function updateKeyboardLayout() {
+    trackFullHeight();
+    const open = keyboardOpen();
+    stage.classList.toggle("kb-open", open);
+    // If the keyboard overlays the layout viewport instead of resizing it,
+    // lift the bottom chrome above the keyboard.
+    let inset = 0;
+    const vv = window.visualViewport;
+    if (vv && open) inset = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+    chrome.style.bottom = inset ? inset + "px" : "";
+    if (!open) {
+      if (stage.scrollTop) stage.scrollTop = 0;
+      positionInputLayer();
+      return;
+    }
+    keepFocusedFieldVisible();
+  }
+
+  function keepFocusedFieldVisible() {
+    const a = document.activeElement;
+    if (!a || !localEditableFocused()) return;
+    const r = a.getBoundingClientRect();
+    const chromeTop = chrome.getBoundingClientRect().top;
+    const vv = window.visualViewport;
+    let visibleBottom = chromeTop;
+    if (vv) visibleBottom = Math.min(visibleBottom, vv.offsetTop + vv.height);
+    const margin = 12;
+    if (r.bottom > visibleBottom - margin) {
+      stage.scrollTop += r.bottom - (visibleBottom - margin);
+    } else if (r.top < margin) {
+      stage.scrollTop += r.top - margin;
+    }
+    positionInputLayer();
+  }
+
   // ---- Transparent native input overlays ----
   const inputLayer = document.getElementById("inputLayer");
   const overlayNodes = new Map(); // key -> {el, item, cx, cy, lastSent, composing, touched, skipUntil}
@@ -665,24 +745,32 @@
 
     el.addEventListener("focus", () => {
       node.touched = false;
+      // Start from the remote value: non-password fields were mirrored while
+      // idle; password values are never sent back, so start empty and let the
+      // first sync replace whatever was there.
+      if (node.item.type === "password") { el.value = ""; node.lastSent = ""; }
+      else node.lastSent = el.value;
       // Mirror a tap into Chrome so the remote field gets focus / caret.
-      sendCmd({ type: "overlay_focus", x: node.cx, y: node.cy });
+      sendCmd({ type: "overlay_focus", x: node.cx, y: node.cy, field_key: node.item.key || "" });
+      startOverlayPoll(node);
       // The separate bottom typing bar is not needed when typing directly.
       if (liveFocused()) liveInput.blur();
       liveManual = false;
       updateLiveBar();
       setTimeout(syncChromeHeight, 50);
+      setTimeout(updateKeyboardLayout, 350);
     });
     el.addEventListener("blur", () => {
       // Drop the local mirror so the next focus starts clean; Chrome keeps the real value.
+      stopOverlayPoll(node);
+      // Final sync in case the last iOS input/composition event was missed.
       setTimeout(() => {
-        if (document.activeElement !== el) {
-          node.touched = false;
-          if (!node.composing) { el.value = ""; node.lastSent = ""; }
-        }
+        if (document.activeElement !== el && node.touched && !node.composing) syncOverlayNode(node, null);
+        node.composing = false;
       }, 0);
     });
-    el.addEventListener("compositionstart", () => { node.composing = true; });
+    el.addEventListener("compositionstart", () => { node.composing = true; node.composeAt = Date.now(); });
+    el.addEventListener("compositionupdate", () => { node.composeAt = Date.now(); });
     el.addEventListener("compositionend", () => {
       node.composing = false;
       node.skipUntil = Date.now() + 30;
@@ -757,37 +845,35 @@
     return node;
   }
 
-  // syncOverlayNode pushes the overlay's current text to Chrome.
-  //  - Normal typing / Zhuyin commits / paste / autofill that extend the
-  //    previously sent text are forwarded as inserted text (keeps Chrome's caret).
-  //  - Trailing deletions become Backspace presses.
-  //  - Anything else (paste/autofill into a field that already had text, edits
-  //    in the middle, clearing) replaces the whole remote value.
+  // syncOverlayNode makes the remote field's value match the overlay's current
+  // text. It always sends the full value (keyed to the exact remote element),
+  // so the remote <input> ends up identical even if an earlier event was missed
+  // (iOS keyboards, Zhuyin composition, autofill, paste).
   function syncOverlayNode(node, inputType) {
-    const el = node.el;
-    const cur = el.value;
-    const prev = node.lastSent;
-    if (cur === prev && node.touched) return;
-    const isPassword = node.item.type === "password";
-    const replaceHint = inputType === "insertFromPaste" || inputType === "insertReplacementText" || inputType === "insertFromDrop" || inputType === "insertFromYank";
+    const cur = node.el.value;
+    if (cur === node.lastSent && node.touched) return;
     node.touched = true;
-    if (!node.remoteHadValue && cur.startsWith(prev) && !(replaceHint && node.remoteHadValue)) {
-      const add = cur.slice(prev.length);
-      if (add) sendCmd({ type: "type", text: add });
-      node.lastSent = cur;
-      return;
-    }
-    if (!node.remoteHadValue && prev.startsWith(cur) && !replaceHint) {
-      const n = Array.from(prev.slice(cur.length)).length;
-      for (let i = 0; i < n; i++) sendCmd({ type: "key", key: "Backspace" });
-      node.lastSent = cur;
-      return;
-    }
-    // Full replace.
-    sendCmd({ type: "set_input_value", x: node.cx, y: node.cy, value: cur });
     node.lastSent = cur;
-    node.remoteHadValue = false;
-    void isPassword;
+    sendCmd({ type: "set_input_value", x: node.cx, y: node.cy, field_key: node.item.key || "", value: cur });
+  }
+
+  // iOS / Telegram WebView occasionally skip input or compositionend events.
+  // While an overlay field is focused, poll its value and sync changes.
+  function startOverlayPoll(node) {
+    stopOverlayPoll(node);
+    node.poll = setInterval(() => {
+      if (document.activeElement !== node.el) { stopOverlayPoll(node); return; }
+      if (node.composing) {
+        // Composition that never ends (lost compositionend): sync anyway after a pause.
+        if (node.composeAt && Date.now() - node.composeAt > 1500) node.composing = false;
+        else return;
+      }
+      if (node.el.value !== node.lastSent) syncOverlayNode(node, null);
+    }, 180);
+  }
+
+  function stopOverlayPoll(node) {
+    if (node.poll) { clearInterval(node.poll); node.poll = null; }
   }
 
   function onInputs(msg) {
@@ -948,11 +1034,22 @@
   window.addEventListener("resize", () => {
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
-      if ((preferredMode || currentMode) === "mobile" && !modeSwitching && ws && ws.readyState === WebSocket.OPEN && !drawer.classList.contains("open") && !overlayFocused()) {
+      trackFullHeight();
+      updateKeyboardLayout();
+      // Never re-send the mobile viewport because the keyboard changed the height.
+      if (keyboardOpen() || localEditableFocused()) return;
+      if ((preferredMode || currentMode) === "mobile" && !modeSwitching && ws && ws.readyState === WebSocket.OPEN && !drawer.classList.contains("open")) {
         sendMode("mobile", false);
       }
     }, 400);
   });
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", () => { updateKeyboardLayout(); positionInputLayer(); });
+    window.visualViewport.addEventListener("scroll", () => positionInputLayer());
+  }
+  document.addEventListener("focusin", () => setTimeout(updateKeyboardLayout, 60));
+  document.addEventListener("focusout", () => setTimeout(updateKeyboardLayout, 350));
+  stage.addEventListener("scroll", () => positionInputLayer(), { passive: true });
 
   // Send a scroll, dropping non-finite values and no-op (0, 0) scrolls.
   function sendScroll(x, y, dx, dy) {
@@ -1273,7 +1370,7 @@
   });
 
   // ---- Mobile <-> Desktop website toggle (explicit: reload so UA detection switches) ----
-  btnMode.addEventListener("click", () => {
+  function toggleMode() {
     if (modeSwitching) return; // ignore double taps while switching
     const base = preferredMode || currentMode;
     const next = base === "mobile" ? "desktop" : "mobile";
@@ -1288,6 +1385,30 @@
         try { tg.HapticFeedback.selectionChanged(); } catch (_) {}
       }
     }
+  }
+  // Touch: act on pointerup. When the keyboard is open, iOS/Telegram WebView may
+  // use the first tap only to dismiss the keyboard and never fire "click"; the
+  // pointerup still arrives, so one tap is enough. The following click (if any)
+  // is ignored.
+  let modePointerHandledAt = 0;
+  let modePointerDown = null;
+  btnMode.addEventListener("pointerdown", (e) => {
+    modePointerDown = { x: e.clientX, y: e.clientY, type: e.pointerType };
+    // Keep focus in the overlay field from being the reason the tap is swallowed.
+    if (e.pointerType !== "mouse") e.preventDefault();
+  });
+  btnMode.addEventListener("pointerup", (e) => {
+    const d = modePointerDown;
+    modePointerDown = null;
+    if (!d || d.type === "mouse") return;
+    if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 12) return;
+    modePointerHandledAt = Date.now();
+    toggleMode();
+  });
+  btnMode.addEventListener("pointercancel", () => { modePointerDown = null; });
+  btnMode.addEventListener("click", () => {
+    if (Date.now() - modePointerHandledAt < 900) return;
+    toggleMode();
   });
 
   preferredMode = detectMobile() ? "mobile" : "desktop";

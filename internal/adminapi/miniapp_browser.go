@@ -222,6 +222,7 @@ type browserWSCommand struct {
 	DPR        float64 `json:"dpr"`
 	Reload     bool    `json:"reload"`
 	Value      *string `json:"value"`
+	FieldKey   string  `json:"field_key"`
 }
 
 func (s *Server) miniappBrowserWS(w http.ResponseWriter, r *http.Request) {
@@ -351,11 +352,13 @@ func (s *Server) handleBrowserWSCommand(ctx context.Context, cmd browserWSComman
 		if err := s.RemoteBrowser.TypeText(ctx, cmd.Text); err != nil {
 			_ = sendJSON(map[string]any{"type": "error", "error": err.Error()})
 		}
+		s.pushBrowserSnapshot(ctx)
 	case "key":
 		if err := s.RemoteBrowser.KeyPress(ctx, cmd.Key); err != nil {
 			_ = sendJSON(map[string]any{"type": "error", "error": err.Error()})
 			return
 		}
+		s.pushBrowserSnapshot(ctx)
 		switch strings.ToLower(strings.TrimSpace(cmd.Key)) {
 		case "tab", "enter", "escape", "esc":
 			// Focus may have moved to another field (or left it).
@@ -404,10 +407,11 @@ func (s *Server) handleBrowserWSCommand(ctx context.Context, cmd browserWSComman
 		inputs.later(1200*time.Millisecond, false)
 	case "overlay_focus":
 		if f, ok := s.RemoteBrowser.(remoteOverlayController); ok {
-			if err := f.FocusInputAt(ctx, cmd.X, cmd.Y); err != nil {
+			if err := f.FocusInputAt(ctx, cmd.X, cmd.Y, cmd.FieldKey); err != nil {
 				_ = sendJSON(map[string]any{"type": "error", "error": err.Error()})
 			}
 		}
+		s.pushBrowserSnapshot(ctx)
 		inputs.later(200*time.Millisecond, false)
 	case "set_input_value", "sync_input":
 		f, ok := s.RemoteBrowser.(remoteOverlayController)
@@ -421,9 +425,10 @@ func (s *Server) handleBrowserWSCommand(ctx context.Context, cmd browserWSComman
 		} else {
 			val = cmd.Text
 		}
-		if err := f.SyncInputValue(ctx, cmd.X, cmd.Y, val); err != nil {
+		if err := f.SyncInputValue(ctx, cmd.X, cmd.Y, val, cmd.FieldKey); err != nil {
 			_ = sendJSON(map[string]any{"type": "error", "error": err.Error()})
 		}
+		s.pushBrowserSnapshot(ctx)
 		inputs.later(200*time.Millisecond, false)
 	case "list_inputs":
 		inputs.later(0, true)
@@ -495,8 +500,8 @@ type remoteInputLister interface {
 
 // remoteOverlayController is implemented by *tools.RemoteBrowser.
 type remoteOverlayController interface {
-	FocusInputAt(ctx context.Context, x, y float64) error
-	SyncInputValue(ctx context.Context, x, y float64, value string) error
+	FocusInputAt(ctx context.Context, x, y float64, key string) error
+	SyncInputValue(ctx context.Context, x, y float64, value string, key string) error
 }
 
 // inputsPusher scans visible editable fields and pushes {type:"inputs"} to the
@@ -623,4 +628,15 @@ func (p *inputsPusher) scan(force bool) {
 		"viewport_h": list.ViewportH,
 		"items":      list.Items,
 	})
+}
+
+// remoteSnapshotPusher is implemented by *tools.RemoteBrowser.
+type remoteSnapshotPusher interface {
+	PushSnapshot(ctx context.Context)
+}
+
+func (s *Server) pushBrowserSnapshot(ctx context.Context) {
+	if p, ok := s.RemoteBrowser.(remoteSnapshotPusher); ok {
+		p.PushSnapshot(ctx)
+	}
 }

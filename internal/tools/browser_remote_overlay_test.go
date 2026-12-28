@@ -230,7 +230,7 @@ func TestSyncInputValueLive(t *testing.T) {
 		} else {
 			x, y = center(c.sel)
 		}
-		if err := rb.SyncInputValue(ctx, x, y, c.val); err != nil {
+		if err := rb.SyncInputValue(ctx, x, y, c.val, ""); err != nil {
 			t.Errorf("sync %s: %v", c.sel, err)
 		}
 	}
@@ -252,7 +252,7 @@ func TestSyncInputValueLive(t *testing.T) {
 	}
 	// Enter submits the form from the focused field.
 	x, y := center("#user")
-	_ = rb.FocusInputAt(ctx, x, y)
+	_ = rb.FocusInputAt(ctx, x, y, "")
 	if err := rb.KeyPress(ctx, "Enter"); err != nil {
 		t.Fatal(err)
 	}

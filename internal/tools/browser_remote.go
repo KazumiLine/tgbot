@@ -496,6 +496,17 @@ func (r *RemoteBrowser) syncLiveViewport(bctx context.Context) {
 	r.setViewportSize(int(res["w"]), int(res["h"]))
 }
 
+// PushSnapshot captures the current page and delivers it to the connected
+// viewer immediately. Used after programmatic input changes that may not
+// produce a screencast frame promptly.
+func (r *RemoteBrowser) PushSnapshot(ctx context.Context) {
+	bctx, err := browserContext(r.dir)
+	if err != nil {
+		return
+	}
+	r.pushSnapshot(bctx)
+}
+
 func (r *RemoteBrowser) pushSnapshot(bctx context.Context) {
 	r.mu.Lock()
 	cb := r.onFrame
