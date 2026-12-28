@@ -119,6 +119,26 @@
   }
 
   /* Keyboard / text input drawer (collapsed by default) */
+  /* Live typing bar: a real native input so tapping a remote field raises the phone keyboard. */
+  .live-kb {
+    display: none; align-items: center; gap: 6px;
+    margin-bottom: 6px; padding-top: 2px;
+  }
+  .live-kb.show { display: flex; }
+  .live-input {
+    flex: 1; min-width: 0; height: 38px; padding: 0 12px;
+    border-radius: 10px; border: 1px solid transparent; background: var(--pill); color: var(--fg);
+    font-size: 16px; outline: none;
+  }
+  .live-kb.needs-tap .live-input { border-color: var(--accent); background: var(--pill-focus); }
+  .live-input:focus { border-color: var(--accent); }
+  .live-input::placeholder { color: var(--hint); }
+  .live-kb.needs-tap .live-input::placeholder { color: var(--accent); }
+  .live-done {
+    height: 38px; padding: 0 12px; border: none; border-radius: 10px;
+    background: var(--pill); color: var(--accent); font-size: 15px; font-weight: 600; cursor: pointer; flex-shrink: 0;
+  }
+
   .drawer {
     overflow: hidden; max-height: 0; opacity: 0;
     transition: max-height 0.25s ease, opacity 0.2s ease, margin 0.25s ease;
@@ -237,6 +257,11 @@
 </div>
 
 <div class="chrome" id="chrome">
+  <div class="live-kb" id="liveKb">
+    <input class="live-input" id="liveInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="enter" placeholder="直接輸入…">
+    <button class="live-done" id="liveDone" type="button">完成</button>
+  </div>
+
   <div class="drawer" id="drawer">
     <form class="type-row" id="typeForm">
       <input class="type-input" id="typeInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" placeholder="輸入文字或貼上帳密…">
@@ -527,6 +552,8 @@
         hideOverlay();
       } else if (msg.type === "state" || msg.type === "meta") {
         updateMeta(msg);
+      } else if (msg.type === "input_state") {
+        onInputState(msg);
       } else if (msg.type === "error" && msg.error) {
         showToast(msg.error);
       }
@@ -558,6 +585,16 @@
     }, 400);
   });
 
+  // Send a scroll, dropping non-finite values and no-op (0, 0) scrolls.
+  function sendScroll(x, y, dx, dy) {
+    dx = Number(dx); dy = Number(dy);
+    if (!Number.isFinite(dx)) dx = 0;
+    if (!Number.isFinite(dy)) dy = 0;
+    dx = Math.round(dx); dy = Math.round(dy);
+    if (dx === 0 && dy === 0) return;
+    sendCmd({ type: "scroll", x: x, y: y, delta_x: dx, delta_y: dy });
+  }
+
   // ---- Touch: tap = click, drag > 10px = smooth scroll ----
   let touchState = null;
   let lastScrollSent = 0;
@@ -585,7 +622,7 @@
         accDY += (touchState.lastY - t.clientY) * c.scaleY;
         const now = Date.now();
         if (now - lastScrollSent >= 40 && (Math.abs(accDX) >= 2 || Math.abs(accDY) >= 2)) {
-          sendCmd({ type: "scroll", x: c.x, y: c.y, delta_x: Math.round(accDX), delta_y: Math.round(accDY) });
+          sendScroll(c.x, c.y, accDX, accDY);
           accDX = 0; accDY = 0; lastScrollSent = now;
         }
       }
@@ -602,7 +639,7 @@
     if (st.moved) {
       if (Math.abs(accDX) >= 2 || Math.abs(accDY) >= 2) {
         const c = mapCoords(st.lastX, st.lastY);
-        if (c) sendCmd({ type: "scroll", x: c.x, y: c.y, delta_x: Math.round(accDX), delta_y: Math.round(accDY) });
+        if (c) sendScroll(c.x, c.y, accDX, accDY);
       }
       accDX = 0; accDY = 0;
       return;
@@ -610,6 +647,9 @@
     e.preventDefault();
     const c = mapCoords(st.startX, st.startY);
     if (c) {
+      // iOS only opens the keyboard for focus() inside a user gesture. If this tap
+      // lands on the remote field that is already editable, focus synchronously here.
+      if (lastEditable && tapInsideEditable(c)) focusLiveInput();
       showRipple(st.startX, st.startY);
       sendCmd({ type: "click", x: c.x, y: c.y, button: "left", click_count: 1 });
     }
@@ -630,7 +670,7 @@
     e.preventDefault();
     const c = mapCoords(e.clientX, e.clientY);
     if (!c) return;
-    sendCmd({ type: "scroll", x: c.x, y: c.y, delta_x: Math.round(e.deltaX), delta_y: Math.round(e.deltaY) });
+    sendScroll(c.x, c.y, e.deltaX, e.deltaY);
   }, { passive: false });
 
   // ---- URL pill: tap to edit, like Safari ----
@@ -679,13 +719,165 @@
   btnReconnect.addEventListener("click", connect);
   overlayRetry.addEventListener("click", connect);
 
-  // ---- Keyboard drawer ----
+  // ---- Live typing: native keyboard streams keystrokes straight to Chrome ----
+  const liveKb = document.getElementById("liveKb");
+  const liveInput = document.getElementById("liveInput");
+  const liveDone = document.getElementById("liveDone");
+  const SENTINEL = "\u200B";
+  let lastEditable = false;
+  let editableRect = null; // {x, y, w, h} in remote CSS viewport px
+  let liveComposing = false;
+  let liveManual = false; // opened via the keyboard fallback button
+  let liveDismissed = false;
+  let liveSkipInputUntil = 0;
+
+  function resetLiveBuffer() {
+    liveInput.value = SENTINEL;
+    try { liveInput.setSelectionRange(SENTINEL.length, SENTINEL.length); } catch (_) {}
+  }
+
+  function focusLiveInput() {
+    try { liveInput.focus({ preventScroll: true }); } catch (_) { try { liveInput.focus(); } catch (_) {} }
+    try { liveInput.setSelectionRange(liveInput.value.length, liveInput.value.length); } catch (_) {}
+  }
+
+  function liveFocused() { return document.activeElement === liveInput; }
+
+  function updateLiveBar() {
+    const show = (lastEditable || liveManual) && !liveDismissed;
+    liveKb.classList.toggle("show", show);
+    const needsTap = show && !liveFocused();
+    liveKb.classList.toggle("needs-tap", needsTap);
+    if (needsTap) liveInput.placeholder = "點此開啟鍵盤直接輸入…";
+    else liveInput.placeholder = liveInput.type === "password" ? "輸入密碼…" : "直接輸入…";
+    syncChromeHeight();
+  }
+
+  function tapInsideEditable(c) {
+    if (!editableRect || !(editableRect.w > 0) || !(editableRect.h > 0)) return false;
+    const pad = 6;
+    return c.x >= editableRect.x - pad && c.x <= editableRect.x + editableRect.w + pad &&
+           c.y >= editableRect.y - pad && c.y <= editableRect.y + editableRect.h + pad;
+  }
+
+  function onInputState(msg) {
+    const editable = !!msg.editable;
+    lastEditable = editable;
+    editableRect = editable ? { x: Number(msg.x) || 0, y: Number(msg.y) || 0, w: Number(msg.w) || 0, h: Number(msg.h) || 0 } : null;
+    if (editable) {
+      liveDismissed = false;
+      const wantType = msg.input_type === "password" ? "password" : "text";
+      if (liveInput.type !== wantType) {
+        // Switching text <-> password can drop focus on some WebViews; restore it if we had it.
+        const hadFocus = liveFocused();
+        liveInput.type = wantType;
+        if (hadFocus && !liveFocused()) focusLiveInput();
+      }
+      if (msg.input_type === "email") liveInput.setAttribute("inputmode", "email");
+      else if (msg.input_type === "tel") liveInput.setAttribute("inputmode", "tel");
+      else if (msg.input_type === "number") liveInput.setAttribute("inputmode", "decimal");
+      else if (msg.input_type === "url") liveInput.setAttribute("inputmode", "url");
+      else liveInput.removeAttribute("inputmode");
+      if (!liveComposing) resetLiveBuffer();
+      updateLiveBar(); // make the bar visible first: a display:none input cannot take focus
+      // Works on Android and many WebViews; iOS ignores focus outside a user gesture,
+      // in which case the bar shows "點此開啟鍵盤直接輸入…" for one tap.
+      if (!liveFocused()) focusLiveInput();
+      setTimeout(updateLiveBar, 60);
+    } else if (!liveManual) {
+      if (liveFocused()) liveInput.blur();
+    }
+    updateLiveBar();
+  }
+
+  function sendLiveText(text) {
+    text = String(text || "").split(SENTINEL).join("");
+    if (!text) return;
+    sendCmd({ type: "type", text: text });
+  }
+
+  liveInput.addEventListener("focus", () => { if (!liveComposing) resetLiveBuffer(); updateLiveBar(); });
+  liveInput.addEventListener("blur", () => {
+    liveManual = false;
+    setTimeout(updateLiveBar, 0);
+  });
+  // Tapping the bar is itself a user gesture, so focus happens natively.
+  liveInput.addEventListener("touchend", () => { if (!liveFocused()) focusLiveInput(); }, { passive: true });
+
+  liveInput.addEventListener("compositionstart", () => { liveComposing = true; });
+  liveInput.addEventListener("compositionend", (e) => {
+    liveComposing = false;
+    // Zhuyin / Pinyin commit: send the committed text only.
+    const committed = (e.data != null && e.data !== "") ? e.data : liveInput.value;
+    sendLiveText(committed);
+    resetLiveBuffer();
+    // Some WebViews fire a trailing input event with the committed text.
+    liveSkipInputUntil = Date.now() + 50;
+  });
+
+  liveInput.addEventListener("input", (e) => {
+    if (liveComposing || e.isComposing) return;
+    if (Date.now() < liveSkipInputUntil && e.inputType !== "deleteContentBackward") {
+      liveSkipInputUntil = 0;
+      resetLiveBuffer();
+      return;
+    }
+    const v = liveInput.value;
+    if (v.indexOf(SENTINEL) === -1 && v.length === 0) {
+      // Backspace on an "empty" buffer removed the sentinel: delete in Chrome.
+      sendCmd({ type: "key", key: "Backspace" });
+      resetLiveBuffer();
+      return;
+    }
+    if (e.inputType === "deleteContentBackward" && v.split(SENTINEL).join("") === "") {
+      sendCmd({ type: "key", key: "Backspace" });
+      resetLiveBuffer();
+      return;
+    }
+    const text = v.split(SENTINEL).join("");
+    if (text) sendLiveText(text);
+    resetLiveBuffer();
+  });
+
+  liveInput.addEventListener("keydown", (e) => {
+    if (liveComposing || e.isComposing || e.keyCode === 229) return;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      sendCmd({ type: "key", key: "Enter" });
+    } else if (e.key === "Backspace" && liveInput.value === "") {
+      e.preventDefault();
+      sendCmd({ type: "key", key: "Backspace" });
+      resetLiveBuffer();
+    } else if (e.key === "Tab") {
+      e.preventDefault();
+      sendCmd({ type: "key", key: "Tab" });
+    }
+  });
+
+  liveDone.addEventListener("click", () => {
+    liveDismissed = true;
+    liveManual = false;
+    liveInput.blur();
+    updateLiveBar();
+  });
+
+  // ---- Keyboard drawer (fallback: special keys + manual submit) ----
   btnKeyboard.addEventListener("click", () => {
     const open = !drawer.classList.contains("open");
     drawer.classList.toggle("open", open);
     btnKeyboard.classList.toggle("active", open);
-    if (open) setTimeout(() => typeInput.focus(), 120);
-    else typeInput.blur();
+    if (open) {
+      // Fallback: raise the native keyboard directly on the live input (user gesture).
+      liveManual = true;
+      liveDismissed = false;
+      resetLiveBuffer();
+      updateLiveBar();
+      focusLiveInput();
+    } else {
+      liveManual = false;
+      if (liveFocused()) liveInput.blur();
+      updateLiveBar();
+    }
     setTimeout(syncChromeHeight, 280);
   });
 
@@ -703,6 +895,7 @@
   document.querySelectorAll(".key-btn").forEach((btn) => {
     // Keep focus in the input so the phone keyboard doesn't flicker.
     btn.addEventListener("mousedown", (e) => e.preventDefault());
+    btn.addEventListener("pointerdown", (e) => e.preventDefault());
     btn.addEventListener("click", () => {
       const k = btn.getAttribute("data-key");
       if (k) sendCmd({ type: "key", key: k });

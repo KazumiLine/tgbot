@@ -326,7 +326,12 @@ func (s *Server) handleBrowserWSCommand(ctx context.Context, cmd browserWSComman
 	case "click":
 		if err := s.RemoteBrowser.Click(ctx, cmd.X, cmd.Y, cmd.Button, cmd.ClickCount); err != nil {
 			_ = sendJSON(map[string]any{"type": "error", "error": err.Error()})
+			return
 		}
+		s.sendInputState(ctx, sendJSON)
+	case "input_state":
+		// Client asks for the current focus state (e.g. after Tab / Enter).
+		s.sendInputState(ctx, sendJSON)
 	case "scroll":
 		if err := s.RemoteBrowser.Scroll(ctx, cmd.X, cmd.Y, cmd.DeltaX, cmd.DeltaY); err != nil {
 			_ = sendJSON(map[string]any{"type": "error", "error": err.Error()})
@@ -338,6 +343,12 @@ func (s *Server) handleBrowserWSCommand(ctx context.Context, cmd browserWSComman
 	case "key":
 		if err := s.RemoteBrowser.KeyPress(ctx, cmd.Key); err != nil {
 			_ = sendJSON(map[string]any{"type": "error", "error": err.Error()})
+			return
+		}
+		switch strings.ToLower(strings.TrimSpace(cmd.Key)) {
+		case "tab", "enter", "escape", "esc":
+			// Focus may have moved to another field (or left it).
+			s.sendInputState(ctx, sendJSON)
 		}
 	case "navigate":
 		st, err := s.RemoteBrowser.Navigate(ctx, cmd.URL)
@@ -404,4 +415,33 @@ func browserStateMsg(kind string, st tools.RemoteState) map[string]any {
 		"viewport_height": vh,
 		"dpr":             st.DPR,
 	}
+}
+
+// remoteInputStateReader is implemented by *tools.RemoteBrowser. It is optional
+// so existing RemoteBrowserController implementations keep working.
+type remoteInputStateReader interface {
+	ActiveInputState(ctx context.Context) (tools.RemoteInputState, error)
+}
+
+// sendInputState pushes {type:"input_state", editable, input_type, placeholder}
+// so the Mini App can raise the native keyboard when an editable field has focus.
+func (s *Server) sendInputState(ctx context.Context, sendJSON func(any) error) {
+	reader, ok := s.RemoteBrowser.(remoteInputStateReader)
+	if !ok {
+		return
+	}
+	st, err := reader.ActiveInputState(ctx)
+	if err != nil {
+		return
+	}
+	_ = sendJSON(map[string]any{
+		"type":        "input_state",
+		"editable":    st.Editable,
+		"input_type":  st.InputType,
+		"placeholder": st.Placeholder,
+		"x":           st.X,
+		"y":           st.Y,
+		"w":           st.W,
+		"h":           st.H,
+	})
 }

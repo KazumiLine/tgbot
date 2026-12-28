@@ -656,22 +656,138 @@ func (r *RemoteBrowser) Click(ctx context.Context, x, y float64, button string, 
 	return err
 }
 
+// mouseWheelParams is the payload of CDP Input.dispatchMouseEvent for a
+// mouseWheel event.
+//
+// cdproto's input.DispatchMouseEventParams tags DeltaX and DeltaY with
+// json "deltaX,omitempty,omitzero", so a zero delta is dropped from the JSON.
+// Chrome requires BOTH deltaX and deltaY to be present for mouseWheel and
+// otherwise fails with "deltaX and deltaY are expected for mouseWheel", which
+// breaks every pure vertical (deltaX == 0) or pure horizontal (deltaY == 0)
+// scroll. These fields deliberately carry no omitempty so 0 is serialized.
+type mouseWheelParams struct {
+	Type   string  `json:"type"`
+	X      float64 `json:"x"`
+	Y      float64 `json:"y"`
+	DeltaX float64 `json:"deltaX"`
+	DeltaY float64 `json:"deltaY"`
+}
+
+// maxRemoteScrollDelta bounds a single wheel delta (CSS px) so a bad client
+// value cannot fling the page arbitrarily far.
+const maxRemoteScrollDelta = 10000
+
+func finiteOrZero(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return v
+}
+
+// newMouseWheelParams sanitizes the inputs and reports whether the scroll is a
+// no-op (both deltas zero) that should not be dispatched.
+func newMouseWheelParams(x, y, deltaX, deltaY float64) (mouseWheelParams, bool) {
+	deltaX = math.Max(-maxRemoteScrollDelta, math.Min(maxRemoteScrollDelta, finiteOrZero(deltaX)))
+	deltaY = math.Max(-maxRemoteScrollDelta, math.Min(maxRemoteScrollDelta, finiteOrZero(deltaY)))
+	p := mouseWheelParams{
+		Type:   string(input.DispatchMouseEventTypeMouseWheel),
+		X:      finiteOrZero(x),
+		Y:      finiteOrZero(y),
+		DeltaX: deltaX,
+		DeltaY: deltaY,
+	}
+	return p, deltaX == 0 && deltaY == 0
+}
+
 // Scroll dispatches a mouseWheel event at (x, y).
 func (r *RemoteBrowser) Scroll(ctx context.Context, x, y, deltaX, deltaY float64) error {
+	params, noop := newMouseWheelParams(x, y, deltaX, deltaY)
+	if noop {
+		return nil
+	}
 	bctx, err := browserContext(r.dir)
 	if err != nil {
 		return err
 	}
 	cctx, cancel := context.WithTimeout(bctx, 10*time.Second)
 	defer cancel()
-	_, err = chromedp.Call(cctx, input.DispatchMouseEvent, input.DispatchMouseEventParams{
-		Type:   input.DispatchMouseEventTypeMouseWheel,
-		X:      x,
-		Y:      y,
-		DeltaX: deltaX,
-		DeltaY: deltaY,
-	})
+	// Send the raw command with our own params struct so zero deltas are kept.
+	_, err = chromedp.Run(cctx, chromedp.Action[cdp.Empty](func(ctx context.Context, t *chromedp.Target) (cdp.Empty, error) {
+		return cdp.Empty{}, t.Call(ctx, input.CommandDispatchMouseEvent, params, nil)
+	}))
 	return err
+}
+
+// RemoteInputState describes whether the page's focused element accepts text,
+// so the Mini App can pop up the phone's native keyboard after a tap.
+type RemoteInputState struct {
+	Editable    bool   `json:"editable"`
+	InputType   string `json:"input_type"`
+	Placeholder string `json:"placeholder"`
+	// Bounds of the focused editable element in top-level CSS viewport pixels
+	// (best effort; zero when it cannot be resolved, e.g. cross-origin frames).
+	X float64 `json:"x"`
+	Y float64 `json:"y"`
+	W float64 `json:"w"`
+	H float64 `json:"h"`
+}
+
+const activeInputStateJS = `(() => {
+  const nonText = new Set(["button","submit","reset","checkbox","radio","file","hidden","range","color","image"]);
+  let offX = 0, offY = 0;
+  let el = document.activeElement;
+  for (let depth = 0; el && depth < 10; depth++) {
+    if (el.shadowRoot && el.shadowRoot.activeElement) { el = el.shadowRoot.activeElement; continue; }
+    if ((el.tagName === "IFRAME" || el.tagName === "FRAME")) {
+      try {
+        const d = el.contentDocument;
+        if (d && d.activeElement && d.activeElement !== d.body) {
+          const r = el.getBoundingClientRect();
+          offX += r.left + el.clientLeft; offY += r.top + el.clientTop;
+          el = d.activeElement; continue;
+        }
+      } catch (_) {}
+    }
+    break;
+  }
+  const none = {editable: false, input_type: "", placeholder: "", x: 0, y: 0, w: 0, h: 0};
+  if (!el || el === document.body || el === document.documentElement) return none;
+  const tag = (el.tagName || "").toLowerCase();
+  let editable = false, inputType = "";
+  if (tag === "input") {
+    const t = (el.getAttribute("type") || "text").toLowerCase();
+    if (!nonText.has(t) && !el.disabled && !el.readOnly) { editable = true; inputType = t; }
+  } else if (tag === "textarea") {
+    if (!el.disabled && !el.readOnly) { editable = true; inputType = "textarea"; }
+  } else if (el.isContentEditable) {
+    editable = true; inputType = "contenteditable";
+  } else if ((el.getAttribute("role") || "").toLowerCase() === "textbox" && el.getAttribute("aria-readonly") !== "true") {
+    editable = true; inputType = "textbox";
+  }
+  if (!editable) return none;
+  let x = 0, y = 0, w = 0, h = 0;
+  try {
+    const r = el.getBoundingClientRect();
+    x = r.left + offX; y = r.top + offY; w = r.width; h = r.height;
+  } catch (_) {}
+  const ph = el.getAttribute("placeholder") || el.getAttribute("aria-placeholder") || el.getAttribute("aria-label") || "";
+  return {editable: true, input_type: inputType, placeholder: String(ph).slice(0, 120), x, y, w, h};
+})()`
+
+// ActiveInputState evaluates document.activeElement and reports whether it is
+// an editable text control.
+func (r *RemoteBrowser) ActiveInputState(ctx context.Context) (RemoteInputState, error) {
+	bctx, err := browserContext(r.dir)
+	if err != nil {
+		return RemoteInputState{}, err
+	}
+	cctx, cancel := context.WithTimeout(bctx, 5*time.Second)
+	defer cancel()
+	st, err := chromedp.Run(cctx, chromedp.Evaluate[RemoteInputState](activeInputStateJS))
+	if err != nil {
+		return RemoteInputState{}, err
+	}
+	return st, nil
 }
 
 // TypeText inserts text into the currently focused element via Input.insertText.
