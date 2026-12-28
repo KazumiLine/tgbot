@@ -10,6 +10,7 @@ import {
   Loading,
   OkBox,
   PageHead,
+  Toggle,
   confirmDelete,
   fmtNum,
   fmtPct,
@@ -672,6 +673,8 @@ export function SettingsPage() {
   const profiles = useLoad(() => api.get<ModelProfile[]>('/api/model-profiles').then(asArray));
   const [mem, setMem] = useState<Record<string, string>>({});
   const [memKey, setMemKey] = useState('');
+  const [geminiKey, setGeminiKey] = useState('');
+  const [cfToken, setCfToken] = useState('');
   const mv = (k: keyof Settings, d = '') => mem[k] ?? ((data?.[k] as string | undefined) ?? d);
   const [actionError, setActionError] = useState('');
   const [ok, setOk] = useState('');
@@ -698,6 +701,8 @@ export function SettingsPage() {
       ...mem,
     };
     if (memKey.trim()) body.memory_embedding_api_key = memKey.trim();
+    if (geminiKey.trim()) body.gemini_api_key = geminiKey.trim();
+    if (cfToken.trim()) body.cloudflare_api_token = cfToken.trim();
     if (tronKey.trim()) body.tron_grid_api_key = tronKey.trim();
     if (cursorKey.trim()) body.cursor_api_key = cursorKey.trim();
     if (helperToken.trim()) body.helper_bot_token = helperToken.trim();
@@ -707,6 +712,8 @@ export function SettingsPage() {
       setCursorKey('');
       setHelperToken('');
       setMemKey('');
+      setGeminiKey('');
+      setCfToken('');
       setMem({});
       setOk('設定已儲存。');
       await reload();
@@ -988,6 +995,134 @@ export function SettingsPage() {
               ))}
             </select>
           </Field>
+          <h3 style={{ marginTop: 24 }}>決策模型（Gemini Decision 2 / Clef-2）</h3>
+          <Field
+            label="決策引擎供應商"
+            hint="用於快速機率判斷（選工具、群組選擇性回覆、記憶精排）。發生 429／逾時／錯誤時會自動熔斷 60 秒並無縫退回原本的輔助模型或關鍵字路徑。"
+          >
+            <select
+              value={mv('decision_provider', 'off')}
+              onChange={(e) => setMem({ ...mem, decision_provider: e.target.value })}
+            >
+              <option value="off">關閉（沿用現有模型）</option>
+              <option value="gemini">Gemini Decision 2（Google Decisions API）</option>
+              <option value="cloudflare">Cloudflare Clef-2（Workers AI）</option>
+            </select>
+          </Field>
+          <div className="form-row">
+            <Field
+              label={`Gemini API Key ${data.gemini_api_key_set ? '（已設定）' : '（未設定）'}`}
+              hint="只寫不回顯；留空不變更，輸入 - 可清除。"
+            >
+              <input
+                type="password"
+                value={geminiKey}
+                onChange={(e) => setGeminiKey(e.target.value)}
+                placeholder={data.gemini_api_key_set ? '••••••••（留空不變更）' : '填入 Google AI Studio API Key'}
+                autoComplete="off"
+              />
+            </Field>
+            <Field label="Gemini 決策模型" hint="預設 gemini-decision-2。">
+              <input
+                type="text"
+                value={mv('gemini_decision_model')}
+                onChange={(e) => setMem({ ...mem, gemini_decision_model: e.target.value })}
+                placeholder="gemini-decision-2"
+              />
+            </Field>
+          </div>
+          <div className="form-row">
+            <Field label="Cloudflare Account ID" hint="Workers AI 帳號 ID（使用 Clef-2 時必填）。">
+              <input
+                type="text"
+                value={mv('cloudflare_account_id')}
+                onChange={(e) => setMem({ ...mem, cloudflare_account_id: e.target.value })}
+                placeholder="32 碼 Cloudflare Account ID"
+              />
+            </Field>
+            <Field
+              label={`Cloudflare API Token ${data.cloudflare_api_token_set ? '（已設定）' : '（未設定）'}`}
+              hint="需具 Workers AI Read/Edit 權限；只寫不回顯，留空不變更，輸入 - 可清除。"
+            >
+              <input
+                type="password"
+                value={cfToken}
+                onChange={(e) => setCfToken(e.target.value)}
+                placeholder={data.cloudflare_api_token_set ? '••••••••（留空不變更）' : '填入 Cloudflare API Token'}
+                autoComplete="off"
+              />
+            </Field>
+          </div>
+          <Field label="Cloudflare Clef 模型" hint="預設 @cf/cloudflare/clef-2（也可填 @cf/cloudflare/clef-flash）。">
+            <input
+              type="text"
+              value={mv('clef_model')}
+              onChange={(e) => setMem({ ...mem, clef_model: e.target.value })}
+              placeholder="@cf/cloudflare/clef-2"
+            />
+          </Field>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 16, marginBottom: 14 }}>
+            <Toggle
+              checked={mv('decision_tool_selection', 'false') === 'true'}
+              onChange={(v) => setMem({ ...mem, decision_tool_selection: v ? 'true' : 'false' })}
+              label="選工具使用決策模型"
+            />
+            <Toggle
+              checked={mv('decision_selective_reply', 'false') === 'true'}
+              onChange={(v) => setMem({ ...mem, decision_selective_reply: v ? 'true' : 'false' })}
+              label="群組選擇性回覆使用決策模型"
+            />
+            <Toggle
+              checked={mv('decision_memory_rerank', 'false') === 'true'}
+              onChange={(v) => setMem({ ...mem, decision_memory_rerank: v ? 'true' : 'false' })}
+              label="記憶檢索精排使用決策模型"
+            />
+          </div>
+          <div className="form-row">
+            <Field label="選工具門檻 (0-1)" hint="預設 0.5。">
+              <input
+                type="number"
+                step="0.05"
+                min="0.05"
+                max="1"
+                value={mv('decision_tool_threshold')}
+                onChange={(e) => setMem({ ...mem, decision_tool_threshold: e.target.value })}
+                placeholder="0.5"
+              />
+            </Field>
+            <Field label="群組回覆門檻 (0-1)" hint="預設 0.7（同時須非指定特定人）。">
+              <input
+                type="number"
+                step="0.05"
+                min="0.05"
+                max="1"
+                value={mv('decision_reply_threshold')}
+                onChange={(e) => setMem({ ...mem, decision_reply_threshold: e.target.value })}
+                placeholder="0.7"
+              />
+            </Field>
+            <Field label="記憶精排門檻 (0-1)" hint="預設 0.5。">
+              <input
+                type="number"
+                step="0.05"
+                min="0.05"
+                max="1"
+                value={mv('decision_memory_threshold')}
+                onChange={(e) => setMem({ ...mem, decision_memory_threshold: e.target.value })}
+                placeholder="0.5"
+              />
+            </Field>
+            <Field label="記憶粗篩候選數" hint="預設 20。">
+              <input
+                type="number"
+                min="1"
+                max="500"
+                value={mv('decision_memory_candidates')}
+                onChange={(e) => setMem({ ...mem, decision_memory_candidates: e.target.value })}
+                placeholder="20"
+              />
+            </Field>
+          </div>
           <button className="btn btn-primary" disabled={saving} onClick={() => void save()}>
             {saving ? '儲存中…' : '儲存設定'}
           </button>

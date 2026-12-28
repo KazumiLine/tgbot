@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"tgagent/internal/core"
+	"tgagent/internal/decision"
 )
 
 func msgIDsOf(msgs []core.IncomingMessage) []int {
@@ -81,6 +82,9 @@ func (s *Service) judgeSelectiveConditions(ctx context.Context, acct *Account, m
 		}
 		sb.WriteString("\n")
 	}
+	if reply, handled := s.judgeSelectiveConditionsDecision(ctx, acct, last.ChatID, ids, sb.String(), conds); handled {
+		return reply
+	}
 	system := "You decide whether an AI assistant in a selective group chat should respond to messages that do NOT @mention it and do NOT reply to it. " +
 		"The administrator configured these conditions for replying:\n" + conds + "\n\n" +
 		"Answer reply ONLY when a message in the batch CLEARLY satisfies at least one configured condition. " +
@@ -131,4 +135,88 @@ func parseConditionDecision(out string) (decision, reason string, ok bool) {
 		return "ignore", d.Reason, true
 	}
 	return "", "", false
+}
+
+
+const selectiveSpecificPersonMaxProb = 0.4
+
+// judgeSelectiveConditionsDecision evaluates each configured condition line
+// plus a specific-person gate using the configured decision model.
+// Returns (reply, true) when the decision model handled the batch, or
+// (false, false) when disabled or errored so the caller falls back to the
+// existing utility-model judge.
+func (s *Service) judgeSelectiveConditionsDecision(ctx context.Context, acct *Account, chatID int64, ids []int, batchText, conds string) (reply bool, handled bool) {
+	dec := s.decisionService()
+	if dec == nil {
+		return false, false
+	}
+	cfg := dec.Config()
+	if dec.Override == nil && (cfg.Provider == decision.ProviderOff || !cfg.SelectiveReply) {
+		return false, false
+	}
+	if dec.Override != nil && !cfg.SelectiveReply {
+		return false, false
+	}
+	var condLines []string
+	for _, raw := range strings.Split(conds, "\n") {
+		if line := strings.TrimSpace(raw); line != "" {
+			condLines = append(condLines, line)
+		}
+	}
+	if len(condLines) == 0 {
+		return false, false
+	}
+	qs := make(map[string]decision.Question, len(condLines)+1)
+	for i, line := range condLines {
+		qs[fmt.Sprintf("cond_%d", i+1)] = decision.Question{
+			Type:         "noul",
+			Instructions: fmt.Sprintf("這批群組訊息是否明確符合以下允許助理回覆的條件：「%s」？", line),
+			NoulCriteria: &decision.NoulCriteria{
+				True:  "訊息明確符合此條件，屬於應該由助理回覆的情況",
+				False: "不符合此條件，或只是人類間的閒聊、簡短附和、一般狀態更新，或有疑慮",
+			},
+		}
+	}
+	qs["specific_person"] = decision.Question{
+		Type:         "noul",
+		Instructions: "這批群組訊息是否正在明確詢問、呼叫或指派給群組裡的某位特定真人（而不是公開詢問整個群組或回報給大家）？",
+		NoulCriteria: &decision.NoulCriteria{
+			True:  "訊息點名、回覆或指派給某位特定成員",
+			False: "沒有指定特定真人，而是向全群提問、回報異常或詢問系統功能",
+		},
+	}
+	resp, err := dec.Decide(ctx, decision.Request{
+		State:     "群組聊天訊息：\n" + batchText + "\n已設定的回覆條件：\n" + conds,
+		Questions: qs,
+	})
+	if err != nil {
+		if s.Store != nil {
+			s.Store.LogChat("warn", acct.ID, chatID, fmt.Sprintf("selective_decision: decision provider=%s failed (%v), falling back to utility judge", cfg.Provider, err))
+		}
+		return false, false
+	}
+	maxProb := -1.0
+	bestIdx := 0
+	for i := range condLines {
+		if ans, ok := resp.Answers[fmt.Sprintf("cond_%d", i+1)]; ok && ans.Noul > maxProb {
+			maxProb = ans.Noul
+			bestIdx = i + 1
+		}
+	}
+	personAns, hasPerson := resp.Answers["specific_person"]
+	if maxProb < 0 || !hasPerson {
+		if s.Store != nil {
+			s.Store.LogChat("warn", acct.ID, chatID, fmt.Sprintf("selective_decision: decision provider=%s returned incomplete answers, falling back", resp.Provider))
+		}
+		return false, false
+	}
+	shouldReply := maxProb >= cfg.ReplyThreshold && personAns.Noul < selectiveSpecificPersonMaxProb
+	decisionLabel := "ignore"
+	if shouldReply {
+		decisionLabel = "reply"
+	}
+	s.logSelective(acct.ID, chatID, ids, decisionLabel, fmt.Sprintf(
+		"decision provider=%s model=%s max_cond=%.3f (cond#%d, thresh=%.2f) specific_person=%.3f (<%.2f)",
+		resp.Provider, resp.Model, maxProb, bestIdx, cfg.ReplyThreshold, personAns.Noul, selectiveSpecificPersonMaxProb))
+	return shouldReply, true
 }

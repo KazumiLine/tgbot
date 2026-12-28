@@ -10,6 +10,7 @@ import (
 
 	"tgagent/internal/agent"
 	"tgagent/internal/core"
+	"tgagent/internal/decision"
 	"tgagent/internal/scheduler"
 	"tgagent/internal/tools"
 )
@@ -466,6 +467,9 @@ func (s *Service) makeToolSelector(ctx context.Context, acct *Account) func(quer
 }
 
 func (s *Service) selectTools(ctx context.Context, acct *Account, query string, catalog []tools.Spec) []string {
+	if names := s.selectToolsDecision(ctx, acct, query, catalog); len(names) > 0 {
+		return names
+	}
 	primary := acct.ToolSelectorProfileID
 	fallback := acct.ToolSelectorFallbackProfileID
 	if primary == "" && fallback == "" {
@@ -511,6 +515,81 @@ func (s *Service) selectTools(ctx context.Context, acct *Account, query string, 
 	}
 	s.Store.LogChat("warn", acct.ID, 0, "tool selector: all model attempts failed, using keyword selection")
 	return nil
+}
+
+
+// selectToolsDecision scores catalog tools with the configured decision model
+// (Gemini Decision 2 or Cloudflare Clef-2). Returns nil on disabled/error/empty
+// so selectTools falls back cleanly to the existing selector chain.
+func (s *Service) selectToolsDecision(ctx context.Context, acct *Account, query string, catalog []tools.Spec) []string {
+	dec := s.decisionService()
+	if dec == nil || len(catalog) == 0 || strings.TrimSpace(query) == "" {
+		return nil
+	}
+	cfg := dec.Config()
+	if dec.Override == nil && (cfg.Provider == decision.ProviderOff || !cfg.ToolSelection) {
+		return nil
+	}
+	if dec.Override != nil && !cfg.ToolSelection {
+		return nil
+	}
+	qs := make(map[string]decision.Question, len(catalog))
+	idToName := make(map[string]string, len(catalog))
+	for i, spec := range catalog {
+		qid := fmt.Sprintf("t_%d", i)
+		idToName[qid] = spec.Name
+		qs[qid] = decision.Question{
+			Type:         "noul",
+			Instructions: fmt.Sprintf("完成這個使用者需求是否需要使用工具 %s（%s）？", spec.Name, spec.Desc),
+			NoulCriteria: &decision.NoulCriteria{
+				True:  "完成此使用者需求需要呼叫這個工具",
+				False: "不需要這個工具即可處理",
+			},
+		}
+	}
+	resp, err := dec.Decide(ctx, decision.Request{
+		State:     "使用者需求：\n" + query,
+		Questions: qs,
+	})
+	if err != nil {
+		if s.Store != nil {
+			s.Store.LogChat("warn", acct.ID, 0, fmt.Sprintf("tool selector: decision provider=%s failed (%v), falling back", cfg.Provider, err))
+		}
+		return nil
+	}
+	type scoredTool struct {
+		name string
+		prob float64
+	}
+	var picked []scoredTool
+	for qid, name := range idToName {
+		if ans, ok := resp.Answers[qid]; ok && ans.Noul >= cfg.ToolThreshold {
+			picked = append(picked, scoredTool{name: name, prob: ans.Noul})
+		}
+	}
+	sort.Slice(picked, func(i, j int) bool {
+		if picked[i].prob != picked[j].prob {
+			return picked[i].prob > picked[j].prob
+		}
+		return picked[i].name < picked[j].name
+	})
+	if len(picked) > 12 {
+		picked = picked[:12]
+	}
+	if len(picked) == 0 {
+		if s.Store != nil {
+			s.Store.LogChat("warn", acct.ID, 0, fmt.Sprintf("tool selector: decision provider=%s model=%s picked 0 tools (thresh=%.2f), falling back", resp.Provider, resp.Model, cfg.ToolThreshold))
+		}
+		return nil
+	}
+	names := make([]string, len(picked))
+	for i, p := range picked {
+		names[i] = p.name
+	}
+	if s.Store != nil {
+		s.Store.LogChat("info", acct.ID, 0, fmt.Sprintf("tool selector: used decision provider=%s model=%s picked=%d (thresh=%.2f)", resp.Provider, resp.Model, len(names), cfg.ToolThreshold))
+	}
+	return names
 }
 
 func thinkingLabel(disabled bool) string {

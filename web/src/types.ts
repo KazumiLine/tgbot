@@ -242,6 +242,19 @@ export interface Settings {
   memory_core_max_runes?: string;
   memory_learning_profile_id?: string;
   memory_embedding_resolved?: { provider: string; base_url: string; model: string; source: string; has_key: boolean };
+  decision_provider?: string;
+  gemini_api_key_set?: boolean;
+  gemini_decision_model?: string;
+  cloudflare_account_id?: string;
+  cloudflare_api_token_set?: boolean;
+  clef_model?: string;
+  decision_tool_selection?: string;
+  decision_selective_reply?: string;
+  decision_memory_rerank?: string;
+  decision_tool_threshold?: string;
+  decision_reply_threshold?: string;
+  decision_memory_threshold?: string;
+  decision_memory_candidates?: string;
 }
 
 export interface Dashboard {

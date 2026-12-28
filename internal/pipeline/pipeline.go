@@ -18,6 +18,7 @@ import (
 
 	"tgagent/internal/agent"
 	"tgagent/internal/core"
+	"tgagent/internal/decision"
 	"tgagent/internal/jobs"
 	"tgagent/internal/memory"
 	"tgagent/internal/scheduler"
@@ -60,6 +61,7 @@ type Service struct {
 	Runner    RunnerIface
 	Scheduler *scheduler.Service
 	Jobs      *jobs.Hub
+	Decision  *decision.Service
 
 	BridgeFor func(accountID string) (core.Bridge, bool)
 	// Wallet/payment approval callbacks (wired in main).
@@ -105,6 +107,22 @@ type activeRun struct {
 type grantExecRec struct {
 	output string
 	at     time.Time
+}
+
+
+// decisionService returns the configured decision service, lazily creating one
+// bound to Store/Secrets when tests or callers omit explicit wiring.
+func (s *Service) decisionService() *decision.Service {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.Decision != nil {
+		return s.Decision
+	}
+	if s.Store == nil {
+		return nil
+	}
+	s.Decision = &decision.Service{Store: s.Store, Secrets: s.Secrets}
+	return s.Decision
 }
 
 // ActiveChat returns the chat of the account's in-flight run (0 if none).

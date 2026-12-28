@@ -21,6 +21,7 @@ import (
 	"tgagent/internal/agent"
 	"tgagent/internal/config"
 	"tgagent/internal/core"
+	"tgagent/internal/decision"
 	"tgagent/internal/inlinebot"
 	"tgagent/internal/jobs"
 	"tgagent/internal/memory"
@@ -257,7 +258,8 @@ func run() error {
 	if n, err := jobHub.RecoverStale(); err == nil && n > 0 {
 		log.Printf("recovered %d stale running jobs from previous process", n)
 	}
-	pipe := &pipeline.Service{Store: st, Secrets: sec, Memory: mem, Runner: runner, Scheduler: sched, Jobs: jobHub}
+	decSvc := &decision.Service{Store: st, Secrets: sec}
+	pipe := &pipeline.Service{Store: st, Secrets: sec, Memory: mem, Runner: runner, Scheduler: sched, Jobs: jobHub, Decision: decSvc}
 
 	saveSession := func(accountID string, session []byte) error {
 		enc, err := sec.EncryptBytes(session)

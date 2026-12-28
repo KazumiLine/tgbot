@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"tgagent/internal/secrets"
+	"tgagent/internal/decision"
 	"tgagent/internal/store"
 	"tgagent/internal/tools"
 	"tgagent/internal/wallet"
@@ -1049,7 +1050,30 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 		"memory_core_max_runes":         s.Store.GetSetting("memory_core_max_runes"),
 		"memory_learning_profile_id":    s.Store.GetSetting("memory_learning_profile_id"),
 		"memory_embedding_resolved":     s.Memory.EmbeddingStatus(),
+
+		"decision_provider":          decision.NormalizeProvider(s.Store.GetSetting("decision_provider")),
+		"gemini_api_key_set":         s.Store.GetSetting("gemini_api_key_enc") != "",
+		"gemini_decision_model":      s.Store.GetSetting("gemini_decision_model"),
+		"cloudflare_account_id":      s.Store.GetSetting("cloudflare_account_id"),
+		"cloudflare_api_token_set":   s.Store.GetSetting("cloudflare_api_token_enc") != "",
+		"clef_model":                 s.Store.GetSetting("clef_model"),
+		"decision_tool_selection":    boolSettingStr(s.Store.GetSetting("decision_tool_selection")),
+		"decision_selective_reply":   boolSettingStr(s.Store.GetSetting("decision_selective_reply")),
+		"decision_memory_rerank":     boolSettingStr(s.Store.GetSetting("decision_memory_rerank")),
+		"decision_tool_threshold":    s.Store.GetSetting("decision_tool_threshold"),
+		"decision_reply_threshold":   s.Store.GetSetting("decision_reply_threshold"),
+		"decision_memory_threshold":  s.Store.GetSetting("decision_memory_threshold"),
+		"decision_memory_candidates": s.Store.GetSetting("decision_memory_candidates"),
 	})
+}
+
+func boolSettingStr(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return "true"
+	default:
+		return "false"
+	}
 }
 
 func memoryModeOrLegacy(v string) string {
@@ -1105,6 +1129,80 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			_ = s.Store.SetSetting(k, v)
+		}
+	}
+	if v, ok := in["decision_provider"]; ok {
+		v = strings.ToLower(strings.TrimSpace(v))
+		switch v {
+		case "", "off", "gemini", "cloudflare":
+			if v == "" {
+				v = "off"
+			}
+			_ = s.Store.SetSetting("decision_provider", v)
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "decision_provider must be off, gemini or cloudflare"})
+			return
+		}
+	}
+	for _, k := range []string{"gemini_decision_model", "cloudflare_account_id", "clef_model"} {
+		if v, ok := in[k]; ok {
+			_ = s.Store.SetSetting(k, strings.TrimSpace(v))
+		}
+	}
+	for _, k := range []string{"decision_tool_selection", "decision_selective_reply", "decision_memory_rerank"} {
+		if v, ok := in[k]; ok {
+			v = strings.ToLower(strings.TrimSpace(v))
+			switch v {
+			case "", "0", "false", "no", "off":
+				_ = s.Store.SetSetting(k, "false")
+			case "1", "true", "yes", "on":
+				_ = s.Store.SetSetting(k, "true")
+			default:
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": k + " must be true or false"})
+				return
+			}
+		}
+	}
+	for _, k := range []string{"decision_tool_threshold", "decision_reply_threshold", "decision_memory_threshold"} {
+		if v, ok := in[k]; ok {
+			v = strings.TrimSpace(v)
+			if v != "" {
+				f, err := strconv.ParseFloat(v, 64)
+				if err != nil || f <= 0 || f > 1 {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": k + " must be a number in (0, 1]"})
+					return
+				}
+			}
+			_ = s.Store.SetSetting(k, v)
+		}
+	}
+	if v, ok := in["decision_memory_candidates"]; ok {
+		v = strings.TrimSpace(v)
+		if v != "" {
+			if n, err := strconv.Atoi(v); err != nil || n <= 0 || n > 500 {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "decision_memory_candidates must be between 1 and 500"})
+				return
+			}
+		}
+		_ = s.Store.SetSetting("decision_memory_candidates", v)
+	}
+	for _, pair := range [][2]string{
+		{"gemini_api_key", "gemini_api_key_enc"},
+		{"cloudflare_api_token", "cloudflare_api_token_enc"},
+	} {
+		if v, ok := in[pair[0]]; ok {
+			switch v = strings.TrimSpace(v); v {
+			case "":
+			case "-", "clear":
+				_ = s.Store.SetSetting(pair[1], "")
+			default:
+				enc, err := s.Secrets.EncryptString(v)
+				if err != nil {
+					writeErr(w, err)
+					return
+				}
+				_ = s.Store.SetSetting(pair[1], enc)
+			}
 		}
 	}
 	if v, ok := in["memory_embedding_api_key"]; ok {
