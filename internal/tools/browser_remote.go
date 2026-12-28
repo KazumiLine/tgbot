@@ -695,6 +695,8 @@ func (r *RemoteBrowser) CurrentState(ctx context.Context) (RemoteState, error) {
 }
 
 // Click dispatches mouseMoved -> mousePressed -> mouseReleased at (x, y).
+// In mobile mode a normal left single tap is dispatched as a real touch tap
+// (touchStart -> touchEnd) so touch-only buttons respond.
 func (r *RemoteBrowser) Click(ctx context.Context, x, y float64, button string, clickCount int) error {
 	bctx, err := browserContext(r.dir)
 	if err != nil {
@@ -714,17 +716,41 @@ func (r *RemoteBrowser) Click(ctx context.Context, x, y float64, button string, 
 	}
 	cctx, cancel := context.WithTimeout(bctx, 10*time.Second)
 	defer cancel()
+	// In mobile mode the page has touch emulation enabled, and many mobile
+	// sites only react to touch events (touchstart/touchend). A synthesized
+	// mouse click fires click/pointerup but never touchstart/touchend, so a
+	// normal left single tap is sent as a real touch tap instead. Chrome then
+	// synthesizes the compatibility mouse/pointer/click events as well.
+	// Desktop mode, right-clicks and multi-clicks keep the mouse path.
+	mode, dpr := r.currentMode()
+	scale := r.measureInputScale(cctx, mode, dpr, x, y)
+	if mode == RemoteModeMobile && btn == input.MouseButtonLeft && clickCount == 1 {
+		tx, ty := x*scale, y*scale
+		if _, err := chromedp.Call(cctx, input.DispatchTouchEvent, input.DispatchTouchEventParams{
+			Type:        input.DispatchTouchEventTypeTouchStart,
+			TouchPoints: []*input.TouchPoint{{X: tx, Y: ty}},
+		}); err != nil {
+			return err
+		}
+		_, err = chromedp.Call(cctx, input.DispatchTouchEvent, input.DispatchTouchEventParams{
+			Type:        input.DispatchTouchEventTypeTouchEnd,
+			TouchPoints: []*input.TouchPoint{},
+		})
+		return err
+	}
+	// Mouse input is scaled the same way (see measureInputScale).
+	mx, my := x*scale, y*scale
 	if _, err := chromedp.Call(cctx, input.DispatchMouseEvent, input.DispatchMouseEventParams{
 		Type: input.DispatchMouseEventTypeMouseMoved,
-		X:    x,
-		Y:    y,
+		X:    mx,
+		Y:    my,
 	}); err != nil {
 		return err
 	}
 	if _, err := chromedp.Call(cctx, input.DispatchMouseEvent, input.DispatchMouseEventParams{
 		Type:       input.DispatchMouseEventTypeMousePressed,
-		X:          x,
-		Y:          y,
+		X:          mx,
+		Y:          my,
 		Button:     btn,
 		Buttons:    btnMask,
 		ClickCount: int64(clickCount),
@@ -733,13 +759,53 @@ func (r *RemoteBrowser) Click(ctx context.Context, x, y float64, button string, 
 	}
 	_, err = chromedp.Call(cctx, input.DispatchMouseEvent, input.DispatchMouseEventParams{
 		Type:       input.DispatchMouseEventTypeMouseReleased,
-		X:          x,
-		Y:          y,
+		X:          mx,
+		Y:          my,
 		Button:     btn,
 		Buttons:    0,
 		ClickCount: int64(clickCount),
 	})
 	return err
+}
+
+// measureInputScale returns the factor that maps CSS-pixel viewer coordinates
+// to CDP Input.dispatch* coordinates. In mobile emulation the factor Chrome
+// applies is not reliably the configured DPR right after a mode switch or
+// reload (it can lag one emulation change behind), so it is measured: a
+// mouseMoved probe is dispatched and the clientX/clientY the page receives is
+// compared with what was sent. Falls back to inputScale when the probe fails.
+// Desktop mode needs no adjustment.
+func (r *RemoteBrowser) measureInputScale(ctx context.Context, mode string, dpr float64, x, y float64) float64 {
+	fallback := inputScale(mode, dpr)
+	if mode != RemoteModeMobile {
+		return 1
+	}
+	if _, err := chromedp.Run(ctx, chromedp.Evaluate[any](`(() => { window.__tgaProbe = null; if (!window.__tgaProbeOn) { window.__tgaProbeOn = true; window.addEventListener('mousemove', e => { window.__tgaProbe = [e.clientX, e.clientY]; }, true); } return 0; })()`)); err != nil {
+		return fallback
+	}
+	// Probe a few px away from the target so the move is always observed.
+	px, py := math.Max(x, 8)+3, math.Max(y, 8)+3
+	if _, err := chromedp.Call(ctx, input.DispatchMouseEvent, input.DispatchMouseEventParams{
+		Type: input.DispatchMouseEventTypeMouseMoved, X: px, Y: py,
+	}); err != nil {
+		return fallback
+	}
+	got, err := chromedp.Run(ctx, chromedp.Evaluate[[]float64](`window.__tgaProbe || []`))
+	if err != nil || len(got) != 2 || got[0] <= 0 || got[1] <= 0 {
+		return fallback
+	}
+	sc := (px/got[0] + py/got[1]) / 2
+	if math.IsNaN(sc) || sc < 0.25 || sc > 4 {
+		return fallback
+	}
+	return sc
+}
+
+func inputScale(mode string, dpr float64) float64 {
+	if mode == RemoteModeMobile && dpr > 1 {
+		return dpr
+	}
+	return 1
 }
 
 // mouseWheelParams is the payload of CDP Input.dispatchMouseEvent for a
