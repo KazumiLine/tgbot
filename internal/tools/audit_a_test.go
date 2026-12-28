@@ -101,6 +101,7 @@ func (f *fakeBridge) PinMessage(ctx context.Context, chatID int64, msgID int) er
 func (f *fakeBridge) SendPoll(ctx context.Context, chatID int64, question string, options []string) error {
 	return nil
 }
+func (f *fakeBridge) DownloadMedia(ctx context.Context, chatID int64, msgID int) (*core.DownloadedMedia, error) { return nil, nil }
 func (f *fakeBridge) UpdateProfile(ctx context.Context, firstName, lastName, bio string) error {
 	return nil
 }

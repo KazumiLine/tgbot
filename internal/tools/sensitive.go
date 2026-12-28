@@ -197,7 +197,6 @@ func buildSensitiveBashPattern() *regexp.Regexp {
 	return regexp.MustCompile(`(?i)(` + strings.Join(parts, "|") + `)`)
 }
 
-
 // allowedImageMIME returns the MIME type for supported image extensions.
 func allowedImageMIME(path string) (string, bool) {
 	switch strings.ToLower(filepath.Ext(path)) {
@@ -242,4 +241,26 @@ func (d *Deps) checkImagePath(p string) (string, string, error) {
 		return "", "", err
 	}
 	return checked, mime, nil
+}
+
+// checkReadablePath validates a local path for file_read.
+// In addition to normal checkPath rules, it permits files strictly inside
+// <DataDir>/media (downloaded Telegram attachments) while keeping all other
+// DataDir files and sensitive filename patterns blocked.
+func (d *Deps) checkReadablePath(p string) (string, error) {
+	if strings.TrimSpace(p) == "" {
+		return "", fmt.Errorf("path is required")
+	}
+	resolved := d.resolvePath(p)
+	if d.DataDir != "" {
+		absData := absEval(filepath.Clean(d.DataDir))
+		mediaDir := filepath.Join(absData, "media")
+		if strings.HasPrefix(resolved, mediaDir+string(filepath.Separator)) {
+			if IsSensitivePath(filepath.Base(resolved), "") {
+				return "", fmt.Errorf("敏感路徑封鎖（主金鑰/DB/憑證，操作者觸發亦封鎖）: %s", p)
+			}
+			return resolved, nil
+		}
+	}
+	return d.checkPath(p)
 }

@@ -67,6 +67,7 @@ type WalletConnectIface interface {
 type Deps struct {
 	Store        *store.Store
 	Bridge       core.Bridge // may be nil when account offline
+	BridgeFor    func(accountID string) (core.Bridge, bool)
 	Workspace    string
 	BrowserDir   string
 	CursorKey    string
@@ -836,7 +837,7 @@ var coreToolNames = []string{
 // timeouts) when the selector dropped them. They are only added when
 // visible, so non-full-access runs are unchanged.
 var fullAccessCoreToolNames = []string{
-	"bash", "cursor_task", "code_lookup", "file_read", "view_image",
+	"bash", "cursor_task", "code_lookup", "file_read", "view_image", "tg_download_media",
 	"browser_navigate", "browser_read", "browser_click", "browser_type", "browser_screenshot",
 }
 

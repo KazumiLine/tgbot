@@ -272,8 +272,8 @@ type account struct {
 	peers      *peerCache
 	limiter    *chatLimiter
 
-	cancel    context.CancelFunc
-	done      chan struct{}
+	cancel       context.CancelFunc
+	done         chan struct{}
 	connected    atomic.Bool
 	selfID       atomic.Int64
 	selfUsername atomic.Value // string
@@ -334,10 +334,19 @@ func (a *account) handleMessage(e tg.Entities, msgClass tg.MessageClass) {
 				if strings.TrimSpace(in.Text) == "" {
 					in.Text = "[圖片]"
 				}
+				if att := extractMediaAttachment(msg); att != nil {
+					att.LocalPath = path
+					in.Text = core.AppendAttachmentTag(in.Text, core.FormatAttachmentTag(in.ChatID, in.MsgID, att))
+				}
+			} else if att := extractMediaAttachment(msg); att != nil {
+				in.Text = core.AppendAttachmentTag(in.Text, core.FormatAttachmentTag(in.ChatID, in.MsgID, att))
 			}
 			a.mgr.onMessage(in)
 		}()
 		return
+	}
+	if att := extractMediaAttachment(msg); att != nil {
+		in.Text = core.AppendAttachmentTag(in.Text, core.FormatAttachmentTag(in.ChatID, in.MsgID, att))
 	}
 	a.mgr.onMessage(in)
 }

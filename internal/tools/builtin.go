@@ -120,6 +120,41 @@ func telegramSpecs() []Spec {
 				}
 				return jsonOut(hs)
 			}},
+		{Name: "tg_download_media", Category: CatTelegram, ConcurrentSafe: true,
+			Desc:   "Download a Telegram file or image attachment on demand by chat_id and msg_id. Returns local path and metadata for file_read or view_image.",
+			Schema: objSchema(`"chat_id":`+intProp("chat id")+`,"msg_id":`+intProp("message id")+`,"account_id":`+strProp("optional account id (defaults to current account)"), "chat_id", "msg_id"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				acctID := strings.TrimSpace(argStr(args, "account_id"))
+				var (
+					b   core.Bridge
+					err error
+				)
+				if acctID != "" && acctID != tc.AccountID {
+					if d.BridgeFor == nil {
+						return "", fmt.Errorf("telegram account %q is not available", acctID)
+					}
+					var ok bool
+					b, ok = d.BridgeFor(acctID)
+					if !ok || b == nil {
+						return "", fmt.Errorf("telegram account %q is not connected", acctID)
+					}
+				} else {
+					b, err = needBridge(d)
+					if err != nil {
+						return "", err
+					}
+				}
+				chatID := argInt(args, "chat_id")
+				msgID := int(argInt(args, "msg_id"))
+				if chatID == 0 || msgID <= 0 {
+					return "", fmt.Errorf("chat_id and positive msg_id are required")
+				}
+				dm, err := b.DownloadMedia(ctx, chatID, msgID)
+				if err != nil {
+					return "", err
+				}
+				return jsonOut(dm)
+			}},
 		{Name: "tg_send_photo", Category: CatTelegram, Desc: "Send a photo file to a chat",
 			Schema: objSchema(`"chat_id":`+intProp("chat id")+`,"path":`+strProp("local file path")+`,"caption":`+strProp("caption"), "chat_id", "path"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
@@ -253,21 +288,15 @@ func hostSpecs() []Spec {
 				}
 				return text, nil
 			}},
-		{Name: "file_read", Category: CatHost, ConcurrentSafe: true, Desc: "Read a local file",
+		{Name: "file_read", Category: CatHost, ConcurrentSafe: true,
+			Desc:   "Read a local file (supports text/code/JSON/CSV/MD/YAML/XML/HTML, Office .docx/.xlsx/.pptx, .pdf, .zip listing, image hints, and binary summaries)",
 			Schema: objSchema(`"path":`+strProp("file path"), "path"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
-				path, err := d.checkPath(argStr(args, "path"))
+				path, err := d.checkReadablePath(argStr(args, "path"))
 				if err != nil {
 					return "", err
 				}
-				b, err := os.ReadFile(path)
-				if err != nil {
-					return "", err
-				}
-				if len(b) > 30000 {
-					b = b[:30000]
-				}
-				return string(b), nil
+				return readFileSmart(ctx, path)
 			}},
 		{Name: "file_write", Category: CatHost, Desc: "Write a local file (creates parent dirs)",
 			Schema: objSchema(`"path":`+strProp("file path")+`,"content":`+strProp("content"), "path", "content"),

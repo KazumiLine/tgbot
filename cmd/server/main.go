@@ -356,6 +356,7 @@ func run() error {
 		}
 		return &tools.Deps{
 			Store:           st,
+			BridgeFor:       tgMgr.Bridge,
 			DataDir:         cfg.DataDir,
 			ToolThreshold:   threshold,
 			Workspace:       cfg.Workspace,

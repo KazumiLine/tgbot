@@ -63,6 +63,7 @@ func (b *spyBridge) LeaveChat(context.Context, int64) error                 { re
 func (b *spyBridge) KickUser(context.Context, int64, int64, bool) error     { return nil }
 func (b *spyBridge) PinMessage(context.Context, int64, int) error           { return nil }
 func (b *spyBridge) SendPoll(context.Context, int64, string, []string) error { return nil }
+func (b *spyBridge) DownloadMedia(context.Context, int64, int) (*core.DownloadedMedia, error) { return nil, nil }
 func (b *spyBridge) UpdateProfile(context.Context, string, string, string) error { return nil }
 func (b *spyBridge) Stop() {}
 
