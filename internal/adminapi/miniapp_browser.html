@@ -1,0 +1,430 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>機器人遠端瀏覽器</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root {
+    --bg: var(--tg-theme-bg-color, #111318);
+    --sec-bg: var(--tg-theme-secondary-bg-color, #1c1f26);
+    --fg: var(--tg-theme-text-color, #f1f3f5);
+    --hint: var(--tg-theme-hint-color, #8b95a5);
+    --btn: var(--tg-theme-button-color, #2aabee);
+    --btn-fg: var(--tg-theme-button-text-color, #ffffff);
+    --border: rgba(255,255,255,0.10);
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: var(--bg); color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans TC", sans-serif;
+    overflow: hidden; overscroll-behavior: none;
+  }
+  .app { display: flex; flex-direction: column; height: 100dvh; width: 100%; }
+  .topbar {
+    display: flex; align-items: center; gap: 6px;
+    padding: 8px 8px 6px; background: var(--sec-bg);
+    border-bottom: 1px solid var(--border); flex-shrink: 0;
+  }
+  .icon-btn {
+    width: 34px; height: 34px; border: 1px solid var(--border);
+    border-radius: 8px; background: var(--bg); color: var(--fg);
+    font-size: 16px; display: flex; align-items: center; justify-content: center;
+    cursor: pointer; flex-shrink: 0; padding: 0;
+  }
+  .icon-btn:active { opacity: 0.7; transform: scale(0.96); }
+  .url-form { display: flex; flex: 1; min-width: 0; gap: 5px; }
+  .url-input {
+    flex: 1; min-width: 0; height: 34px; padding: 0 10px;
+    border-radius: 8px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--fg); font-size: 13px;
+    outline: none;
+  }
+  .url-input:focus { border-color: var(--btn); }
+  .go-btn {
+    height: 34px; padding: 0 10px; border: none; border-radius: 8px;
+    background: var(--btn); color: var(--btn-fg); font-size: 13px; font-weight: 600;
+    cursor: pointer; flex-shrink: 0;
+  }
+  .go-btn:active { opacity: 0.8; }
+  .status-pill {
+    display: flex; align-items: center; gap: 5px; padding: 4px 8px;
+    background: var(--sec-bg); border-bottom: 1px solid var(--border);
+    font-size: 11px; color: var(--hint); flex-shrink: 0;
+    justify-content: space-between;
+  }
+  .status-left { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #f59e0b; flex-shrink: 0; }
+  .dot.ok { background: #22c55e; }
+  .dot.err { background: #ef4444; }
+  .page-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .reconnect-btn {
+    background: transparent; border: 1px solid var(--border); color: var(--fg);
+    border-radius: 6px; font-size: 11px; padding: 2px 7px; cursor: pointer; display: none;
+  }
+  .viewport-wrap {
+    flex: 1; min-height: 0; position: relative; overflow: auto;
+    display: flex; align-items: center; justify-content: center;
+    background: #0a0c10; touch-action: none;
+  }
+  .screen-box { position: relative; width: 100%; max-height: 100%; display: flex; justify-content: center; }
+  #screen {
+    display: block; max-width: 100%; max-height: 100%; width: auto; height: auto;
+    object-fit: contain; touch-action: none; user-select: none; -webkit-user-drag: none;
+    background: #000;
+  }
+  .tap-ripple {
+    position: fixed; width: 26px; height: 26px; margin-left: -13px; margin-top: -13px;
+    border-radius: 50%; border: 2px solid var(--btn); background: rgba(42,171,238,0.28);
+    pointer-events: none; animation: ripple 0.35s ease-out forwards; z-index: 30;
+  }
+  @keyframes ripple {
+    from { transform: scale(0.5); opacity: 1; }
+    to { transform: scale(1.7); opacity: 0; }
+  }
+  .overlay {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; text-align: center;
+    padding: 24px; background: rgba(10,12,16,0.88); z-index: 20;
+  }
+  .overlay.hidden { display: none; }
+  .overlay h2 { margin: 0 0 8px; font-size: 17px; }
+  .overlay p { margin: 0 0 14px; font-size: 13px; color: var(--hint); line-height: 1.5; max-width: 320px; }
+  .bottom {
+    background: var(--sec-bg); border-top: 1px solid var(--border);
+    padding: 6px 8px calc(6px + env(safe-area-inset-bottom, 0px));
+    display: flex; flex-direction: column; gap: 6px; flex-shrink: 0;
+  }
+  .type-row { display: flex; gap: 6px; }
+  .type-input {
+    flex: 1; min-width: 0; height: 36px; padding: 0 10px;
+    border-radius: 8px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--fg); font-size: 14px; outline: none;
+  }
+  .type-input:focus { border-color: var(--btn); }
+  .keys-row { display: flex; gap: 5px; overflow-x: auto; }
+  .key-btn {
+    flex: 1; min-width: 48px; height: 30px; border-radius: 7px;
+    border: 1px solid var(--border); background: var(--bg); color: var(--fg);
+    font-size: 12px; cursor: pointer; white-space: nowrap; padding: 0 6px;
+  }
+  .key-btn:active { background: var(--btn); color: var(--btn-fg); }
+  .toast {
+    position: fixed; top: 82px; left: 50%; transform: translateX(-50%);
+    background: rgba(239,68,68,0.92); color: #fff; padding: 6px 12px;
+    border-radius: 8px; font-size: 12px; z-index: 40; display: none; max-width: 90%;
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="topbar">
+    <button class="icon-btn" id="btnBack" title="上一頁">←</button>
+    <button class="icon-btn" id="btnReload" title="重新整理">↻</button>
+    <form class="url-form" id="urlForm">
+      <input class="url-input" id="urlInput" type="text" inputmode="url" autocomplete="off" autocorrect="off" autocapitalize="off" placeholder="輸入網址 (https://...)">
+      <button class="go-btn" type="submit">前往</button>
+    </form>
+  </div>
+  <div class="status-pill">
+    <div class="status-left">
+      <span class="dot" id="statusDot"></span>
+      <span id="statusText">連線中…</span>
+      <span class="page-title" id="pageTitle"></span>
+    </div>
+    <button class="reconnect-btn" id="btnReconnect">重新連線</button>
+  </div>
+  <div class="viewport-wrap" id="viewportWrap">
+    <div class="screen-box">
+      <img id="screen" alt="瀏覽器畫面" draggable="false">
+    </div>
+    <div class="overlay" id="overlay">
+      <h2 id="overlayTitle">正在連接機器人瀏覽器…</h2>
+      <p id="overlayDesc">驗證 Telegram 身分並啟動即時畫面串流</p>
+      <button class="go-btn" id="overlayRetry" style="display:none">重試連線</button>
+    </div>
+  </div>
+  <div class="bottom">
+    <form class="type-row" id="typeForm">
+      <input class="type-input" id="typeInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" placeholder="輸入文字或貼上帳密…">
+      <button class="go-btn" type="submit">輸入</button>
+    </form>
+    <div class="keys-row">
+      <button class="key-btn" type="button" data-key="Enter">↵ Enter</button>
+      <button class="key-btn" type="button" data-key="Backspace">⌫ 退格</button>
+      <button class="key-btn" type="button" data-key="Tab">Tab</button>
+      <button class="key-btn" type="button" data-key="Escape">Esc</button>
+      <button class="key-btn" type="button" data-key="ArrowUp">↑</button>
+      <button class="key-btn" type="button" data-key="ArrowDown">↓</button>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+(function () {
+  const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+  if (tg) {
+    try { tg.ready(); tg.expand(); } catch (_) {}
+    try { if (typeof tg.disableVerticalSwipes === "function") tg.disableVerticalSwipes(); } catch (_) {}
+  }
+
+  const screen = document.getElementById("screen");
+  const urlInput = document.getElementById("urlInput");
+  const urlForm = document.getElementById("urlForm");
+  const typeInput = document.getElementById("typeInput");
+  const typeForm = document.getElementById("typeForm");
+  const statusDot = document.getElementById("statusDot");
+  const statusText = document.getElementById("statusText");
+  const pageTitle = document.getElementById("pageTitle");
+  const btnReconnect = document.getElementById("btnReconnect");
+  const overlay = document.getElementById("overlay");
+  const overlayTitle = document.getElementById("overlayTitle");
+  const overlayDesc = document.getElementById("overlayDesc");
+  const overlayRetry = document.getElementById("overlayRetry");
+  const toast = document.getElementById("toast");
+
+  let ws = null;
+  let viewportW = 1280;
+  let viewportH = 800;
+  let pingTimer = null;
+  let reconnectTimer = null;
+  let fatalAuthError = false;
+  let toastTimer = null;
+
+  function showToast(msg) {
+    toast.textContent = msg;
+    toast.style.display = "block";
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { toast.style.display = "none"; }, 3000);
+  }
+
+  function setStatus(state, text) {
+    statusDot.className = "dot" + (state === "ok" ? " ok" : state === "err" ? " err" : "");
+    statusText.textContent = text;
+    btnReconnect.style.display = state === "err" && !fatalAuthError ? "inline-block" : "none";
+  }
+
+  function showOverlay(title, desc, canRetry) {
+    overlayTitle.textContent = title;
+    overlayDesc.textContent = desc;
+    overlayRetry.style.display = canRetry ? "inline-block" : "none";
+    overlay.classList.remove("hidden");
+  }
+
+  function hideOverlay() {
+    overlay.classList.add("hidden");
+  }
+
+  function sendCmd(obj) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    ws.send(JSON.stringify(obj));
+    return true;
+  }
+
+  function mapCoords(clientX, clientY) {
+    const rect = screen.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    const nx = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const ny = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+    return { x: Math.round(nx * viewportW), y: Math.round(ny * viewportH), scaleX: viewportW / rect.width, scaleY: viewportH / rect.height };
+  }
+
+  function showRipple(x, y) {
+    const el = document.createElement("div");
+    el.className = "tap-ripple";
+    el.style.left = x + "px";
+    el.style.top = y + "px";
+    document.body.appendChild(el);
+    setTimeout(() => el.remove(), 380);
+  }
+
+  function updateMeta(url, title, w, h) {
+    if (w && w > 0) viewportW = w;
+    if (h && h > 0) viewportH = h;
+    if (url && document.activeElement !== urlInput) urlInput.value = url;
+    if (typeof title === "string" && title) pageTitle.textContent = "· " + title;
+  }
+
+  async function connect() {
+    clearTimeout(reconnectTimer);
+    clearInterval(pingTimer);
+    if (ws) { try { ws.close(); } catch (_) {} ws = null; }
+
+    const initData = tg && tg.initData ? tg.initData : "";
+    if (!initData) {
+      fatalAuthError = true;
+      setStatus("err", "未經 Telegram 驗證");
+      showOverlay("請從 Telegram 內開啟", "此遠端瀏覽器僅限管理員透過 @cogc_choice_helper_bot 的 Mini App 按鈕或 /browser 指令開啟。", false);
+      return;
+    }
+
+    setStatus("wait", "驗證中…");
+    showOverlay("正在連接機器人瀏覽器…", "驗證 Telegram 身分並建立串流連線", false);
+
+    let session;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const res = await fetch("/miniapp/browser/session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ init_data: initData, account_id: params.get("account_id") || "" }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = data.error || ("HTTP " + res.status);
+        if (res.status === 401 || res.status === 403) fatalAuthError = true;
+        setStatus("err", res.status === 403 ? "無權限" : "驗證失敗");
+        showOverlay(res.status === 403 ? "無權限存取" : "連線驗證失敗", msg, !fatalAuthError);
+        return;
+      }
+      session = data;
+    } catch (err) {
+      setStatus("err", "網路錯誤");
+      showOverlay("無法連線到伺服器", String(err && err.message ? err.message : err), true);
+      return;
+    }
+
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const wsURL = proto + "//" + window.location.host + "/miniapp/browser/ws?ticket=" + encodeURIComponent(session.ticket);
+    ws = new WebSocket(wsURL);
+
+    ws.onopen = () => {
+      setStatus("ok", "已連線");
+      pingTimer = setInterval(() => { sendCmd({ type: "ping" }); }, 25000);
+    };
+
+    ws.onmessage = (ev) => {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch (_) { return; }
+      if (msg.type === "frame" && msg.data) {
+        screen.src = "data:image/jpeg;base64," + msg.data;
+        updateMeta(msg.url, msg.title, msg.width, msg.height);
+        hideOverlay();
+      } else if (msg.type === "state") {
+        updateMeta(msg.url, msg.title, msg.width, msg.height);
+      } else if (msg.type === "error" && msg.error) {
+        showToast(msg.error);
+      }
+    };
+
+    ws.onclose = () => {
+      clearInterval(pingTimer);
+      if (!fatalAuthError) {
+        setStatus("err", "已斷線");
+        showOverlay("連線已中斷", "可能因網路切換或另一個視窗開啟了瀏覽器。", true);
+      }
+    };
+
+    ws.onerror = () => {
+      setStatus("err", "連線異常");
+    };
+  }
+
+  // Touch: tap = click, drag > 10px = smooth scroll
+  let touchState = null;
+  let lastScrollSent = 0;
+  let accDX = 0, accDY = 0;
+
+  screen.addEventListener("touchstart", (e) => {
+    if (e.touches.length !== 1) return;
+    const t = e.touches[0];
+    touchState = { startX: t.clientX, startY: t.clientY, lastX: t.clientX, lastY: t.clientY, moved: false };
+    accDX = 0; accDY = 0;
+  }, { passive: true });
+
+  screen.addEventListener("touchmove", (e) => {
+    if (!touchState || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const totalDist = Math.hypot(t.clientX - touchState.startX, t.clientY - touchState.startY);
+    if (totalDist > 10) touchState.moved = true;
+    if (touchState.moved) {
+      e.preventDefault();
+      const c = mapCoords(t.clientX, t.clientY);
+      if (c) {
+        accDX += (touchState.lastX - t.clientX) * c.scaleX * 1.25;
+        accDY += (touchState.lastY - t.clientY) * c.scaleY * 1.25;
+        const now = Date.now();
+        if (now - lastScrollSent >= 40 && (Math.abs(accDX) >= 2 || Math.abs(accDY) >= 2)) {
+          sendCmd({ type: "scroll", x: c.x, y: c.y, delta_x: Math.round(accDX), delta_y: Math.round(accDY) });
+          accDX = 0; accDY = 0; lastScrollSent = now;
+        }
+      }
+    }
+    touchState.lastX = t.clientX;
+    touchState.lastY = t.clientY;
+  }, { passive: false });
+
+  screen.addEventListener("touchend", (e) => {
+    if (!touchState) return;
+    const st = touchState;
+    touchState = null;
+    if (st.moved) {
+      if (Math.abs(accDX) >= 2 || Math.abs(accDY) >= 2) {
+        const c = mapCoords(st.lastX, st.lastY);
+        if (c) sendCmd({ type: "scroll", x: c.x, y: c.y, delta_x: Math.round(accDX), delta_y: Math.round(accDY) });
+      }
+      accDX = 0; accDY = 0;
+      return;
+    }
+    e.preventDefault();
+    const c = mapCoords(st.startX, st.startY);
+    if (c) {
+      showRipple(st.startX, st.startY);
+      sendCmd({ type: "click", x: c.x, y: c.y, button: "left", click_count: 1 });
+    }
+  }, { passive: false });
+
+  // Desktop mouse support
+  screen.addEventListener("click", (e) => {
+    const c = mapCoords(e.clientX, e.clientY);
+    if (!c) return;
+    showRipple(e.clientX, e.clientY);
+    sendCmd({ type: "click", x: c.x, y: c.y, button: "left", click_count: 1 });
+  });
+
+  screen.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const c = mapCoords(e.clientX, e.clientY);
+    if (!c) return;
+    sendCmd({ type: "scroll", x: c.x, y: c.y, delta_x: Math.round(e.deltaX), delta_y: Math.round(e.deltaY) });
+  }, { passive: false });
+
+  // Toolbar actions
+  document.getElementById("btnBack").addEventListener("click", () => sendCmd({ type: "back" }));
+  document.getElementById("btnReload").addEventListener("click", () => sendCmd({ type: "reload" }));
+  btnReconnect.addEventListener("click", connect);
+  overlayRetry.addEventListener("click", connect);
+
+  urlForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const raw = urlInput.value.trim();
+    if (!raw) return;
+    sendCmd({ type: "navigate", url: raw });
+    urlInput.blur();
+  });
+
+  typeForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const txt = typeInput.value;
+    if (txt) {
+      sendCmd({ type: "type", text: txt });
+      typeInput.value = "";
+    } else {
+      sendCmd({ type: "key", key: "Enter" });
+    }
+  });
+
+  document.querySelectorAll(".key-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const k = btn.getAttribute("data-key");
+      if (k) sendCmd({ type: "key", key: k });
+    });
+  });
+
+  connect();
+})();
+</script>
+</body>
+</html>

@@ -64,8 +64,12 @@ type Server struct {
 	Jobs      *jobs.Hub
 	Static    http.Handler
 
-	mu        sync.Mutex
-	restarted map[string]int64
+	RemoteBrowser RemoteBrowserController
+	Now           func() time.Time // optional clock override for tests
+
+	mu             sync.Mutex
+	restarted      map[string]int64
+	browserTickets map[string]browserTicket
 
 	// OnSettingsChanged is called after helper_bot_token is saved or
 	// cleared so the inline button helper bot poller can restart.
@@ -167,6 +171,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /tg-miniapp/secret", s.miniappSecretPage)
 	mux.HandleFunc("GET /tg-miniapp/api/secret-request", s.miniappGetSecretRequest)
 	mux.HandleFunc("POST /tg-miniapp/api/secret-submit", s.miniappSubmitSecret)
+	// Operator-only Telegram Mini App remote browser endpoints.
+	mux.HandleFunc("GET /miniapp/browser", s.miniappBrowserPage)
+	mux.HandleFunc("POST /miniapp/browser/session", s.miniappBrowserSession)
+	mux.HandleFunc("GET /miniapp/browser/ws", s.miniappBrowserWS)
 	if s.Static != nil {
 		mux.Handle("/", s.Static)
 	}

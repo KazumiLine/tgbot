@@ -382,11 +382,13 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	remoteBrowser := tools.NewRemoteBrowser(filepath.Join(cfg.DataDir, "browser-profile"))
 	api := &adminapi.Server{
 		Store: st, Secrets: sec, DataDir: cfg.DataDir,
 		AdminUser: cfg.AdminUser, AdminPass: cfg.AdminPass,
 		TG: tgAdapter{m: tgMgr}, Wallet: walletSvc, Scheduler: sched, Memory: mem, Vault: vaultSvc, Jobs: jobHub,
-		Static: static,
+		RemoteBrowser:     remoteBrowser,
+		Static:            static,
 		OnSettingsChanged: inlineSvc.Reload,
 		HelperBotUsername: inlineSvc.BotUsername,
 		OnSecretSubmitted: pipe.OnSecretInputCompleted,
