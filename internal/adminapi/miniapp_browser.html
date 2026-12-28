@@ -1067,19 +1067,50 @@
   let accDX = 0, accDY = 0;
   let lastTouchAt = 0;
 
+  function touchFinger(t) {
+    // screenX/screenY are unaffected by viewport scroll / keyboard shifts.
+    const sx = Number.isFinite(t.screenX) ? t.screenX : t.clientX;
+    const sy = Number.isFinite(t.screenY) ? t.screenY : t.clientY;
+    return { sx: sx, sy: sy };
+  }
+
+  function beginTouch(t) {
+    const f = touchFinger(t);
+    // Map to remote coordinates NOW, before a blur/keyboard close can move or
+    // rescale the screenshot between touchstart and touchend.
+    const c = mapCoords(t.clientX, t.clientY);
+    touchState = {
+      startX: t.clientX, startY: t.clientY, lastX: t.clientX, lastY: t.clientY,
+      startSX: f.sx, startSY: f.sy,
+      remote: c ? { x: c.x, y: c.y } : null,
+      moved: false,
+    };
+    accDX = 0; accDY = 0;
+  }
+
+  function finishTap(st, clientX, clientY) {
+    const c = st.remote || mapCoords(st.startX, st.startY);
+    // Leaving a focused overlay field: blur it so the keyboard closes cleanly.
+    if (overlayFocused()) {
+      try { document.activeElement.blur(); } catch (_) {}
+    }
+    if (!c) return;
+    showRipple(clientX, clientY);
+    sendCmd({ type: "click", x: c.x, y: c.y, button: "left", click_count: 1 });
+  }
+
   screen.addEventListener("touchstart", (e) => {
     if (e.touches.length !== 1) return;
     closeURLEditor(false);
-    const t = e.touches[0];
-    touchState = { startX: t.clientX, startY: t.clientY, lastX: t.clientX, lastY: t.clientY, moved: false };
-    accDX = 0; accDY = 0;
+    beginTouch(e.touches[0]);
   }, { passive: true });
 
   screen.addEventListener("touchmove", (e) => {
     if (!touchState || e.touches.length !== 1) return;
     const t = e.touches[0];
-    const totalDist = Math.hypot(t.clientX - touchState.startX, t.clientY - touchState.startY);
-    if (totalDist > 10) touchState.moved = true;
+    const f = touchFinger(t);
+    const totalDist = Math.hypot(f.sx - touchState.startSX, f.sy - touchState.startSY);
+    if (totalDist > 12) touchState.moved = true;
     if (touchState.moved) {
       e.preventDefault();
       const c = mapCoords(t.clientX, t.clientY);
@@ -1111,17 +1142,21 @@
       return;
     }
     e.preventDefault();
-    const c = mapCoords(st.startX, st.startY);
-    if (c) {
-      // iOS only opens the keyboard for focus() inside a user gesture. If this tap
-      // lands on the remote field that is already editable, focus synchronously here.
-      if (lastEditable && tapInsideEditable(c)) focusLiveInput();
-      showRipple(st.startX, st.startY);
-      sendCmd({ type: "click", x: c.x, y: c.y, button: "left", click_count: 1 });
-    }
+    const t = e.changedTouches && e.changedTouches[0];
+    finishTap(st, t ? t.clientX : st.startX, t ? t.clientY : st.startY);
   }, { passive: false });
 
-  screen.addEventListener("touchcancel", () => { touchState = null; accDX = 0; accDY = 0; }, { passive: true });
+  screen.addEventListener("touchcancel", () => {
+    // iOS may cancel the touch when the keyboard dismissal relayouts the page.
+    // If the finger never moved, still deliver the tap at the touchstart spot.
+    const st = touchState;
+    touchState = null;
+    accDX = 0; accDY = 0;
+    if (st && !st.moved) {
+      lastTouchAt = Date.now();
+      finishTap(st, st.startX, st.startY);
+    }
+  }, { passive: true });
 
   // Desktop mouse support (ignore synthetic clicks after touch)
   screen.addEventListener("click", (e) => {
@@ -1211,7 +1246,9 @@
 
   function updateLiveBar() {
     // Direct overlay typing: never pop the extra bottom bar while an overlay field has focus.
-    const show = (lastEditable || liveManual) && !liveDismissed && !overlayFocused();
+    // Transparent overlays handle direct typing; the bottom bar only opens when
+    // the user explicitly taps the keyboard button.
+    const show = liveManual && !liveDismissed;
     liveKb.classList.toggle("show", show);
     const needsTap = show && !liveFocused();
     liveKb.classList.toggle("needs-tap", needsTap);
@@ -1246,11 +1283,6 @@
       else if (msg.input_type === "url") liveInput.setAttribute("inputmode", "url");
       else liveInput.removeAttribute("inputmode");
       if (!liveComposing) resetLiveBuffer();
-      updateLiveBar(); // make the bar visible first: a display:none input cannot take focus
-      // Works on Android and many WebViews; iOS ignores focus outside a user gesture,
-      // in which case the bar shows "點此開啟鍵盤直接輸入…" for one tap.
-      if (!liveFocused()) focusLiveInput();
-      setTimeout(updateLiveBar, 60);
     } else if (!liveManual) {
       if (liveFocused()) liveInput.blur();
     }

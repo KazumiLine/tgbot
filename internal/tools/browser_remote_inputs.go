@@ -63,8 +63,17 @@ const listVisibleInputsJS = `(() => {
       return {tag: "input", type: t};
     }
     if (tag === "textarea") return {tag: "textarea", type: "textarea"};
-    if (el.isContentEditable) return {tag: "textarea", type: "contenteditable"};
-    if ((el.getAttribute("role") || "").toLowerCase() === "textbox" && el.getAttribute("aria-readonly") !== "true") return {tag: "textarea", type: "textbox"};
+    if (el.isContentEditable) {
+      // Skip editing hosts that merely wrap form controls / buttons / links
+      // (e.g. a contenteditable container around a login form): an overlay over
+      // them would swallow taps on the Login button.
+      try { if (el.querySelector("input,textarea,button,select,a[href]")) return null; } catch (_) {}
+      return {tag: "textarea", type: "contenteditable"};
+    }
+    if ((el.getAttribute("role") || "").toLowerCase() === "textbox" && el.getAttribute("aria-readonly") !== "true") {
+      try { if (el.querySelector("input,textarea,button,select,a[href]")) return null; } catch (_) {}
+      return {tag: "textarea", type: "textbox"};
+    }
     return null;
   }
 
