@@ -90,6 +90,10 @@ func searchToolsSpec() Spec {
 				}
 				out = append(out, e)
 			}
+			if loadedHint := loadedToolHint(query, catalog, loaded); loadedHint != "" && len(out) > 0 {
+				body, _ := jsonOut(out)
+				return loadedHint + "\nOther unloaded tools matching this query:\n" + body, nil
+			}
 			if len(out) == 0 {
 				// Say explicitly whether the query names a tool that is
 				// already loaded, or no such tool is available at all, so the
@@ -112,6 +116,11 @@ func searchToolsSpec() Spec {
 						}
 					}
 				}
+				if len(names) == 0 {
+					if hint := loadedToolHint(query, catalog, loaded); hint != "" {
+						return "no unloaded tools match this query. " + hint, nil
+					}
+				}
 				if len(names) > 0 {
 					return "no unloaded tools match this query. Already loaded and directly callable in this run: " +
 						strings.Join(names, ", ") + ". Call them directly; do not search again for them.", nil
@@ -120,6 +129,46 @@ func searchToolsSpec() Spec {
 			}
 			return jsonOut(out)
 		}}
+}
+
+// loadedToolHint returns a hint when the query names (exactly, or via a
+// common alias such as "read" for file_read) a tool that is already loaded,
+// telling the model to call it directly instead of searching again.
+func loadedToolHint(query string, catalog []Spec, loaded map[string]bool) string {
+	aliases := map[string]string{
+		"read": "file_read", "cat": "file_read", "open": "file_read", "read_file": "file_read",
+		"ls": "file_list", "list_dir": "file_list", "write": "file_write", "write_file": "file_write",
+		"view": "view_image", "image_view": "view_image",
+	}
+	seen := map[string]bool{}
+	var names []string
+	check := func(tok string) {
+		for _, spec := range catalog {
+			if !loaded[spec.Name] {
+				continue
+			}
+			if tok == strings.ToLower(spec.Name) && !seen[spec.Name] {
+				seen[spec.Name] = true
+				names = append(names, spec.Name)
+			}
+		}
+		if target, ok := aliases[tok]; ok && loaded[target] && !seen[target] {
+			seen[target] = true
+			names = append(names, target)
+		}
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q != "" {
+		check(q)
+	}
+	for _, tok := range queryTokens(query) {
+		check(tok)
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	return "Already loaded and directly callable in this run: " + strings.Join(names, ", ") +
+		". Call " + strings.Join(names, " / ") + " directly now; do not search again for it."
 }
 
 func callToolSpec() Spec {

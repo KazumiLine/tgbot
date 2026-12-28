@@ -224,8 +224,23 @@ func ClassifyModelError(err error) (ErrorClass, time.Duration) {
 		}
 	}
 
+	// 3b. Provider returned HTTP success with no usable completion
+	//     (Relay occasionally answers 200 with empty choices) — retryable.
+	emptyResponsePatterns := []string{
+		"empty choices",
+		"empty response",
+		"empty completion",
+		"no choices",
+	}
+	for _, pat := range emptyResponsePatterns {
+		if strings.Contains(msg, pat) {
+			return ErrorTransient, retryAfter
+		}
+	}
+
 	// 4. Transient network / stream errors — retryable.
 	transientPatterns := []string{
+		"context deadline exceeded",
 		"eof",
 		"connection reset",
 		"reset by peer",
@@ -381,6 +396,46 @@ func (m *retryingChatModel) recordClass(class ErrorClass, err error) (switchedTo
 	return false
 }
 
+// defaultModelCallTimeout bounds one individual model call so a hung
+// provider request aborts early and can be retried or wrapped up instead
+// of silently burning minutes of the job budget.
+const defaultModelCallTimeout = 90 * time.Second
+
+// modelCallTimeout can be overridden in tests.
+var modelCallTimeout = defaultModelCallTimeout
+
+// emptyResponseMaxRetries bounds retries of empty-choices / empty-response
+// replies (short backoff, then fail so the caller can notify the user).
+const emptyResponseMaxRetries = 2
+
+func isEmptyResponseError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, pat := range []string{"empty choices", "empty response", "empty completion", "no choices"} {
+		if strings.Contains(msg, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+// withModelCallTimeout derives a per-call context bounded by
+// modelCallTimeout and by the parent deadline.
+func withModelCallTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if modelCallTimeout <= 0 {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, modelCallTimeout)
+}
+
+// perCallTimedOut reports whether err came from the per-call timeout while
+// the parent context is still alive.
+func perCallTimedOut(ctx, cctx context.Context, err error) bool {
+	return err != nil && ctx.Err() == nil && cctx.Err() == context.DeadlineExceeded
+}
+
 func (m *retryingChatModel) Generate(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.Message, error) {
 	bg := false
 	if h := runHooksFromContext(ctx); h != nil {
@@ -388,15 +443,28 @@ func (m *retryingChatModel) Generate(ctx context.Context, input []*schema.Messag
 	}
 	rctx, slot := withRetryAfterSlot(ctx)
 	var lastErr error
+	emptyFailures := 0
 	for attempt := 0; attempt <= m.cfg.MaxRetries; attempt++ {
-		out, err := m.activeModel().Generate(rctx, input, opts...)
+		cctx, cancel := withModelCallTimeout(rctx)
+		out, err := m.activeModel().Generate(cctx, input, opts...)
+		timedOut := perCallTimedOut(ctx, cctx, err)
+		cancel()
 		if err == nil {
 			m.recordSuccess()
 			return out, nil
 		}
+		if timedOut {
+			err = fmt.Errorf("model call timed out after %s: %w", modelCallTimeout, err)
+		}
 		lastErr = err
 		if ctx.Err() != nil {
 			return nil, err
+		}
+		if isEmptyResponseError(err) {
+			emptyFailures++
+			if emptyFailures > emptyResponseMaxRetries {
+				return nil, err
+			}
 		}
 		class, textRetryAfter := ClassifyModelError(err)
 		headerRetryAfter := slot.take()
@@ -435,15 +503,28 @@ func (m *retryingChatModel) Stream(ctx context.Context, input []*schema.Message,
 	}
 	rctx, slot := withRetryAfterSlot(ctx)
 	var lastErr error
+	emptyFailures := 0
 	for attempt := 0; attempt <= m.cfg.MaxRetries; attempt++ {
+		// Streaming is disabled for agent runs (EnableStreaming: false);
+		// the per-call cap is enforced on Generate.
 		out, err := m.activeModel().Stream(rctx, input, opts...)
+		timedOut := false
 		if err == nil {
 			m.recordSuccess()
 			return out, nil
 		}
+		if timedOut {
+			err = fmt.Errorf("model call timed out after %s: %w", modelCallTimeout, err)
+		}
 		lastErr = err
 		if ctx.Err() != nil {
 			return nil, err
+		}
+		if isEmptyResponseError(err) {
+			emptyFailures++
+			if emptyFailures > emptyResponseMaxRetries {
+				return nil, err
+			}
 		}
 		class, textRetryAfter := ClassifyModelError(err)
 		headerRetryAfter := slot.take()

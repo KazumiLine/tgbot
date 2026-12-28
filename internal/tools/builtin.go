@@ -233,6 +233,9 @@ func hostSpecs() []Spec {
 				if timeout <= 0 {
 					timeout = 120 * time.Second
 				}
+				if timeout > bashToolExecTimeout {
+					timeout = bashToolExecTimeout
+				}
 				cctx, cancel := context.WithTimeout(ctx, timeout)
 				defer cancel()
 				c := exec.CommandContext(cctx, "bash", "-lc", cmd)

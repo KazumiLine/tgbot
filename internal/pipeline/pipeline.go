@@ -968,7 +968,12 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		isCanceled := (ctx.Err() == context.Canceled && parentCtx.Err() == nil) || errors.Is(err, context.Canceled)
 		isTimeout := errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)
 		if !cursorNotified && !isCanceled && isTimeout && !opts.suppressSend && msg.MsgID > 0 && !isUnattended(initiator) {
-			s.sendTimeoutFallback(ctx, acct, msg, progress)
+			s.sendTimeoutFallback(ctx, acct, msg, progress, runID)
+		}
+		// Other terminal failures (e.g. repeated empty choices or a
+		// provider error) must not leave an interactive chat silent.
+		if !cursorNotified && !isCanceled && !isTimeout && !opts.suppressSend && msg.MsgID > 0 && !isUnattended(initiator) {
+			s.sendFailureFallback(acct, msg, progress)
 		}
 		return "", err
 	}
@@ -1454,27 +1459,100 @@ func (s *Service) RequestApproval(ctx context.Context, accountID, kind, payload 
 	return id, nil
 }
 
-const timeoutFallbackNotice = "這題查太久逾時了，我先停下來；可以再補充一下桌號、場館名稱或具體線索讓我重查。"
+const timeoutFallbackNotice = "這題處理太久逾時了，我先停下來。你可以稍後再問一次，或把問題拆小一點、補充關鍵線索讓我重查。"
+
+const failureFallbackNotice = "這次處理失敗了，模型服務暫時沒有正常回應。請稍後再問我一次。"
+
+// partialFindingsFromJob collects the latest useful intermediate findings
+// (completed plan step results or assistant progress text) recorded for a
+// job, so a timeout notice can include what was already found.
+func (s *Service) partialFindingsFromJob(runID string) string {
+	if s.Jobs == nil || runID == "" {
+		return ""
+	}
+	_, steps, err := s.Jobs.GetJob(runID)
+	if err != nil {
+		return ""
+	}
+	var planResults []string
+	lastAssistant := ""
+	for _, st := range steps {
+		switch st.Kind {
+		case "plan_step_end":
+			if i := strings.Index(st.Summary, "\nresult:\n"); i >= 0 {
+				if r := strings.TrimSpace(st.Summary[i+len("\nresult:\n"):]); r != "" {
+					planResults = append(planResults, r)
+				}
+			}
+		case "assistant_text":
+			if t := strings.TrimSpace(st.Summary); t != "" {
+				lastAssistant = t
+			}
+		}
+	}
+	var out string
+	if len(planResults) > 0 {
+		if len(planResults) > 3 {
+			planResults = planResults[len(planResults)-3:]
+		}
+		out = strings.Join(planResults, "\n\n")
+	} else {
+		out = lastAssistant
+	}
+	out = strings.TrimSpace(out)
+	if r := []rune(out); len(r) > 1200 {
+		out = string(r[:1200]) + "…"
+	}
+	return out
+}
 
 // sendTimeoutFallback sends a short, polite notice when an interactive turn
 // hits the hard timeout before producing a final reply, so the chat is not
-// left completely silent. Uses a fresh context because turnCtx has expired.
-func (s *Service) sendTimeoutFallback(turnCtx context.Context, acct *Account, msg core.IncomingMessage, progress *progressForwarder) {
+// left completely silent. When intermediate findings were recorded they are
+// included. Uses a fresh context because turnCtx has expired.
+func (s *Service) sendTimeoutFallback(turnCtx context.Context, acct *Account, msg core.IncomingMessage, progress *progressForwarder, runID string) {
 	stopTypingBeforeDelivery(turnCtx)
+	notice := timeoutFallbackNotice
+	if found := s.partialFindingsFromJob(runID); found != "" {
+		notice = "這題處理太久逾時了，我先停下來。目前已經查到的部分：\n" + found + "\n\n要我接著查的話，再跟我說一聲就可以。"
+	}
 	fctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	var sentID int
 	if progress != nil && progress.hasMessage() {
-		sentID = progress.deliverFinal(fctx, timeoutFallbackNotice, false)
+		sentID = progress.deliverFinal(fctx, notice, false)
 	} else {
 		replyTo := 0
 		if msg.MsgID > 0 && (msg.ChatType != "private" || msg.ReplyToID > 0 || msg.Mentioned) {
 			replyTo = msg.MsgID
 		}
-		sentID = s.sendBubblesPaced(fctx, acct.ID, msg.ChatID, timeoutFallbackNotice, replyTo, false)
+		sentID = s.sendBubblesPaced(fctx, acct.ID, msg.ChatID, notice, replyTo, false)
 	}
 	if s.Memory != nil {
-		_ = s.Memory.Record(acct.ID, msg.ChatID, msg.ChatType, 0, acct.Name, "assistant", timeoutFallbackNotice, sentID)
+		_ = s.Memory.Record(acct.ID, msg.ChatID, msg.ChatType, 0, acct.Name, "assistant", notice, sentID)
+	}
+	if sentID != 0 {
+		s.noteTurnReplied(acct.ID, msg.ChatID)
+	}
+}
+
+// sendFailureFallback tells an interactive chat that a turn failed with a
+// non-timeout error, instead of staying silent.
+func (s *Service) sendFailureFallback(acct *Account, msg core.IncomingMessage, progress *progressForwarder) {
+	fctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	var sentID int
+	if progress != nil && progress.hasMessage() {
+		sentID = progress.deliverFinal(fctx, failureFallbackNotice, false)
+	} else {
+		replyTo := 0
+		if msg.MsgID > 0 && (msg.ChatType != "private" || msg.ReplyToID > 0 || msg.Mentioned) {
+			replyTo = msg.MsgID
+		}
+		sentID = s.sendBubblesPaced(fctx, acct.ID, msg.ChatID, failureFallbackNotice, replyTo, false)
+	}
+	if s.Memory != nil {
+		_ = s.Memory.Record(acct.ID, msg.ChatID, msg.ChatType, 0, acct.Name, "assistant", failureFallbackNotice, sentID)
 	}
 	if sentID != 0 {
 		s.noteTurnReplied(acct.ID, msg.ChatID)

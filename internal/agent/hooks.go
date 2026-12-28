@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/cloudwego/eino/adk"
+	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -130,6 +131,8 @@ type loopMiddleware struct {
 	modelName     string
 	maxIterations int
 	readOnlyMap   map[string]bool
+	knownTools    map[string]bool
+	toolsByName   map[string]tool.BaseTool
 
 	mu                   sync.Mutex
 	iteration            int
@@ -320,7 +323,7 @@ func (mw *loopMiddleware) AfterModelRewriteState(
 	mw.lastMessages = make([]*schema.Message, len(state.Messages))
 	copy(mw.lastMessages, state.Messages)
 	if last != nil && len(last.ToolCalls) > 0 {
-		mw.currentStep = newStepCoordinator(last.ToolCalls, mw.readOnlyMap)
+		mw.currentStep = newStepCoordinator(last.ToolCalls, mw.readOnlyMap, mw.knownTools)
 	} else {
 		mw.currentStep = nil
 	}

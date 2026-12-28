@@ -2,10 +2,12 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/components/tool"
@@ -13,9 +15,9 @@ import (
 )
 
 const (
-	defaultPlanMaxSteps          = 6
-	defaultPlanStepMaxIterations = 8
-	defaultPlanMaxReplans        = 3
+	defaultPlanMaxSteps          = 5
+	defaultPlanStepMaxIterations = 6
+	defaultPlanMaxReplans        = 2
 )
 
 func extractUserQuery(cfg *PlanExecConfig, history []*Message) string {
@@ -126,7 +128,7 @@ const planDecisionGuide = `
 你可以自己判斷這次要直接回覆，還是先提出計劃：
 1. 能直接處理的就直接做完並回覆：閒聊、簡單查詢、一兩次工具呼叫就能回答的問題。
 2. 對方要求修改程式碼、改伺服器檔案、寫入或修改資料庫（INSERT/UPDATE/DELETE/SQL）、或明確要交給 Cursor 的事，一律直接用 cursor_task 處理（照原本規則把對方原話交給 Cursor），不要呼叫 submit_plan，也不要先規劃或自己排查。
-3. 只有當這件事需要分好幾個步驟排查、交叉比對或多階段驗證時，才呼叫 submit_plan 提出 2 到 6 個步驟。判斷依據是這件事要不要分好幾步做，不是最後回覆的長短。
+3. 只有當這件事真的需要分好幾個步驟排查、交叉比對或多階段驗證時，才呼叫 submit_plan 提出 2 到 5 個步驟。判斷依據是這件事要不要分好幾步做，不是最後回覆的長短。單純的問題、閒聊、只需要查一兩次的事情，一律直接處理並回覆，不要規劃。
 4. 呼叫 submit_plan 時不要輸出計劃內容文字，也不要同時呼叫其他工具。
 5. 不需要計劃時，絕對不要呼叫 submit_plan。
 </plan-decision>`
@@ -567,10 +569,15 @@ func (r *Runner) runPlanExecute(ctx context.Context, accountID string, p Profile
 	replanCount := 0
 	maxTotalSteps := maxSteps + maxReplans
 	var lastStopReason string
+	planStarted := time.Now()
 
 	for len(remaining) > 0 && len(executed) < maxTotalSteps {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return partialOrErr(ctx, executed, totalToolCalls, totalUsage, lastStopReason, emitPlan)
+		}
+		if len(executed) > 0 && hasUsefulStepOutput(executed) && budgetBelowSynthesisReserve(ctx, planStarted) {
+			emitPlan("plan_budget_reserve", "skip remaining steps; synthesize from completed steps")
+			break
 		}
 		curStep := remaining[0]
 		remaining = remaining[1:]
@@ -599,14 +606,12 @@ func (r *Runner) runPlanExecute(ctx context.Context, accountID string, p Profile
 		stepHistory = append(stepHistory, UserMessage(sb.String()))
 
 		stepRes, serr := r.runSingleReAct(stepCtx, accountID, p, instruction, stepHistory, tools, stepMaxIter)
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
 
 		es := executedStep{Index: stepIdx, Step: curStep}
 		if serr != nil {
 			es.Err = serr.Error()
-		} else if stepRes != nil {
+		}
+		if stepRes != nil {
 			es.Result = strings.TrimSpace(stepRes.Text)
 			es.ToolCalls = stepRes.ToolCalls
 			es.StopReason = stepRes.StopReason
@@ -617,6 +622,16 @@ func (r *Runner) runPlanExecute(ctx context.Context, accountID string, p Profile
 			if stepRes.StopReason != "" {
 				lastStopReason = stepRes.StopReason
 			}
+		}
+		if ctx.Err() != nil {
+			// The deadline hit while this step ran. Keep whatever the step
+			// produced, plus all earlier completed steps, instead of
+			// discarding them.
+			if strings.TrimSpace(es.Result) != "" {
+				executed = append(executed, es)
+				emitPlan("plan_step_end", formatPlanStepEnd(es))
+			}
+			return partialOrErr(ctx, executed, totalToolCalls, totalUsage, lastStopReason, emitPlan)
 		}
 		executed = append(executed, es)
 		emitPlan("plan_step_end", formatPlanStepEnd(es))
@@ -640,6 +655,12 @@ func (r *Runner) runPlanExecute(ctx context.Context, accountID string, p Profile
 		}
 
 		// 3. Evaluate / Replan after step.
+		if hasUsefulStepOutput(executed) && budgetBelowSynthesisReserve(ctx, planStarted) {
+			// Not enough budget left for a replan plus the final answer:
+			// reserve the remaining time for final synthesis.
+			emitPlan("plan_budget_reserve", "skip replan; synthesize from completed steps")
+			break
+		}
 		replanUser := fmt.Sprintf("使用者原始要求：\n%s\n\n已完成步驟與結果：\n%s\n原定剩餘步驟：\n%s\n\n剩餘可重規劃次數：%d",
 			userQuery, formatExecutedSteps(executed), strings.Join(remaining, "\n- "), maxReplans-replanCount)
 		// Same [system, history, carried] prefix as the steps; the
@@ -650,7 +671,7 @@ func (r *Runner) runPlanExecute(ctx context.Context, accountID string, p Profile
 		addUsage(rpu)
 		if rperr != nil {
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return partialOrErr(ctx, executed, totalToolCalls, totalUsage, lastStopReason, emitPlan)
 			}
 			emitPlan("plan_replan_err", rperr.Error())
 			if stepProblem && len(remaining) == 0 {
@@ -669,7 +690,7 @@ func (r *Runner) runPlanExecute(ctx context.Context, accountID string, p Profile
 			raw2, _, u2, err2 := r.callPlanModel(ctx, accountID, planProfile, planModel, retryMsgs, replanOpts...)
 			addUsage(u2)
 			if err2 != nil && ctx.Err() != nil {
-				return nil, ctx.Err()
+				return partialOrErr(ctx, executed, totalToolCalls, totalUsage, lastStopReason, emitPlan)
 			}
 			if err2 == nil {
 				rpRaw = raw2
@@ -729,7 +750,16 @@ func (r *Runner) runPlanExecute(ctx context.Context, accountID string, p Profile
 			"\n請根據以上實際結果直接回覆對方，嚴格遵守系統指令的回覆風格（像群組真人聊天，一兩句講完結論，不列檔名、函式、PID、測試結果或長篇報告；若有步驟失敗或被阻擋，簡短說明卡在哪裡）。不要呼叫工具。\n</plan-results>"))
 
 	synthOpts := planToolOption(stepToolInfos)
-	finalText, synthOut, su, serr := r.callPlanModel(ctx, accountID, synthProfile, synthModel, synthMsgs, synthOpts...)
+	var finalText string
+	var synthOut *Message
+	var su Usage
+	var serr error
+	if ctx.Err() != nil && hasUsefulStepOutput(executed) {
+		// Deadline already expired: no model call can succeed, return the
+		// completed step outputs directly.
+		return partialOrErr(ctx, executed, totalToolCalls, totalUsage, lastStopReason, emitPlan)
+	}
+	finalText, synthOut, su, serr = r.callPlanModel(ctx, accountID, synthProfile, synthModel, synthMsgs, synthOpts...)
 	addUsage(su)
 	if serr == nil && strings.TrimSpace(finalText) == "" && ctx.Err() == nil {
 		// Tool calls instead of text (or an empty reply): retry once
@@ -745,7 +775,7 @@ func (r *Runner) runPlanExecute(ctx context.Context, accountID string, p Profile
 	}
 	if serr != nil || strings.TrimSpace(finalText) == "" {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return partialOrErr(ctx, executed, totalToolCalls, totalUsage, lastStopReason, emitPlan)
 		}
 		for i := len(executed) - 1; i >= 0; i-- {
 			if strings.TrimSpace(executed[i].Result) != "" {
@@ -900,3 +930,75 @@ func formatPlanReplan(count int, reason string, steps []string) string {
 	}
 	return b.String()
 }
+
+// planSynthesisReserve is the time kept before the job deadline for the
+// final synthesis, so completed step results are turned into an answer
+// instead of being lost when the hard limit hits during replanning.
+const planSynthesisReserve = 60 * time.Second
+
+// budgetBelowSynthesisReserve reports whether the job deadline is within
+// the synthesis reserve. Jobs whose whole budget is not comfortably larger
+// than the reserve (short test deadlines) are not affected.
+func budgetBelowSynthesisReserve(ctx context.Context, started time.Time) bool {
+	dl, ok := ctx.Deadline()
+	if !ok {
+		return false
+	}
+	if dl.Sub(started) <= planSynthesisReserve+30*time.Second {
+		return false
+	}
+	return time.Until(dl) <= planSynthesisReserve
+}
+
+func hasUsefulStepOutput(executed []executedStep) bool {
+	for _, es := range executed {
+		if strings.TrimSpace(es.Result) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// formatPartialPlanResults builds a user-facing reply from the completed
+// plan steps when the run ran out of time before final synthesis.
+func formatPartialPlanResults(executed []executedStep) string {
+	var useful []executedStep
+	for _, es := range executed {
+		if strings.TrimSpace(es.Result) != "" {
+			useful = append(useful, es)
+		}
+	}
+	if len(useful) == 0 {
+		return ""
+	}
+	if len(useful) == 1 {
+		return "時間到了，先把目前查到的結果給你：\n" + strings.TrimSpace(useful[0].Result)
+	}
+	var sb strings.Builder
+	sb.WriteString("時間到了，先把目前已完成步驟查到的結果整理給你：")
+	for _, es := range useful {
+		fmt.Fprintf(&sb, "\n\n%d. %s\n%s", es.Index, strings.TrimSpace(es.Step), strings.TrimSpace(es.Result))
+	}
+	return sb.String()
+}
+
+// partialOrErr returns the completed step outputs as a partial result when
+// the context ended and at least one step produced output; otherwise it
+// returns the context error.
+func partialOrErr(ctx context.Context, executed []executedStep, toolCalls int, usage Usage, stopReason string, emitPlan func(string, string)) (*Result, error) {
+	// Only a deadline preserves partial output; a user/admin cancel must
+	// stay canceled (and silent).
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if text := formatPartialPlanResults(executed); text != "" {
+			if emitPlan != nil {
+				emitPlan("plan_partial_result", fmt.Sprintf("steps_executed=%d err=%v", len(executed), ctx.Err()))
+			}
+			if stopReason == "" {
+				stopReason = "time_budget"
+			}
+			return &Result{Text: text, ToolCalls: toolCalls, Usage: usage, StopReason: stopReason}, nil
+		}
+	}
+	return nil, ctx.Err()
+}
+

@@ -702,7 +702,9 @@ func executeInner(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, 
 			return "", fmt.Errorf("重複呼叫已封鎖：%s 以相同參數已得到相同結果兩次，請用現有資料作答，不要再呼叫此工具", spec.Name)
 		}
 	}
-	out, err := spec.Run(ctx, d, tc, args)
+	out, err := runWithToolTimeout(ctx, spec.Name, func(tctx context.Context) (string, error) {
+		return spec.Run(tctx, d, tc, args)
+	})
 	warn := ""
 	if spec.Name != "call_tool" {
 		warn = d.recordToolCallOutcome(rs, spec.Name, callKey, out, err)
@@ -834,7 +836,7 @@ var coreToolNames = []string{
 // timeouts) when the selector dropped them. They are only added when
 // visible, so non-full-access runs are unchanged.
 var fullAccessCoreToolNames = []string{
-	"bash", "cursor_task", "code_lookup",
+	"bash", "cursor_task", "code_lookup", "file_read", "view_image",
 	"browser_navigate", "browser_read", "browser_click", "browser_type", "browser_screenshot",
 }
 

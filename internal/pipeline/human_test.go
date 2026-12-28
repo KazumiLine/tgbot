@@ -71,7 +71,12 @@ func TestAgentRunErrorLoggedNotSentToChat(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error")
 	}
-	if len(eb.texts) != 0 {
+	// Provider error details stay out of the chat; the chat only gets a
+	// brief generic failure notice so it is not left silent.
+	if len(eb.texts) != 1 || eb.texts[0] != failureFallbackNotice {
+		t.Fatalf("expected only the generic failure notice, got %v", eb.texts)
+	}
+	if strings.Contains(eb.texts[0], "402") || strings.Contains(eb.texts[0], "balance") {
 		t.Fatalf("error leaked to chat: %v", eb.texts)
 	}
 	var acctID string
@@ -86,6 +91,7 @@ func TestAgentRunErrorLoggedNotSentToChat(t *testing.T) {
 	}
 
 	// Unattended routine failure: also only logged.
+	eb.texts = nil
 	r, _ := env.sched.Create("a1", "job", "routine", "do", 7, 60)
 	if err := env.svc.RunRoutine(context.Background(), *r); err == nil {
 		t.Fatal("expected routine error")
