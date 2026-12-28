@@ -930,8 +930,16 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		// A cursor_task that was running when the run died (timeout,
 		// kill) must not vanish silently: tell the chat what Cursor
 		// produced, or that it failed.
+		cursorNotified := false
 		if co, ok := deps.TakeCursorOutcome(runID); ok && !opts.suppressSend && msg.MsgID > 0 {
 			s.sendCursorOutcomeAfterFailure(ctx, acct, msg, co, progress)
+			cursorNotified = true
+		}
+		// Never leave an interactive chat completely silent on a hard timeout.
+		isCanceled := (ctx.Err() == context.Canceled && parentCtx.Err() == nil) || errors.Is(err, context.Canceled)
+		isTimeout := errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)
+		if !cursorNotified && !isCanceled && isTimeout && !opts.suppressSend && msg.MsgID > 0 && !isUnattended(initiator) {
+			s.sendTimeoutFallback(ctx, acct, msg, progress)
 		}
 		return "", err
 	}
@@ -1415,4 +1423,31 @@ func (s *Service) RequestApproval(ctx context.Context, accountID, kind, payload 
 	s.SetApprovalMeta(id, accountID, chatID, "")
 	_ = s.NotifyOperator(ctx, accountID, confirmationCard(kind, id, payload))
 	return id, nil
+}
+
+const timeoutFallbackNotice = "這題查太久逾時了，我先停下來；可以再補充一下桌號、場館名稱或具體線索讓我重查。"
+
+// sendTimeoutFallback sends a short, polite notice when an interactive turn
+// hits the hard timeout before producing a final reply, so the chat is not
+// left completely silent. Uses a fresh context because turnCtx has expired.
+func (s *Service) sendTimeoutFallback(turnCtx context.Context, acct *Account, msg core.IncomingMessage, progress *progressForwarder) {
+	stopTypingBeforeDelivery(turnCtx)
+	fctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	var sentID int
+	if progress != nil && progress.hasMessage() {
+		sentID = progress.deliverFinal(fctx, timeoutFallbackNotice, false)
+	} else {
+		replyTo := 0
+		if msg.MsgID > 0 && (msg.ChatType != "private" || msg.ReplyToID > 0 || msg.Mentioned) {
+			replyTo = msg.MsgID
+		}
+		sentID = s.sendBubblesPaced(fctx, acct.ID, msg.ChatID, timeoutFallbackNotice, replyTo, false)
+	}
+	if s.Memory != nil {
+		_ = s.Memory.Record(acct.ID, msg.ChatID, msg.ChatType, 0, acct.Name, "assistant", timeoutFallbackNotice, sentID)
+	}
+	if sentID != 0 {
+		s.noteTurnReplied(acct.ID, msg.ChatID)
+	}
 }

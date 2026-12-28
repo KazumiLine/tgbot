@@ -44,6 +44,12 @@ type RunHooks struct {
 	// OnModelStart / OnModelEnd report each ReAct loop model invocation for live job tracking.
 	OnModelStart func(ctx context.Context, iter int, msgCount int)
 	OnModelEnd   func(ctx context.Context, iter int, durationMS int64, text string, toolCalls []string, promptTokens, completionTokens int)
+	// WrapUpReserve, if positive, triggers a graceful tool-less wrap-up
+	// ("time_budget") when ctx.Deadline() has <= WrapUpReserve remaining
+	// (for iter > 1). When zero, a default 90s reserve applies once the
+	// run has been active for at least 60s so short test timeouts are
+	// unaffected.
+	WrapUpReserve time.Duration
 	// PlanExec enables optional plan-execute-replan orchestration around
 	// per-step ReAct loops. When nil or !Enabled, Runner.Run runs a
 	// single ReAct loop.
@@ -134,7 +140,13 @@ type loopMiddleware struct {
 	summaryCache         tier2SummaryCache
 	currentStep          *stepCoordinator
 	modelStartAt         time.Time
+	runStartAt           time.Time
 }
+
+const (
+	defaultWrapUpReserve    = 90 * time.Second
+	defaultWrapUpMinElapsed = 60 * time.Second
+)
 
 func (mw *loopMiddleware) snapshot() (msgs []*schema.Message, stopReason string) {
 	mw.mu.Lock()
@@ -173,7 +185,12 @@ func (mw *loopMiddleware) BeforeModelRewriteState(
 	mw.mu.Lock()
 	mw.iteration++
 	iter := mw.iteration
-	mw.modelStartAt = time.Now()
+	now := time.Now()
+	mw.modelStartAt = now
+	if mw.runStartAt.IsZero() {
+		mw.runStartAt = now
+	}
+	runStartAt := mw.runStartAt
 	lastReportedPrompt := mw.lastPromptTokens
 	lastReportedCount := mw.lastMsgCountAtReport
 	mw.mu.Unlock()
@@ -241,14 +258,27 @@ func (mw *loopMiddleware) BeforeModelRewriteState(
 			wrapReason = r
 		}
 	}
+	if wrapReason == "" && iter > 1 && len(state.ToolInfos) > 0 {
+		if dl, ok := ctx.Deadline(); ok {
+			remaining := time.Until(dl)
+			if hooks != nil && hooks.WrapUpReserve > 0 {
+				if remaining <= hooks.WrapUpReserve {
+					wrapReason = "time_budget"
+				}
+			} else if !runStartAt.IsZero() && time.Since(runStartAt) >= defaultWrapUpMinElapsed && remaining <= defaultWrapUpReserve {
+				wrapReason = "time_budget"
+			}
+		}
+	}
 	if wrapReason == "" && mw.maxIterations > 1 && iter >= mw.maxIterations && len(state.ToolInfos) > 0 {
 		wrapReason = "step_limit"
 	}
 	if wrapReason != "" {
 		state.ToolInfos = nil
 		reminder := fmt.Sprintf("<system-reminder>Stop calling tools (reason: %s). "+
-			"Do NOT request any more tool calls. Summarize your findings and answer the user directly "+
-			"using all the information you have gathered so far.</system-reminder>", wrapReason)
+			"Do NOT request any more tool calls. Summarize what you have already found and answer the user directly. "+
+			"If a venue, table, operator, or entity name could not be matched in the database or logs, "+
+			"clearly state what you checked and ask the user to clarify which venue/table/target they mean.</system-reminder>", wrapReason)
 		if wrapReason == "browser_retry_limit" || wrapReason == "same_tool_failures" {
 			reminder = fmt.Sprintf("<system-reminder>Stop calling tools (reason: %s). "+
 				"Do NOT request any more tool calls. The same browser step / CAPTCHA or the same tool kept failing or "+

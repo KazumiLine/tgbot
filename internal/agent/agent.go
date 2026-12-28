@@ -291,8 +291,9 @@ func (a *chatAgent) Run(ctx context.Context, accountID string, history []*Messag
 				}
 				trace = append(trace, schema.UserMessage(
 					"<system-reminder>You have reached the maximum tool-call iterations for this turn. "+
-						"Do NOT call any tools. Summarize your findings and answer the user directly "+
-						"with all the information you have gathered so far.</system-reminder>"))
+						"Do NOT call any tools. Summarize what you have already found and answer the user directly. "+
+						"If a venue, table, operator, or entity name could not be matched in the DB or logs, "+
+						"tell the user what you searched and ask them to clarify which target they mean.</system-reminder>"))
 				r.emit(accountID, "graceful_wrapup", "reason=step_limit fallback=final_generate")
 				out, ferr := a.baseModel.Generate(ctx, trace)
 				if ferr == nil && out != nil {
@@ -357,7 +358,7 @@ func unknownToolHandler(_ context.Context, name, _ string) (string, error) {
 }
 
 // DefaultMaxIterations is the generous default step ceiling for agent runs.
-const DefaultMaxIterations = 40
+const DefaultMaxIterations = 20
 
 // NewAgent builds a ChatModelAgent (ReAct) with the given tools.
 // maxIterations bounds the loop (budget/loop guard); ctx timeout bounds time.

@@ -160,7 +160,7 @@ func operatorMsg(text string) core.IncomingMessage {
 
 func TestInstructionLayersAndSkillCatalog(t *testing.T) {
 	env := newTestEnv(t)
-	_ = env.st.SetSetting("global_instructions", strings.Repeat("全", 3500))
+	_ = env.st.SetSetting("global_instructions", strings.Repeat("全", GlobalInstructionLimit+500))
 	acct, _ := env.svc.LoadAccount("a1")
 	acct.Persona = strings.Repeat("人", 4500)
 	_, _ = env.st.DB().Exec(`INSERT INTO skills(id,account_id,name,summary,content,enabled,created_at)
@@ -182,7 +182,7 @@ func TestInstructionLayersAndSkillCatalog(t *testing.T) {
 	if strings.Contains(inst, "記憶內容不該進指令") {
 		t.Fatal("memory leaked into instruction")
 	}
-	if strings.Contains(inst, strings.Repeat("全", 3001)) ||
+	if strings.Contains(inst, strings.Repeat("全", GlobalInstructionLimit+1)) ||
 		strings.Contains(inst, strings.Repeat("人", 4001)) ||
 		strings.Contains(inst, strings.Repeat("聊", 2001)) {
 		t.Fatal("layer limits not enforced")

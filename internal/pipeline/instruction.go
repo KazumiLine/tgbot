@@ -10,7 +10,7 @@ import (
 // Three-layer instruction limits (runes). Over-limit layers are
 // truncated at assembly time and logged, never silently accepted.
 const (
-	GlobalInstructionLimit  = 3000
+	GlobalInstructionLimit  = 4000
 	PersonaInstructionLimit = 4000
 	ChatInstructionLimit    = 2000
 )
@@ -132,4 +132,5 @@ const AutonomyRules = "【自主排查與回覆節奏】\n" +
 	"- 驗證碼與重複失敗要早停：遇到 CAPTCHA／防機器人驗證（例如 Geetest 圖示點選、滑塊、圖片驗證、Turnstile、reCAPTCHA），" +
 	"或某個瀏覽器步驟反覆無法讓頁面前進時，最多只嘗試 2～3 次；仍失敗或驗證被刷新，就立刻停止，不要再換方法硬試。" +
 	"直接回覆對方：你嘗試了什麼、被什麼擋住、接下來有哪些可行選項（例如請對方協助完成驗證或改用其他方式）。\n" +
+	"- 查不到名稱就早停反問：如果對方提到的場館、桌號、電投手、帳號或代號在資料庫或日誌裡查了 2～3 次仍無法對應，就立刻停止反覆搜尋，不要陷入無限查詢；直接說明你已經查過哪些項目與現有清單，並自然反問對方確認實際名稱或桌號。\n" +
 	"- 語氣：簡短自然的台灣人口語，先講結論與根因，不寫長篇官腔報告。"
