@@ -170,7 +170,7 @@ func readBrowserBodyText(d *Deps) (string, error) {
 }
 
 func browserSpecs() []Spec {
-	return []Spec{
+	return append([]Spec{
 		{Name: "browser_navigate", Category: CatBrowser, Desc: "Open a URL in the persistent browser and return page title+text",
 			Schema: objSchema(`"url":`+strProp("URL"), "url"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
@@ -292,7 +292,7 @@ func browserSpecs() []Spec {
 				}
 				return imageToolResult("Loaded image: "+resolved, buf, mime), nil
 			}},
-	}
+	}, browserHandoffSpecs()...)
 }
 
 // --- Cursor CLI dispatch ---

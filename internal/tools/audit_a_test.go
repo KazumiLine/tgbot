@@ -357,7 +357,7 @@ func TestSkillReadAndSearchAndNarrowing(t *testing.T) {
 		t.Fatalf("search_tools = %q %v", out, err)
 	}
 	// Selector injection overrides keyword matching.
-	d2 := &Deps{Store: st, ToolThreshold: 11,
+	d2 := &Deps{Store: st, ToolThreshold: 12,
 		ToolSelector: func(query string, catalog []Spec) []string { return []string{"cursor_task"} }}
 	names = toolNames(t, d2, operatorTC, "anything")
 	if !names["cursor_task"] || names["bash"] {
