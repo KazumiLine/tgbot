@@ -23,6 +23,9 @@ type activeJob struct {
 	cancel context.CancelFunc
 	job    store.AgentJob
 	seq    int
+	// cancelRequested is set by the first CancelJob call so repeated
+	// clicks do not append duplicate "手動中止" steps.
+	cancelRequested bool
 }
 
 // Hub coordinates job persistence, active cancellation, and SSE broadcast.
@@ -162,6 +165,11 @@ func (h *Hub) SetStatus(jobID, status, note string) {
 	var updated *store.AgentJob
 	h.mu.Lock()
 	if aj, ok := h.active[jobID]; ok {
+		if aj.cancelRequested {
+			// A cancel is pending: keep showing "canceling".
+			h.mu.Unlock()
+			return
+		}
 		if aj.job.Status == status {
 			h.mu.Unlock()
 			return
@@ -232,14 +240,36 @@ func (h *Hub) CancelJob(jobID string) bool {
 	h.mu.Lock()
 	aj, ok := h.active[jobID]
 	var cancel context.CancelFunc
+	var updated *store.AgentJob
+	repeat := false
 	if ok {
 		cancel = aj.cancel
+		if aj.cancelRequested {
+			repeat = true
+		} else {
+			aj.cancelRequested = true
+			// Surface "canceling" right away so the admin UI shows the
+			// request was accepted while the run unwinds.
+			aj.job.Status = "canceling"
+			aj.job.UpdatedAt = store.Now()
+			cp := aj.job
+			updated = &cp
+		}
 	}
 	h.mu.Unlock()
 	if !ok || cancel == nil {
 		return false
 	}
+	if repeat {
+		return true
+	}
+	if updated != nil && h.store != nil {
+		_ = h.store.UpdateAgentJob(*updated)
+	}
 	h.RecordStep(jobID, 0, "status", "", "管理員從後台手動中止任務", 0, true)
+	if updated != nil {
+		h.broadcast(Event{Type: "job_updated", Job: updated})
+	}
 	cancel()
 	return true
 }

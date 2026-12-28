@@ -236,6 +236,7 @@ func hostSpecs() []Spec {
 				cctx, cancel := context.WithTimeout(ctx, timeout)
 				defer cancel()
 				c := exec.CommandContext(cctx, "bash", "-lc", cmd)
+				killProcessGroupOnCancel(c)
 				if d.Workspace != "" {
 					c.Dir = d.Workspace
 				}

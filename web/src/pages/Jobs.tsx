@@ -9,6 +9,7 @@ const STATUS_LABELS: Record<string, string> = {
   waiting_input: '等待輸入',
   done: '已完成',
   failed: '失敗',
+  canceling: '中止中',
   canceled: '已中止',
 };
 
@@ -60,6 +61,8 @@ function statusBadgeTone(status: string): 'ok' | 'warn' | 'err' | 'muted' | 'inf
       return 'ok';
     case 'failed':
       return 'err';
+    case 'canceling':
+      return 'warn';
     case 'canceled':
       return 'muted';
     default:
@@ -68,7 +71,7 @@ function statusBadgeTone(status: string): 'ok' | 'warn' | 'err' | 'muted' | 'inf
 }
 
 function isLiveStatus(status: string): boolean {
-  return status === 'running' || status === 'waiting_input';
+  return status === 'running' || status === 'waiting_input' || status === 'canceling';
 }
 
 function formatDuration(startedAt: string, finishedAt: string, nowMs: number): string {
@@ -113,7 +116,9 @@ export default function JobsPage() {
   const [steps, setSteps] = useState<AgentJobStep[]>([]);
   const [stepsLoading, setStepsLoading] = useState(false);
   const [sseState, setSseState] = useState<'connecting' | 'live' | 'reconnecting'>('connecting');
-  const [cancelingId, setCancelingId] = useState<string | null>(null);
+  // Jobs the operator asked to cancel; kept until the job leaves a live status
+  // (job_finished), so the button stays disabled and shows「中止中…」.
+  const [cancelRequested, setCancelRequested] = useState<Record<string, boolean>>({});
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const selectedIdRef = useRef<string | null>(null);
@@ -229,16 +234,22 @@ export default function JobsPage() {
   }, []);
 
   const cancelJob = async (id: string) => {
-    setCancelingId(id);
+    setCancelRequested((prev) => ({ ...prev, [id]: true }));
     setError('');
     try {
       await api.post(`/api/jobs/${encodeURIComponent(id)}/cancel`);
     } catch (e) {
       setError(errMsg(e));
-    } finally {
-      setCancelingId(null);
+      setCancelRequested((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
     }
   };
+
+  const isCanceling = (j: AgentJob) =>
+    isLiveStatus(j.status) && (j.status === 'canceling' || Boolean(cancelRequested[j.id]));
 
   const sortedJobs = useMemo(() => {
     const filtered = statusFilter ? jobs.filter((j) => j.status === statusFilter) : jobs;
@@ -328,10 +339,10 @@ export default function JobsPage() {
                     <div className="job-item-actions" onClick={(e) => e.stopPropagation()}>
                       <button
                         className="btn btn-sm btn-danger"
-                        disabled={cancelingId === j.id}
+                        disabled={isCanceling(j)}
                         onClick={() => void cancelJob(j.id)}
                       >
-                        {cancelingId === j.id ? '中止中…' : '中止任務'}
+                        {isCanceling(j) ? '中止中…' : '中止任務'}
                       </button>
                     </div>
                   )}
@@ -364,10 +375,10 @@ export default function JobsPage() {
                       {isLiveStatus(selectedJob.status) && (
                         <button
                           className="btn btn-sm btn-danger"
-                          disabled={cancelingId === selectedJob.id}
+                          disabled={isCanceling(selectedJob)}
                           onClick={() => void cancelJob(selectedJob.id)}
                         >
-                          {cancelingId === selectedJob.id ? '中止中…' : '中止任務'}
+                          {isCanceling(selectedJob) ? '中止中…' : '中止任務'}
                         </button>
                       )}
                     </div>

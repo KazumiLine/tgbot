@@ -318,6 +318,7 @@ func Catalog() []Spec {
 	var all []Spec
 	all = append(all, telegramSpecs()...)
 	all = append(all, hostSpecs()...)
+	all = append(all, codeLookupSpecs()...)
 	all = append(all, browserSpecs()...)
 	all = append(all, cursorSpecs()...)
 	all = append(all, webSpecs()...)
@@ -833,7 +834,7 @@ var coreToolNames = []string{
 // timeouts) when the selector dropped them. They are only added when
 // visible, so non-full-access runs are unchanged.
 var fullAccessCoreToolNames = []string{
-	"bash", "cursor_task",
+	"bash", "cursor_task", "code_lookup",
 	"browser_navigate", "browser_read", "browser_click", "browser_type", "browser_screenshot",
 }
 

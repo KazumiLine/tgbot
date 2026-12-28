@@ -13,7 +13,7 @@ type AgentJob struct {
 	ChatTitle      string `json:"chat_title"`
 	TriggerSource  string `json:"trigger_source"`
 	UserPrompt     string `json:"user_prompt"`
-	Status         string `json:"status"` // running | waiting_input | done | failed | canceled
+	Status         string `json:"status"` // running | waiting_input | canceling | done | failed | canceled
 	IterationCount int    `json:"iteration_count"`
 	ToolCallCount  int    `json:"tool_call_count"`
 	FinalReply     string `json:"final_reply"`
@@ -169,7 +169,7 @@ func (s *Store) FailStaleRunningJobs(reason string) (int64, error) {
 	res, err := s.db.Exec(`UPDATE agent_jobs
 		SET status='failed', error_text=CASE WHEN error_text='' THEN ? ELSE error_text END,
 			updated_at=?, finished_at=?
-		WHERE status IN ('running','waiting_input')`, reason, now, now)
+		WHERE status IN ('running','waiting_input','canceling')`, reason, now, now)
 	if err != nil {
 		return 0, err
 	}
