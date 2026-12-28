@@ -58,6 +58,9 @@ type RemoteFrame struct {
 	URL    string `json:"url,omitempty"`
 	Title  string `json:"title,omitempty"`
 	Mode   string `json:"mode,omitempty"`
+	// Gen increases whenever the viewer switches mobile/desktop mode. Frames
+	// captured before a switch carry the old Gen so the Mini App can drop them.
+	Gen int `json:"gen"`
 }
 
 // RemoteModeSpec is a clamped device-emulation request.
@@ -125,6 +128,11 @@ type RemoteBrowser struct {
 	lastMetaAt   time.Time
 
 	opMu sync.Mutex // serializes emulation changes / screencast restarts
+
+	frameMu   sync.Mutex // orders frame delivery so stale frames never follow fresh ones
+	gen       int
+	switching bool
+	switchAt  time.Time
 }
 
 // NewRemoteBrowser creates a controller bound to the same UserDataDir as browser_* tools.
@@ -219,14 +227,14 @@ func (r *RemoteBrowser) StartSession(ctx context.Context, onFrame func(RemoteFra
 
 	// Send an immediate screenshot so static pages render right away.
 	if initData, err := r.captureJPEG(bctx); err == nil && len(initData) > 0 && onFrame != nil {
-		onFrame(RemoteFrame{
+		r.deliverFrame(RemoteFrame{
 			Data:   base64.StdEncoding.EncodeToString(initData),
 			Width:  state.Width,
 			Height: state.Height,
 			URL:    state.URL,
 			Title:  state.Title,
 			Mode:   state.Mode,
-		})
+		}, -1)
 	}
 
 	// Child context derived from bctx cancels only our CDP event subscription,
@@ -276,6 +284,13 @@ func (r *RemoteBrowser) StartSession(ctx context.Context, onFrame func(RemoteFra
 			if evErr != nil {
 				return
 			}
+			// Generation of the screencast this event belongs to. Events that
+			// were already queued when SetMode restarted the screencast still
+			// carry the previous generation and are dropped on delivery.
+			frameTS := 0.0
+			if ev.Metadata != nil {
+				frameTS = float64(ev.Metadata.Timestamp)
+			}
 			sid := ev.SessionID
 			go func() {
 				ackCtx, ackCancel := context.WithTimeout(bctx, 5*time.Second)
@@ -319,20 +334,16 @@ func (r *RemoteBrowser) StartSession(ctx context.Context, onFrame func(RemoteFra
 
 			u, t := r.cachedMeta(bctx)
 			r.mu.Lock()
-			cb := r.onFrame
 			mode := r.mode
 			r.mu.Unlock()
-			if cb == nil {
-				continue
-			}
-			cb(RemoteFrame{
+			r.deliverFrame(RemoteFrame{
 				Data:   base64.StdEncoding.EncodeToString(data),
 				Width:  w,
 				Height: h,
 				URL:    u,
 				Title:  t,
 				Mode:   mode,
-			})
+			}, frameTS)
 		}
 	}()
 
@@ -374,13 +385,35 @@ func (r *RemoteBrowser) SetMode(ctx context.Context, mode string, width, height 
 	ectx, cancel := context.WithTimeout(bctx, 10*time.Second)
 	mobile := spec.Mode == RemoteModeMobile
 	ua, platform := desktopChromeUA, "Win32"
+	meta := &emulation.UserAgentMetadata{
+		Brands: []*emulation.UserAgentBrandVersion{
+			{Brand: "Google Chrome", Version: "131"},
+			{Brand: "Chromium", Version: "131"},
+			{Brand: "Not_A Brand", Version: "24"},
+		},
+		Platform: "Windows", PlatformVersion: "10.0.0", Architecture: "x86", Bitness: "64", Mobile: false,
+	}
 	if mobile {
 		ua, platform = mobileSafariUA, "iPhone"
+		meta = &emulation.UserAgentMetadata{
+			Brands:   []*emulation.UserAgentBrandVersion{{Brand: "Safari", Version: "18"}},
+			Platform: "iOS", PlatformVersion: "18.2.0", Mobile: true, Model: "iPhone",
+		}
 	}
 	tp := int64(1)
 	if mobile {
 		tp = 5
 	}
+	r.mu.Lock()
+	r.gen++
+	r.switching = true
+	r.switchAt = time.Now()
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		r.switching = false
+		r.mu.Unlock()
+	}()
 	for _, call := range []func(context.Context) error{
 		func(ctx context.Context) error {
 			_, err := chromedp.Call(ctx, emulation.SetDeviceMetricsOverride, emulation.SetDeviceMetricsOverrideParams{
@@ -389,7 +422,7 @@ func (r *RemoteBrowser) SetMode(ctx context.Context, mode string, width, height 
 			return err
 		},
 		func(ctx context.Context) error {
-			_, err := chromedp.Call(ctx, emulation.SetUserAgentOverride, emulation.SetUserAgentOverrideParams{UserAgent: ua, Platform: platform})
+			_, err := chromedp.Call(ctx, emulation.SetUserAgentOverride, emulation.SetUserAgentOverrideParams{UserAgent: ua, Platform: platform, UserAgentMetadata: meta})
 			return err
 		},
 		func(ctx context.Context) error {
@@ -416,8 +449,21 @@ func (r *RemoteBrowser) SetMode(ctx context.Context, mode string, width, height 
 
 	if reload {
 		rctx, rcancel := context.WithTimeout(bctx, 20*time.Second)
-		_ = chromedp.Do(rctx, chromedp.Reload())
+		ignoreCache := true
+		_, _ = chromedp.Call(rctx, page.Reload, page.ReloadParams{IgnoreCache: &ignoreCache})
+		// Wait for the new document to load and settle (bounded), so the fresh
+		// snapshot and input scan reflect the switched layout.
+		time.Sleep(150 * time.Millisecond)
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			rs, err := chromedp.Run(rctx, chromedp.Evaluate[string](`document.readyState`))
+			if err != nil || rs == "complete" {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
 		rcancel()
+		time.Sleep(250 * time.Millisecond)
 	}
 
 	// Read back the real layout viewport (mobile pages without a viewport meta
@@ -464,7 +510,36 @@ func (r *RemoteBrowser) pushSnapshot(bctx context.Context) {
 	}
 	u, t := r.cachedMeta(bctx)
 	w, h := r.viewportSize()
-	cb(RemoteFrame{Data: base64.StdEncoding.EncodeToString(data), Width: w, Height: h, URL: u, Title: t, Mode: mode})
+	r.deliverFrame(RemoteFrame{Data: base64.StdEncoding.EncodeToString(data), Width: w, Height: h, URL: u, Title: t, Mode: mode}, -1)
+}
+
+// deliverFrame sends a frame to the active viewer. frameTS is the screencast
+// frame swap timestamp (seconds since epoch, 0 if unknown, -1 for snapshots
+// taken on demand). Screencast frames painted before the latest mode switch,
+// or arriving while a switch is still in progress, are dropped so an old
+// mobile/desktop layout never overwrites the fresh post-switch snapshot.
+func (r *RemoteBrowser) deliverFrame(f RemoteFrame, frameTS float64) {
+	r.frameMu.Lock()
+	defer r.frameMu.Unlock()
+	r.mu.Lock()
+	cb := r.onFrame
+	gen := r.gen
+	switching := r.switching
+	switchAt := r.switchAt
+	r.mu.Unlock()
+	if cb == nil {
+		return
+	}
+	if frameTS >= 0 {
+		if switching {
+			return
+		}
+		if frameTS > 0 && !switchAt.IsZero() && frameTS < float64(switchAt.UnixNano())/1e9 {
+			return
+		}
+	}
+	f.Gen = gen
+	cb(f)
 }
 
 // restoreDesktop clears viewer device emulation after disconnect, without reloading.

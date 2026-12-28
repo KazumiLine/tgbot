@@ -221,6 +221,7 @@ type browserWSCommand struct {
 	Height     int     `json:"height"`
 	DPR        float64 `json:"dpr"`
 	Reload     bool    `json:"reload"`
+	Value      *string `json:"value"`
 }
 
 func (s *Server) miniappBrowserWS(w http.ResponseWriter, r *http.Request) {
@@ -255,6 +256,8 @@ func (s *Server) miniappBrowserWS(w http.ResponseWriter, r *http.Request) {
 	sessCtx, sessCancel := context.WithCancel(r.Context())
 	defer sessCancel()
 
+	inputs := newInputsPusher(sessCtx, s.RemoteBrowser, sendJSON)
+
 	conn.SetReadLimit(64 << 10)
 	_ = conn.SetReadDeadline(time.Now().Add(75 * time.Second))
 	conn.SetPongHandler(func(string) error {
@@ -273,15 +276,21 @@ func (s *Server) miniappBrowserWS(w http.ResponseWriter, r *http.Request) {
 			"mode":            frame.Mode,
 			"viewport_width":  frame.Width,
 			"viewport_height": frame.Height,
+			"gen":             frame.Gen,
 		}); err != nil {
 			sessCancel()
+			return
 		}
+		// Piggyback an input-field scan on frame updates (throttled, and only
+		// sent when the field list actually changed).
+		inputs.schedule(false)
 	})
 	if err != nil {
 		_ = sendJSON(map[string]any{"type": "error", "error": "啟動瀏覽器串流失敗: " + err.Error()})
 		return
 	}
 	_ = sendJSON(browserStateMsg("state", state))
+	inputs.schedule(true)
 
 	// Keepalive pings for mobile networks and reverse proxies.
 	go func() {
@@ -315,11 +324,11 @@ func (s *Server) miniappBrowserWS(w http.ResponseWriter, r *http.Request) {
 			_ = sendJSON(map[string]any{"type": "error", "error": "invalid command JSON"})
 			continue
 		}
-		s.handleBrowserWSCommand(sessCtx, cmd, sendJSON)
+		s.handleBrowserWSCommand(sessCtx, cmd, sendJSON, inputs)
 	}
 }
 
-func (s *Server) handleBrowserWSCommand(ctx context.Context, cmd browserWSCommand, sendJSON func(any) error) {
+func (s *Server) handleBrowserWSCommand(ctx context.Context, cmd browserWSCommand, sendJSON func(any) error, inputs *inputsPusher) {
 	switch strings.ToLower(strings.TrimSpace(cmd.Type)) {
 	case "ping":
 		_ = sendJSON(map[string]any{"type": "pong"})
@@ -329,6 +338,7 @@ func (s *Server) handleBrowserWSCommand(ctx context.Context, cmd browserWSComman
 			return
 		}
 		s.sendInputState(ctx, sendJSON)
+		inputs.later(150*time.Millisecond, true)
 	case "input_state":
 		// Client asks for the current focus state (e.g. after Tab / Enter).
 		s.sendInputState(ctx, sendJSON)
@@ -336,6 +346,7 @@ func (s *Server) handleBrowserWSCommand(ctx context.Context, cmd browserWSComman
 		if err := s.RemoteBrowser.Scroll(ctx, cmd.X, cmd.Y, cmd.DeltaX, cmd.DeltaY); err != nil {
 			_ = sendJSON(map[string]any{"type": "error", "error": err.Error()})
 		}
+		inputs.later(250*time.Millisecond, false)
 	case "type":
 		if err := s.RemoteBrowser.TypeText(ctx, cmd.Text); err != nil {
 			_ = sendJSON(map[string]any{"type": "error", "error": err.Error()})
@@ -357,6 +368,7 @@ func (s *Server) handleBrowserWSCommand(ctx context.Context, cmd browserWSComman
 			return
 		}
 		_ = sendJSON(browserStateMsg("state", st))
+		inputs.later(300*time.Millisecond, true)
 	case "back":
 		st, err := s.RemoteBrowser.Back(ctx)
 		if err != nil {
@@ -364,6 +376,7 @@ func (s *Server) handleBrowserWSCommand(ctx context.Context, cmd browserWSComman
 			return
 		}
 		_ = sendJSON(browserStateMsg("state", st))
+		inputs.later(300*time.Millisecond, true)
 	case "forward":
 		st, err := s.RemoteBrowser.Forward(ctx)
 		if err != nil {
@@ -371,6 +384,7 @@ func (s *Server) handleBrowserWSCommand(ctx context.Context, cmd browserWSComman
 			return
 		}
 		_ = sendJSON(browserStateMsg("state", st))
+		inputs.later(300*time.Millisecond, true)
 	case "reload":
 		st, err := s.RemoteBrowser.Reload(ctx)
 		if err != nil {
@@ -378,6 +392,7 @@ func (s *Server) handleBrowserWSCommand(ctx context.Context, cmd browserWSComman
 			return
 		}
 		_ = sendJSON(browserStateMsg("state", st))
+		inputs.later(300*time.Millisecond, true)
 	case "set_mode", "set_viewport":
 		st, err := s.RemoteBrowser.SetMode(ctx, cmd.Mode, cmd.Width, cmd.Height, cmd.DPR, cmd.Reload)
 		if err != nil {
@@ -385,6 +400,33 @@ func (s *Server) handleBrowserWSCommand(ctx context.Context, cmd browserWSComman
 			return
 		}
 		_ = sendJSON(browserStateMsg("meta", st))
+		inputs.later(200*time.Millisecond, true)
+		inputs.later(1200*time.Millisecond, false)
+	case "overlay_focus":
+		if f, ok := s.RemoteBrowser.(remoteOverlayController); ok {
+			if err := f.FocusInputAt(ctx, cmd.X, cmd.Y); err != nil {
+				_ = sendJSON(map[string]any{"type": "error", "error": err.Error()})
+			}
+		}
+		inputs.later(200*time.Millisecond, false)
+	case "set_input_value", "sync_input":
+		f, ok := s.RemoteBrowser.(remoteOverlayController)
+		if !ok {
+			_ = sendJSON(map[string]any{"type": "error", "error": "overlay input sync unavailable"})
+			return
+		}
+		val := ""
+		if cmd.Value != nil {
+			val = *cmd.Value
+		} else {
+			val = cmd.Text
+		}
+		if err := f.SyncInputValue(ctx, cmd.X, cmd.Y, val); err != nil {
+			_ = sendJSON(map[string]any{"type": "error", "error": err.Error()})
+		}
+		inputs.later(200*time.Millisecond, false)
+	case "list_inputs":
+		inputs.later(0, true)
 	default:
 		_ = sendJSON(map[string]any{"type": "error", "error": "unknown command: " + cmd.Type})
 	}
@@ -443,5 +485,142 @@ func (s *Server) sendInputState(ctx context.Context, sendJSON func(any) error) {
 		"y":           st.Y,
 		"w":           st.W,
 		"h":           st.H,
+	})
+}
+
+// remoteInputLister is implemented by *tools.RemoteBrowser.
+type remoteInputLister interface {
+	ListVisibleInputs(ctx context.Context) (tools.RemoteInputList, error)
+}
+
+// remoteOverlayController is implemented by *tools.RemoteBrowser.
+type remoteOverlayController interface {
+	FocusInputAt(ctx context.Context, x, y float64) error
+	SyncInputValue(ctx context.Context, x, y float64, value string) error
+}
+
+// inputsPusher scans visible editable fields and pushes {type:"inputs"} to the
+// Mini App, suppressing sends when the serialized list has not changed.
+type inputsPusher struct {
+	ctx      context.Context
+	ctl      any
+	sendJSON func(any) error
+
+	mu       sync.Mutex
+	last     string
+	lastScan time.Time
+	running  bool
+	pending  bool
+	force    bool
+}
+
+func newInputsPusher(ctx context.Context, ctl any, sendJSON func(any) error) *inputsPusher {
+	return &inputsPusher{ctx: ctx, ctl: ctl, sendJSON: sendJSON}
+}
+
+const inputsScanMinInterval = 300 * time.Millisecond
+
+// schedule requests a scan soon; force sends the list even if unchanged.
+func (p *inputsPusher) schedule(force bool) {
+	if p == nil {
+		return
+	}
+	if _, ok := p.ctl.(remoteInputLister); !ok {
+		return
+	}
+	p.mu.Lock()
+	if force {
+		p.force = true
+	}
+	if p.running {
+		p.pending = true
+		p.mu.Unlock()
+		return
+	}
+	p.running = true
+	wait := inputsScanMinInterval - time.Since(p.lastScan)
+	p.mu.Unlock()
+	go func() {
+		if wait > 0 {
+			t := time.NewTimer(wait)
+			defer t.Stop()
+			select {
+			case <-p.ctx.Done():
+				return
+			case <-t.C:
+			}
+		}
+		for {
+			p.mu.Lock()
+			force := p.force
+			p.force = false
+			p.pending = false
+			p.lastScan = time.Now()
+			p.mu.Unlock()
+
+			p.scan(force)
+
+			p.mu.Lock()
+			if !p.pending || p.ctx.Err() != nil {
+				p.running = false
+				p.mu.Unlock()
+				return
+			}
+			p.mu.Unlock()
+			select {
+			case <-p.ctx.Done():
+				return
+			case <-time.After(inputsScanMinInterval):
+			}
+		}
+	}()
+}
+
+// later schedules a scan after d.
+func (p *inputsPusher) later(d time.Duration, force bool) {
+	if p == nil {
+		return
+	}
+	if d <= 0 {
+		p.schedule(force)
+		return
+	}
+	go func() {
+		select {
+		case <-p.ctx.Done():
+		case <-time.After(d):
+			p.schedule(force)
+		}
+	}()
+}
+
+func (p *inputsPusher) scan(force bool) {
+	lister, ok := p.ctl.(remoteInputLister)
+	if !ok || p.ctx.Err() != nil {
+		return
+	}
+	list, err := lister.ListVisibleInputs(p.ctx)
+	if err != nil {
+		return
+	}
+	if list.Items == nil {
+		list.Items = []tools.RemoteInputField{}
+	}
+	b, err := json.Marshal(list)
+	if err != nil {
+		return
+	}
+	p.mu.Lock()
+	unchanged := string(b) == p.last
+	p.last = string(b)
+	p.mu.Unlock()
+	if unchanged && !force {
+		return
+	}
+	_ = p.sendJSON(map[string]any{
+		"type":       "inputs",
+		"viewport_w": list.ViewportW,
+		"viewport_h": list.ViewportH,
+		"items":      list.Items,
 	})
 }
