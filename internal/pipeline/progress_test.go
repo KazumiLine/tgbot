@@ -287,7 +287,7 @@ func TestPipelineEndToEndProgressEditAndPlanExecWiring(t *testing.T) {
 func TestAutonomyRulesInInstruction(t *testing.T) {
 	env := newTestEnv(t)
 	acct, _ := env.svc.LoadAccount("a1")
-	inst := env.svc.buildInstruction(acct, operatorMsg("hi"), chatPolicy{})
+	inst := env.svc.buildInstruction(acct, operatorMsg("hi"), chatPolicy{}, true)
 	for _, want := range []string{"查到底、直接解決", "先驗證再開口", "短問題與長任務"} {
 		if !strings.Contains(inst, want) {
 			t.Fatalf("instruction missing %q", want)

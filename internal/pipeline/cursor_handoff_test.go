@@ -14,7 +14,7 @@ import (
 func TestCursorHandoffInstructionPresent(t *testing.T) {
 	env := newTestEnv(t)
 	acct, _ := env.svc.LoadAccount("a1")
-	ins := env.svc.buildInstruction(acct, operatorMsg("hi"), chatPolicy{Found: true})
+	ins := env.svc.buildInstruction(acct, operatorMsg("hi"), chatPolicy{Found: true}, true)
 	for _, want := range []string{"當你判斷對方的要求是要修改程式碼", "不要自己先讀程式碼", "原話", "簡短回覆"} {
 		if !strings.Contains(ins, want) {
 			t.Fatalf("instruction missing %q", want)
@@ -161,7 +161,7 @@ func TestCursorFailureSummaryIsShort(t *testing.T) {
 func TestShortReplyStyleInInstruction(t *testing.T) {
 	env := newTestEnv(t)
 	acct, _ := env.svc.LoadAccount("a1")
-	ins := env.svc.buildInstruction(acct, operatorMsg("hi"), chatPolicy{Found: true})
+	ins := env.svc.buildInstruction(acct, operatorMsg("hi"), chatPolicy{Found: true}, true)
 	if !strings.Contains(ins, "一兩句話講完") {
 		t.Fatal("short reply style missing from instruction")
 	}
@@ -183,7 +183,7 @@ func TestCursorUserTextIncludesRepliedMessage(t *testing.T) {
 func TestNoPermissionHandoffRulePresent(t *testing.T) {
 	env := newTestEnv(t)
 	acct, _ := env.svc.LoadAccount("a1")
-	ins := env.svc.buildInstruction(acct, operatorMsg("hi"), chatPolicy{Found: true})
+	ins := env.svc.buildInstruction(acct, operatorMsg("hi"), chatPolicy{Found: true}, true)
 	for _, want := range []string{"沒有權限做", "寫入或修改資料庫", "修改伺服器上的檔案"} {
 		if !strings.Contains(ins, want) {
 			t.Fatalf("instruction missing %q", want)

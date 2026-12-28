@@ -169,7 +169,7 @@ func TestInstructionLayersAndSkillCatalog(t *testing.T) {
 		t.Fatal(err)
 	}
 	inst := env.svc.buildInstruction(acct, operatorMsg("hi"),
-		chatPolicy{Rules: strings.Repeat("聊", 2500)})
+		chatPolicy{Rules: strings.Repeat("聊", 2500)}, true)
 	for _, want := range []string{"全域指令（最高）＞ persona ＞ 聊天室規則", "低層指令不得違反高層",
 		"不能擴大權限", "deploy", "部署流程一句話", "skill_read"} {
 		if !strings.Contains(inst, want) {

@@ -206,7 +206,7 @@ func telegramSpecs() []Spec {
 
 func hostSpecs() []Spec {
 	return []Spec{
-		{Name: "bash", Category: CatHost, Desc: "Run a bash command on the host (destructive commands are blocked, sudo needs operator confirmation)",
+		{Name: "bash", Category: CatHost, Desc: "Run a bash command on the host to inspect or query the system: read the database (SQL SELECT), logs, services, files and source code; check system capabilities, accounts, roles and permissions, e.g. whether an account/admin can be added (destructive commands are blocked, sudo needs operator confirmation)",
 			Schema: objSchema(`"command":`+strProp("bash command")+`,"timeout_seconds":`+intProp("timeout, default 120"), "command"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
 				cmd := argStr(args, "command")

@@ -162,6 +162,9 @@ type chatQueue struct {
 	// activeSender is the sender the running turn is answering (the
 	// turn target's sender), used to filter mid-turn steering.
 	activeSender int64
+	// activePrompt is the joined text of the running turn's batch, used
+	// by the semantic steering gate to tell follow-ups from new topics.
+	activePrompt string
 	// activeBatch is the batch of the running turn; activeReplied is set
 	// once that turn has sent anything to the chat. activeStale is set
 	// when a message of the running turn was edited before the reply, so
@@ -295,10 +298,24 @@ func (s *Service) enqueue(msg core.IncomingMessage, pol chatPolicy) {
 	q.mu.Lock()
 	if q.running && q.steerable && strings.TrimSpace(msg.Text) != "" && msg.MediaPath == "" &&
 		s.steeringAllowed(q, pol, msg) {
-		// Mid-turn steering: buffer plain-text message so the active turn picks
-		// it up right after tool results and before the next model call.
-		// Raw text was already recorded cleanly in OnMessage.
-		q.steering = append(q.steering, msg)
+		// Snapshot under the lock; the semantic decision calls the network
+		// and must never run while holding q.mu.
+		activePrompt := q.activePrompt
+		q.mu.Unlock()
+		steer, reason, same, nt := s.semanticSteering(msg, activePrompt)
+		s.logSteeringDecision(msg, steer, reason, same, nt)
+		q.mu.Lock()
+		if steer && q.running && q.steerable {
+			// Mid-turn steering: buffer plain-text message so the active turn picks
+			// it up right after tool results and before the next model call.
+			// Raw text was already recorded cleanly in OnMessage.
+			q.steering = append(q.steering, msg)
+			q.mu.Unlock()
+			return
+		}
+		// Unrelated new topic (or the turn ended meanwhile): queue for
+		// its own next turn.
+		s.enqueuePendingLocked(key, q, pol, msg)
 		q.mu.Unlock()
 		return
 	}
@@ -330,12 +347,14 @@ func (s *Service) flush(key string, q *chatQueue, pol chatPolicy) {
 	if len(msgs) > 0 {
 		q.activeSender = s.pickTurnTarget(msgs).SenderID
 	}
+	q.activePrompt = batchPromptText(msgs)
 	q.mu.Unlock()
 	defer func() {
 		q.mu.Lock()
 		q.running = false
 		q.steerable = false
 		q.activeSender = 0
+		q.activePrompt = ""
 		q.activeBatch = nil
 		q.activeStale = false
 		if len(q.pending) > 0 && len(q.steering) == 0 {
@@ -722,7 +741,8 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		jobErrText = "run paused: " + err.Error()
 		return "", err
 	}
-	instruction := s.buildInstruction(acct, msg, pol)
+	instruction := s.buildInstruction(acct, msg, pol, cursorHandoffAvailable(core.ToolContext{
+		Initiator: initiator, FullAccess: opts.fullAccess || msg.IsOperator, ReadOnly: opts.readOnly}))
 	// Compress before building history so a chat that already reached the
 	// threshold (e.g. one summarized under the old rules) starts this turn
 	// from the compressed, stable prefix.
@@ -807,7 +827,16 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		deps.NotifyMemoryReview = s.NotifyMemoryReview
 	}
 
-	toolList := toolRegistry{deps: deps, tc: tc}.ToolsForQuery(query)
+	// Tool selection sees the whole debounced batch, not only the turn
+	// target's single message (a multi-part request may only make sense
+	// when all parts are read together).
+	toolQuery := query
+	if opts.overridePrompt == "" {
+		if bt := strings.TrimSpace(turnUserText(msg, opts)); bt != "" {
+			toolQuery = bt
+		}
+	}
+	toolList := toolRegistry{deps: deps, tc: tc}.ToolsForQuery(toolQuery)
 
 	s.setActive(acct.ID, activeRun{ChatID: msg.ChatID, Initiator: initiator, RunID: runID})
 	defer s.clearActive(acct.ID, runID)

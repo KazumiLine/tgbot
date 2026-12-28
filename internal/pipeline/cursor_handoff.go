@@ -25,6 +25,16 @@ const CursorHandoffRules = "【交給 Cursor 的情況】\n" +
 	"- 本條優先於「自主排查」裡自己讀程式碼的要求：只要是程式碼變動，就直接交給 Cursor。\n" +
 	"- 只是詢問現況、查 log、查原因而沒有要改東西的問題，照常自己排查，不必交給 Cursor。"
 
+// cursorHandoffAvailable mirrors the gateway's category gate for
+// cursor_task: full-access runs, or operator/routine initiators, and never
+// read-only runs without full access.
+func cursorHandoffAvailable(tc core.ToolContext) bool {
+	if tc.ReadOnly && !tc.FullAccess {
+		return false
+	}
+	return tc.FullAccess || tc.Initiator == "operator" || tc.Initiator == "routine"
+}
+
 // cursorOutcomeTestHook lets tests record a cursor_task outcome for the
 // current run id (tools normally do this).
 var cursorOutcomeTestHook func(runID string)
