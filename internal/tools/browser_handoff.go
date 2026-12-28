@@ -27,7 +27,7 @@ func browserHandoffSpecs() []Spec {
 			Name:     "browser_handoff",
 			Category: CatBrowser,
 			Desc: "Hand the persistent browser over to the human operator (管理員接手瀏覽器 / 交給人操作 / 開瀏覽器給我 / 遠端瀏覽器): " +
-				"pushes a clickable Telegram Mini App button 「" + browserHandoffButtonLabel + "」 to the operator's DM with the helper bot, " +
+				"sends a clickable Telegram Mini App button 「" + browserHandoffButtonLabel + "」 into THIS chat via the helper bot's Inline Mode (when the browser Mini App short name is configured; otherwise pushes it to the operator's DM with the helper bot), " +
 				"so they can see and operate the SAME persistent browser (same login state and cookies) from their phone. " +
 				"Use when browser automation reaches a login page, password entry, 2FA/OTP code, CAPTCHA / Cloudflare / Turnstile human verification, " +
 				"or any step only a person can complete, and whenever the operator asks to take over, open, or look at the browser. " +
@@ -98,6 +98,57 @@ func runBrowserHandoff(ctx context.Context, d *Deps, tc core.ToolContext, args j
 		d.Store.LogChat(level, tc.AccountID, tc.ChatID, "browser_handoff: "+fmt.Sprintf(format, a...))
 	}
 
+	prompt := browserHandoffPrompt(in.Reason, in.Message, pageURL, pageTitle)
+	directLink := browserHandoffDirectLink(d, botUser)
+
+	// 1. Preferred path: same-chat Inline Mode via the helper bot. The account
+	// itself posts the helper bot's inline result into THIS chat (private or
+	// group), so the operator taps the button right where they are talking to
+	// the assistant and never needs to /start the helper bot. Inline keyboards
+	// cannot carry web_app buttons outside the bot's own private chat, so the
+	// button is a t.me Mini App direct link.
+	inlineErr := ""
+	if directLink == "" {
+		inlineErr = "helper_bot_browser_app_short_name is not configured"
+	} else if !configured {
+		inlineErr = "helper_bot_token is not configured"
+	} else if tc.ChatID == 0 {
+		inlineErr = "no current chat"
+	} else {
+		sender, ok := d.Bridge.(inlineBotSender)
+		switch {
+		case !ok || sender == nil:
+			inlineErr = "account bridge offline or does not support inline mode"
+		case botUser == "":
+			inlineErr = "helper bot username unknown"
+		default:
+			linkText := prompt + "\n若看不到按鈕，可直接點此開啟：" + directLink
+			rows := [][]inlinebot.Button{{{Label: browserHandoffButtonLabel, URL: directLink}}}
+			qtoken, perr := d.InlineButtons.PrepareInline(tc.AccountID, tc.ChatID, linkText, rows)
+			if perr != nil {
+				inlineErr = "prepare inline: " + perr.Error()
+			} else if serr := sender.SendInlineBot(ctx, tc.ChatID, botUser, qtoken, 0); serr != nil {
+				d.InlineButtons.CancelInline(qtoken)
+				inlineErr = serr.Error()
+			} else {
+				logf("info", "sent same-chat inline Mini App button via %s into chat %d (reason=%s)", botLabel, tc.ChatID, in.Reason)
+				var sb strings.Builder
+				fmt.Fprintf(&sb, "browser_handoff：已在這個聊天室透過 %s（Inline Mode）送出「%s」按鈕，點了會直接開啟遠端瀏覽器 Mini App（%s），不需要先私聊 %s 或輸入 /start。", botLabel, browserHandoffButtonLabel, directLink, botLabel)
+				sb.WriteString(pageInfo)
+				sb.WriteString("\n原因：" + in.Reason)
+				if in.Message != "" {
+					sb.WriteString("\n給管理員的說明：" + in.Message)
+				}
+				sb.WriteString("\n請現在回覆管理員：說明目前卡在哪一步、需要他在遠端瀏覽器完成什麼，並請他直接點這個聊天室裡的「" + browserHandoffButtonLabel +
+					"」按鈕接手操作；然後暫停瀏覽器自動化，等管理員回覆完成後，再接著用同一個持久化瀏覽器（共用登入狀態與 Cookie）繼續。")
+				return sb.String(), nil
+			}
+		}
+	}
+	if directLink != "" {
+		logf("warn", "same-chat inline button unavailable (%s); falling back to helper bot DM", inlineErr)
+	}
+
 	fallback := func(why string) (string, error) {
 		logf("warn", "could not push Mini App button to operator %d (%s)", operatorID, why)
 		var sb strings.Builder
@@ -108,18 +159,20 @@ func runBrowserHandoff(ctx context.Context, d *Deps, tc core.ToolContext, args j
 			sb.WriteString("（需要做的事：" + in.Message + "）")
 		}
 		sb.WriteString("，完成後再回覆繼續。")
-		if link := browserHandoffDirectLink(d, botUser); link != "" {
-			sb.WriteString("\n若管理員已設定 Mini App 直連，也可附上這個連結讓管理員在同一個聊天室直接開啟：" + link)
+		if directLink != "" {
+			sb.WriteString("\n若管理員已設定 Mini App 直連，也可附上這個連結讓管理員在同一個聊天室直接開啟：" + directLink)
 		}
 		sb.WriteString("\n（原因：" + in.Reason + "）")
 		return sb.String(), nil
 	}
 
+	// 2. Fallback: helper bot direct sendMessage with a web_app button into the
+	// operator's private chat with the helper bot (requires the operator to
+	// have started the helper bot).
 	if !configured {
 		return fallback("helper_bot_token is not configured")
 	}
 
-	prompt := browserHandoffPrompt(in.Reason, in.Message, pageURL, pageTitle)
 	rows := [][]inlinebot.Button{{{Label: browserHandoffButtonLabel, WebAppURL: miniAppURL}}}
 	if _, err := d.InlineButtons.SendButtons(ctx, tc.AccountID, operatorID, prompt, rows); err != nil {
 		return fallback(err.Error())

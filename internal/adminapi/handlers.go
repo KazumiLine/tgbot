@@ -1037,6 +1037,7 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 		"helper_bot_username":         s.helperBotUsername(),
 		"public_base_url":             s.Store.GetSetting("public_base_url"),
 		"helper_bot_app_short_name":   s.Store.GetSetting("helper_bot_app_short_name"),
+		"helper_bot_browser_app_short_name": s.Store.GetSetting("helper_bot_browser_app_short_name"),
 		"helper_bot_main_app_enabled": s.Store.GetSetting("helper_bot_main_app_enabled"),
 
 		"memory_retrieval_mode":         memoryModeOrLegacy(s.Store.GetSetting("memory_retrieval_mode")),
@@ -1088,7 +1089,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
-	for _, k := range []string{"global_instructions", "web_search_url", "energy_provider", "eth_rpc_url", "walletconnect_project_id", "public_base_url", "helper_bot_app_short_name", "helper_bot_main_app_enabled"} {
+	for _, k := range []string{"global_instructions", "web_search_url", "energy_provider", "eth_rpc_url", "walletconnect_project_id", "public_base_url", "helper_bot_app_short_name", "helper_bot_browser_app_short_name", "helper_bot_main_app_enabled"} {
 		if v, ok := in[k]; ok {
 			_ = s.Store.SetSetting(k, strings.TrimSpace(v))
 		}

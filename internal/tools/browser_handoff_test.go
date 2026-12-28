@@ -22,6 +22,14 @@ type fakeHandoffInline struct {
 	lastAcct   string
 	lastText   string
 	lastRows   [][]inlinebot.Button
+
+	prepareErr    error
+	prepareCalls  int
+	prepAcct      string
+	prepChat      int64
+	prepText      string
+	prepRows      [][]inlinebot.Button
+	cancelledToks []string
 }
 
 func (f *fakeHandoffInline) Configured() bool { return f.configured }
@@ -29,9 +37,16 @@ func (f *fakeHandoffInline) EnsureUsername(ctx context.Context) (string, error) 
 	return f.username, nil
 }
 func (f *fakeHandoffInline) PrepareInline(accountID string, chatID int64, text string, rows [][]inlinebot.Button) (string, error) {
+	f.prepareCalls++
+	f.prepAcct, f.prepChat, f.prepText, f.prepRows = accountID, chatID, text, rows
+	if f.prepareErr != nil {
+		return "", f.prepareErr
+	}
 	return "q:test", nil
 }
-func (f *fakeHandoffInline) CancelInline(token string) {}
+func (f *fakeHandoffInline) CancelInline(token string) {
+	f.cancelledToks = append(f.cancelledToks, token)
+}
 func (f *fakeHandoffInline) SendButtons(ctx context.Context, accountID string, chatID int64, text string, rows [][]inlinebot.Button) (int, error) {
 	f.calls++
 	f.lastAcct, f.lastChat, f.lastText, f.lastRows = accountID, chatID, text, rows
@@ -208,5 +223,145 @@ func TestBrowserHandoffMissingConfig(t *testing.T) {
 	}
 	if fi.calls != 0 {
 		t.Fatalf("SendButtons called %d times on config errors", fi.calls)
+	}
+}
+
+// handoffBridge is a fake account bridge that supports inline mode.
+type handoffBridge struct {
+	fakeBridge
+	inlineErr   error
+	inlineCalls int
+	inlineChat  int64
+	inlineBot   string
+	inlineQuery string
+}
+
+func (b *handoffBridge) SendInlineBot(ctx context.Context, chatID int64, botUsername string, query string, replyToMsgID int) error {
+	b.inlineCalls++
+	b.inlineChat, b.inlineBot, b.inlineQuery = chatID, botUsername, query
+	return b.inlineErr
+}
+
+func TestBrowserHandoffPrefersSameChatInline(t *testing.T) {
+	for _, tc := range []core.ToolContext{
+		{AccountID: "acct1", ChatID: 7818297399, ChatType: "private", Initiator: "person", FullAccess: true},
+		{AccountID: "acct1", ChatID: -100123, ChatType: "group", Initiator: "person", FullAccess: true},
+	} {
+		st := handoffStore(t, 7818297399)
+		_ = st.SetSetting("public_base_url", "https://agent.kzm.pw/")
+		_ = st.SetSetting("helper_bot_browser_app_short_name", "browser")
+		fi := &fakeHandoffInline{configured: true, username: "cogc_choice_helper_bot"}
+		br := &handoffBridge{}
+		d := &Deps{Store: st, InlineButtons: fi, Bridge: br, BrowserDir: t.TempDir()}
+
+		out, err := Execute(context.Background(), d, tc, handoffSpec(t), json.RawMessage(`{"reason":"captcha","message":"請完成驗證"}`))
+		if err != nil {
+			t.Fatalf("chat %d: %v", tc.ChatID, err)
+		}
+		if br.inlineCalls != 1 || br.inlineChat != tc.ChatID || br.inlineBot != "cogc_choice_helper_bot" || br.inlineQuery != "q:test" {
+			t.Fatalf("chat %d: inline calls=%d chat=%d bot=%q query=%q", tc.ChatID, br.inlineCalls, br.inlineChat, br.inlineBot, br.inlineQuery)
+		}
+		if fi.prepareCalls != 1 || fi.prepChat != tc.ChatID || fi.prepAcct != "acct1" {
+			t.Fatalf("chat %d: prepare calls=%d chat=%d acct=%q", tc.ChatID, fi.prepareCalls, fi.prepChat, fi.prepAcct)
+		}
+		if len(fi.prepRows) != 1 || len(fi.prepRows[0]) != 1 {
+			t.Fatalf("rows = %+v", fi.prepRows)
+		}
+		b := fi.prepRows[0][0]
+		if b.Label != "🌐 開啟機器人瀏覽器" || b.URL != "https://t.me/cogc_choice_helper_bot/browser" || b.WebAppURL != "" {
+			t.Fatalf("button = %+v", b)
+		}
+		if !strings.Contains(fi.prepText, "captcha") || !strings.Contains(fi.prepText, "https://t.me/cogc_choice_helper_bot/browser") {
+			t.Fatalf("inline text = %q", fi.prepText)
+		}
+		if fi.calls != 0 {
+			t.Fatalf("chat %d: helper bot DM SendButtons called %d times", tc.ChatID, fi.calls)
+		}
+		for _, want := range []string{"這個聊天室", "@cogc_choice_helper_bot", "🌐 開啟機器人瀏覽器", "https://t.me/cogc_choice_helper_bot/browser", "等管理員回覆完成"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("chat %d: result missing %q: %s", tc.ChatID, want, out)
+			}
+		}
+	}
+}
+
+func TestBrowserHandoffInlineFailureFallsBackToDM(t *testing.T) {
+	st := handoffStore(t, 7818297399)
+	_ = st.SetSetting("public_base_url", "https://agent.kzm.pw")
+	_ = st.SetSetting("helper_bot_browser_app_short_name", "browser")
+	fi := &fakeHandoffInline{configured: true, username: "cogc_choice_helper_bot"}
+	br := &handoffBridge{inlineErr: errors.New("BOT_INLINE_DISABLED")}
+	d := &Deps{Store: st, InlineButtons: fi, Bridge: br, BrowserDir: t.TempDir()}
+	tc := core.ToolContext{AccountID: "acct1", ChatID: -100123, ChatType: "group", Initiator: "person", FullAccess: true}
+
+	out, err := Execute(context.Background(), d, tc, handoffSpec(t), json.RawMessage(`{"reason":"login"}`))
+	if err != nil {
+		t.Fatalf("browser_handoff: %v", err)
+	}
+	if br.inlineCalls != 1 || len(fi.cancelledToks) != 1 || fi.cancelledToks[0] != "q:test" {
+		t.Fatalf("inline calls=%d cancelled=%v", br.inlineCalls, fi.cancelledToks)
+	}
+	if fi.calls != 1 || fi.lastChat != 7818297399 {
+		t.Fatalf("DM fallback SendButtons calls=%d chat=%d", fi.calls, fi.lastChat)
+	}
+	if b := fi.lastRows[0][0]; b.WebAppURL != "https://agent.kzm.pw/miniapp/browser" {
+		t.Fatalf("DM fallback button = %+v", b)
+	}
+	if !strings.Contains(out, "私聊") {
+		t.Fatalf("DM fallback result = %s", out)
+	}
+
+	// Bridge without inline support: also falls back to the DM web_app button.
+	fi2 := &fakeHandoffInline{configured: true, username: "cogc_choice_helper_bot"}
+	d2 := &Deps{Store: st, InlineButtons: fi2, Bridge: &fakeBridge{}, BrowserDir: t.TempDir()}
+	if _, err := Execute(context.Background(), d2, tc, handoffSpec(t), json.RawMessage(`{"reason":"2fa"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if fi2.prepareCalls != 0 || fi2.calls != 1 || fi2.lastChat != 7818297399 {
+		t.Fatalf("no-inline bridge: prepare=%d dm=%d chat=%d", fi2.prepareCalls, fi2.calls, fi2.lastChat)
+	}
+}
+
+func TestBrowserHandoffInlineAndDMFailGivesDirectLink(t *testing.T) {
+	st := handoffStore(t, 7818297399)
+	_ = st.SetSetting("public_base_url", "https://agent.kzm.pw")
+	_ = st.SetSetting("helper_bot_browser_app_short_name", "browser")
+	fi := &fakeHandoffInline{configured: true, username: "cogc_choice_helper_bot",
+		sendErr: errors.New("telegram sendMessage: 403 Forbidden: bot can't initiate conversation with a user")}
+	br := &handoffBridge{inlineErr: errors.New("inline failed")}
+	d := &Deps{Store: st, InlineButtons: fi, Bridge: br, BrowserDir: t.TempDir()}
+	tc := core.ToolContext{AccountID: "acct1", ChatID: 7818297399, ChatType: "private", Initiator: "person", FullAccess: true}
+
+	out, err := Execute(context.Background(), d, tc, handoffSpec(t), json.RawMessage(`{"reason":"login"}`))
+	if err != nil {
+		t.Fatalf("fallback must not error: %v", err)
+	}
+	if br.inlineCalls != 1 || fi.calls != 1 {
+		t.Fatalf("inline=%d dm=%d", br.inlineCalls, fi.calls)
+	}
+	for _, want := range []string{"/browser", "https://t.me/cogc_choice_helper_bot/browser", "完成後再回覆繼續"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("final fallback missing %q: %s", want, out)
+		}
+	}
+}
+
+func TestBrowserHandoffWithoutShortNameSkipsInline(t *testing.T) {
+	st := handoffStore(t, 7818297399)
+	_ = st.SetSetting("public_base_url", "https://agent.kzm.pw")
+	_ = st.SetSetting("helper_bot_app_short_name", "vault") // secret-input app must not be reused
+	fi := &fakeHandoffInline{configured: true, username: "cogc_choice_helper_bot"}
+	br := &handoffBridge{}
+	d := &Deps{Store: st, InlineButtons: fi, Bridge: br, BrowserDir: t.TempDir()}
+	tc := core.ToolContext{AccountID: "acct1", ChatID: 7818297399, ChatType: "private", Initiator: "person", FullAccess: true}
+
+	if _, err := Execute(context.Background(), d, tc, handoffSpec(t), json.RawMessage(`{"reason":"login"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if br.inlineCalls != 0 || fi.prepareCalls != 0 {
+		t.Fatalf("inline used without browser short name: inline=%d prepare=%d", br.inlineCalls, fi.prepareCalls)
+	}
+	if fi.calls != 1 || fi.lastChat != 7818297399 || fi.lastRows[0][0].WebAppURL != "https://agent.kzm.pw/miniapp/browser" {
+		t.Fatalf("expected DM web_app fallback, calls=%d chat=%d rows=%+v", fi.calls, fi.lastChat, fi.lastRows)
 	}
 }
