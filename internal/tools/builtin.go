@@ -400,7 +400,7 @@ func memorySpecs() []Spec {
 				}
 				return "proposed id=" + lt.ID, nil
 			}},
-		{Name: "memory_search", Category: CatChat, ReadOnly: true, Desc: "Search recorded conversation messages (full-text)",
+		{Name: "memory_search", Category: CatChat, ReadOnly: true, Desc: "Full-text search of past conversation history/transcripts (chat messages). Does NOT search long-term memories, skills, or the tool catalog; relevant long-term memories are already injected into context",
 			Schema: objSchema(`"query":`+strProp("keywords"), "query"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
 				if d.Memory == nil {
@@ -417,7 +417,7 @@ func memorySpecs() []Spec {
 
 func scheduleSpecs() []Spec {
 	return []Spec{
-		{Name: "schedule_create", Category: CatHost, Desc: "Create a scheduled task/reminder (recurring interval >=15m, 5-field cron_expr in Asia/Taipei e.g. '0 9 * * *', one-shot run_at e.g. '2026-12-22 09:00' or '+30m', event-triggered, or webhook). Delivers results to chat_id (0 = operator private chat).",
+		{Name: "schedule_create", Category: CatHost, Desc: "Create a scheduled task/reminder for periodic checks, reminders, or work at a set time. Choose one trigger: recurring interval_minutes (>=15), 5-field cron_expr (default timezone Asia/Taipei, e.g. '0 9 * * *'), one-shot run_at (e.g. '2026-12-22 09:00' or '+30m'), event trigger, or webhook. Delivers results to chat_id (0 = operator private chat). Manage existing schedules with schedule_list, schedule_update, schedule_toggle, schedule_trigger, schedule_delete.",
 			Schema: objSchema(
 				`"name":`+strProp("short task name")+
 					`,"kind":`+strProp("routine|proactive|heartbeat|goal (default routine)")+
@@ -527,7 +527,7 @@ func walletSpecs() []Spec {
 				}
 				return d.Wallet.BalancesJSON(ctx, argStr(args, "wallet_id"))
 			}},
-		{Name: "payment_propose", Category: CatWallet, Desc: "Propose a payment from a local hot wallet; operator must approve in private chat before anything is sent",
+		{Name: "payment_propose", Category: CatWallet, Desc: "Propose a payment from a local hot wallet; operator must approve in private chat before anything is sent. Use only when the operator explicitly asks to pay from the local hot wallet; by default payment requests use wallet_connect_request_payment",
 			Schema: objSchema(`"wallet_id":`+strProp("wallet id")+`,"asset":`+strProp("TRX|USDT|ETH|USDC")+`,"to_address":`+strProp("recipient")+`,"amount":`+strProp("decimal amount"), "wallet_id", "asset", "to_address", "amount"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
 				if d.Wallet == nil {
@@ -536,7 +536,7 @@ func walletSpecs() []Spec {
 				return d.Wallet.ProposeJSON(ctx, argStr(args, "wallet_id"), argStr(args, "asset"),
 					argStr(args, "to_address"), argStr(args, "amount"), tc.Initiator)
 			}},
-		{Name: "wallet_connect_request_payment", Category: CatWallet, Desc: "Request a crypto payment via WalletConnect v2 (no server private key needed). Sends QR code + MetaMask/Trust/OKX/TokenPocket deep links directly to Telegram so the user can connect and sign in their own wallet.",
+		{Name: "wallet_connect_request_payment", Category: CatWallet, Desc: "Preferred way to request a crypto payment or transfer: WalletConnect v2 (no server private key needed). Sends a QR code + MetaMask/Trust/OKX/TokenPocket deep links directly to Telegram so the user connects and signs in their own wallet. Track or cancel with wallet_connect_status, wallet_connect_list, wallet_connect_cancel. Never sign or spend from a hot wallet without confirmation.",
 			Schema: objSchema(
 				`"chain":`+strProp("eth|bsc|polygon|arbitrum|base|optimism|sepolia|tron")+
 					`,"token":`+strProp("ETH|USDT|USDC|BNB|POL|TRX (defaults to chain native asset)")+

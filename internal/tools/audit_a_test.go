@@ -348,8 +348,14 @@ func TestSkillReadAndSearchAndNarrowing(t *testing.T) {
 			t.Errorf("narrowed set missing %s (have %v)", want, names)
 		}
 	}
-	if names["wallet_list"] || names["browser_click"] {
+	if names["wallet_list"] {
 		t.Errorf("narrowed set should not load everything: %v", names)
+	}
+	// Full-access runs always load bash, cursor_task and core browser tools.
+	for _, want := range fullAccessCoreToolNames {
+		if !names[want] {
+			t.Errorf("full-access narrowed set missing %s (have %v)", want, names)
+		}
 	}
 	// search_tools finds an unloaded tool with its schema.
 	out, err = Execute(ctx, d, operatorTC, specByName(t, "search_tools"), json.RawMessage(`{"query":"wallet balances"}`))
@@ -360,14 +366,23 @@ func TestSkillReadAndSearchAndNarrowing(t *testing.T) {
 	d2 := &Deps{Store: st, ToolThreshold: 12,
 		ToolSelector: func(query string, catalog []Spec) []string { return []string{"cursor_task"} }}
 	names = toolNames(t, d2, operatorTC, "anything")
-	if !names["cursor_task"] || names["bash"] {
+	if !names["cursor_task"] || !names["bash"] {
 		t.Errorf("selector narrowing wrong: %v", names)
+	}
+	if names["wallet_list"] {
+		t.Errorf("selector narrowing loaded unselected wallet_list: %v", names)
 	}
 	// Above threshold with no query: core+call_tool only.
 	d3 := &Deps{Store: st} // default threshold 40; catalog is 42 builtins
 	names = toolNames(t, d3, operatorTC, "")
-	if !names["call_tool"] || names["bash"] {
+	if !names["call_tool"] || !names["bash"] || !names["cursor_task"] {
 		t.Errorf("default-threshold narrowing wrong: %v", names)
+	}
+	// Without full access the extra core tools are not force-loaded.
+	member := core.ToolContext{AccountID: "acct1", Initiator: "member"}
+	names = toolNames(t, d3, member, "")
+	if names["bash"] || names["cursor_task"] || names["browser_navigate"] {
+		t.Errorf("non-full-access run must not get full-access core tools: %v", names)
 	}
 	// Below threshold: everything visible loads.
 	d4 := &Deps{Store: st, ToolThreshold: 1000}

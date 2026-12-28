@@ -826,6 +826,17 @@ var coreToolNames = []string{
 	"send_buttons", "request_secret_input", "browser_handoff",
 }
 
+// fullAccessCoreToolNames are additionally always loaded when the
+// catalog is narrowed AND the run has full access. These are the
+// everyday investigation / delegation / browser tools; leaving them to
+// the selector caused repeated search_tools -> call_tool detours (and
+// timeouts) when the selector dropped them. They are only added when
+// visible, so non-full-access runs are unchanged.
+var fullAccessCoreToolNames = []string{
+	"bash", "cursor_task",
+	"browser_navigate", "browser_read", "browser_click", "browser_type", "browser_screenshot",
+}
+
 // BuildTools returns Eino tools for one run. Compatible wrapper:
 // no query, so narrowing (if triggered) uses keyword matching on
 // an empty query = core tools only.
@@ -905,6 +916,11 @@ func narrowSpecs(d *Deps, tc core.ToolContext, query string, visible []Spec, thr
 		add(name)
 	}
 	add("call_tool") // deferred execution for everything not loaded
+	if tc.FullAccess && !tc.ReadOnly {
+		for _, name := range fullAccessCoreToolNames {
+			add(name)
+		}
+	}
 	var selected []string
 	if d.ToolSelector != nil {
 		selected = d.ToolSelector(query, visible)

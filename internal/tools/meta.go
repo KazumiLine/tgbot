@@ -91,7 +91,32 @@ func searchToolsSpec() Spec {
 				out = append(out, e)
 			}
 			if len(out) == 0 {
-				return "no unloaded tools match; loaded tools are already available directly", nil
+				// Say explicitly whether the query names a tool that is
+				// already loaded, or no such tool is available at all, so the
+				// model does not keep searching or invent calls.
+				var loadedSpecs []Spec
+				for _, spec := range catalog {
+					if loaded[spec.Name] {
+						loadedSpecs = append(loadedSpecs, spec)
+					}
+				}
+				// Only an explicit tool name counts as "already loaded";
+				// loose keyword hits (e.g. "task") would be misleading.
+				seen := map[string]bool{}
+				var names []string
+				for _, tok := range queryTokens(query) {
+					for _, spec := range loadedSpecs {
+						if tok == strings.ToLower(spec.Name) && !seen[spec.Name] {
+							seen[spec.Name] = true
+							names = append(names, spec.Name)
+						}
+					}
+				}
+				if len(names) > 0 {
+					return "no unloaded tools match this query. Already loaded and directly callable in this run: " +
+						strings.Join(names, ", ") + ". Call them directly; do not search again for them.", nil
+				}
+				return "no matching tool exists among the unloaded tools of this run. A tool that is not in your current tool list and is not found by search_tools is NOT available in this run (restricted by permissions, or it does not exist). Do not keep searching for it, do not look it up with web_search or memory_search, and do not call it via call_tool.", nil
 			}
 			return jsonOut(out)
 		}}
