@@ -108,8 +108,8 @@ type ToolContext struct {
 	// Execute rejects the rest, regardless of FullAccess.
 	ReadOnly bool
 	// UserText is the verbatim text the person sent for this turn (a
-	// debounced batch joined by newlines). cursor_task hands it to Cursor
-	// as-is instead of a prompt rewritten by the chat model.
+	// debounced batch joined by newlines). cursor_task starts the Cursor
+	// prompt with it, then appends supplementary notes and safety constraints.
 	UserText string
 	// RunID identifies one agent run; loop detection and handoff
 	// quotas are scoped to it. Empty shares one bucket per Deps.
