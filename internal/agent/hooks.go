@@ -52,13 +52,17 @@ type RunHooks struct {
 	OnModelStart func(ctx context.Context, iter int, msgCount int)
 	OnModelEnd   func(ctx context.Context, iter int, durationMS int64, text string, toolCalls []string, promptTokens, completionTokens int)
 	// OnReasoning records inner-thoughts / reasoning content for admin debugging (Q7, never sent to Telegram).
-	OnReasoning  func(ctx context.Context, iter int, reasoning string)
+	OnReasoning func(ctx context.Context, iter int, reasoning string)
 	// WrapUpReserve, if positive, triggers a graceful tool-less wrap-up
 	// ("time_budget") when ctx.Deadline() has <= WrapUpReserve remaining
 	// (for iter > 1). When zero, a default 90s reserve applies once the
 	// run has been active for at least 60s so short test timeouts are
 	// unaffected.
 	WrapUpReserve time.Duration
+	// Delegate, when set and Available, guards Cursor delegation for
+	// code-change requests (round-1 / round-4 reminders, and keeping
+	// cursor_task available for one final call at wrap-up).
+	Delegate *DelegateGuard
 	// PlanExec enables optional plan-execute-replan orchestration around
 	// per-step ReAct loops. When nil or !Enabled, Runner.Run runs a
 	// single ReAct loop.
@@ -150,6 +154,8 @@ type loopMiddleware struct {
 	lastMsgCountAtReport int
 	summaryCache         tier2SummaryCache
 	memoryPressureWarned bool
+	delegateReminded     bool
+	delegateWrapKept     bool
 	currentStep          *stepCoordinator
 	modelStartAt         time.Time
 	runStartAt           time.Time
@@ -301,6 +307,32 @@ func (mw *loopMiddleware) BeforeModelRewriteState(
 		}
 	}
 
+	// 2b. Cursor delegation guard.
+	dg := (*DelegateGuard)(nil)
+	if hooks != nil {
+		dg = hooks.Delegate
+	}
+	if dg != nil && dg.Available && hasToolInfo(state.ToolInfos, "cursor_task") && !cursorCalledIn(state.Messages) {
+		mw.mu.Lock()
+		reminded := mw.delegateReminded
+		mw.mu.Unlock()
+		switch {
+		case iter == 1 && dg.Immediate:
+			state.Messages = append(state.Messages, schema.UserMessage(delegateNowReminder))
+			if mw.runner != nil {
+				mw.runner.emit(acctID, "cursor_delegate_reminder", "round=1 immediate=true")
+			}
+		case iter >= DelegateRemindRound && !reminded && (dg.Immediate || dg.Candidate || modelSaidDelegateIn(state.Messages)):
+			state.Messages = append(state.Messages, schema.UserMessage(delegateDueReminder))
+			mw.mu.Lock()
+			mw.delegateReminded = true
+			mw.mu.Unlock()
+			if mw.runner != nil {
+				mw.runner.emit(acctID, "cursor_delegate_reminder", fmt.Sprintf("round=%d", iter))
+			}
+		}
+	}
+
 	// 3. Graceful wrap-up: before hitting maxIterations OR when the loop guard
 	//    flags repeating / no_progress / cycle, strip tools and force one final answer.
 	wrapReason := ""
@@ -324,6 +356,7 @@ func (mw *loopMiddleware) BeforeModelRewriteState(
 	if wrapReason == "" && mw.maxIterations > 1 && iter >= mw.maxIterations && len(state.ToolInfos) > 0 {
 		wrapReason = "step_limit"
 	}
+	toolsBeforeWrap := append([]*schema.ToolInfo(nil), state.ToolInfos...)
 	if wrapReason != "" {
 		if wrapReason == "browser_retry_limit" {
 			// Keep browser_handoff available so the model can hand the
@@ -337,6 +370,22 @@ func (mw *loopMiddleware) BeforeModelRewriteState(
 			state.ToolInfos = keep
 		} else {
 			state.ToolInfos = nil
+		}
+		keepCursor := false
+		if dg != nil && dg.Available && wrapReason != "browser_retry_limit" &&
+			(dg.Immediate || dg.Candidate || modelSaidDelegateIn(state.Messages)) && !cursorCalledIn(state.Messages) {
+			mw.mu.Lock()
+			kept := mw.delegateWrapKept
+			mw.delegateWrapKept = true
+			mw.mu.Unlock()
+			if !kept {
+				for _, ti := range toolsBeforeWrap {
+					if ti != nil && ti.Name == "cursor_task" {
+						keepCursor = true
+						state.ToolInfos = []*schema.ToolInfo{ti}
+					}
+				}
+			}
 		}
 		reminder := fmt.Sprintf("<system-reminder>Stop calling tools (reason: %s). "+
 			"Do NOT request any more tool calls. Summarize what you have already found and answer the user directly. "+
@@ -353,6 +402,9 @@ func (mw *loopMiddleware) BeforeModelRewriteState(
 			reminder = fmt.Sprintf("<system-reminder>Stop calling tools (reason: %s). "+
 				"Do NOT request any more tool calls. The same tool kept failing after repeated attempts. Reply to the user now: say clearly what you tried, "+
 				"what blocked you, what you already found, and the next options.</system-reminder>", wrapReason)
+		}
+		if keepCursor {
+			reminder = fmt.Sprintf(delegateWrapUpReminder, wrapReason)
 		}
 		state.Messages = append(state.Messages, schema.UserMessage(reminder))
 		mw.mu.Lock()

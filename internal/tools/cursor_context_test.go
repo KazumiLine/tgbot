@@ -79,7 +79,7 @@ func TestCursorPromptForAlwaysAddsConstraintsOnce(t *testing.T) {
 
 func TestCursorTaskDescriptionFollowsApprovalPolicy(t *testing.T) {
 	desc := cursorSpecs()[0].Desc
-	for _, want := range []string{"First clarify the requirements", "verify", "same approval", "not a way around permissions", "frontend", "yourself without delegating"} {
+	for _, want := range []string{"Delegate promptly", "verify", "same approval", "not a way around permissions", "frontend", "yourself without delegating"} {
 		if !strings.Contains(desc, want) {
 			t.Fatalf("description missing %q: %s", want, desc)
 		}

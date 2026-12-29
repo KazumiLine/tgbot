@@ -52,6 +52,19 @@ type progressForwarder struct {
 	planSteps     []string
 	completedStep int
 	reacted       bool
+	notDone       bool
+}
+
+// markNotDone records that the turn stopped at a limit or left a promised
+// Cursor handoff undone, so the progress message is not edited to
+// 「弄好了，結果在下面」.
+func (p *progressForwarder) markNotDone() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.notDone = true
+	p.mu.Unlock()
 }
 
 func normalizeProgress(t string) string {
@@ -543,7 +556,13 @@ func (p *progressForwarder) deliverFinal(ctx context.Context, text string, paced
 			// while an edit reliably replaces it. The result itself is sent
 			// as a NEW message below so Telegram notifies the user.
 			_ = steps
-			_ = b.EditText(ctx, p.msg.ChatID, msgID, progressDoneText)
+			doneText := progressDoneText
+			p.mu.Lock()
+			if p.notDone {
+				doneText = progressTimeoutText
+			}
+			p.mu.Unlock()
+			_ = b.EditText(ctx, p.msg.ChatID, msgID, doneText)
 		}
 	}
 	return p.s.sendBubblesPaced(ctx, p.acct.ID, p.msg.ChatID, text, p.replyTo, paced)

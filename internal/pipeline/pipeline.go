@@ -41,7 +41,7 @@ type Account struct {
 	// exactly as before.
 	ToolSelectorProfileID         string
 	ToolSelectorFallbackProfileID string
-	Enabled          bool
+	Enabled                       bool
 	// DailyTokenBudget caps prompt+completion tokens per UTC day
 	// (accounts.daily_token_budget); 0 = unlimited.
 	DailyTokenBudget int64
@@ -56,11 +56,11 @@ type RunnerIface interface {
 }
 
 type Service struct {
-	Store     *store.Store
-	Secrets   *secrets.Box
-	Memory    *memory.Service
-	Runner    RunnerIface
-	Scheduler *scheduler.Service
+	Store          *store.Store
+	Secrets        *secrets.Box
+	Memory         *memory.Service
+	Runner         RunnerIface
+	Scheduler      *scheduler.Service
 	Jobs           *jobs.Hub
 	Decision       *decision.Service
 	LettaBlocks    *letta.BlockStore
@@ -120,7 +120,6 @@ type grantExecRec struct {
 	output string
 	at     time.Time
 }
-
 
 // decisionService returns the configured decision service, lazily creating one
 // bound to Store/Secrets when tests or callers omit explicit wiring.
@@ -556,7 +555,9 @@ func (s *Service) processWithSteering(msgs []core.IncomingMessage, pol chatPolic
 func (s *Service) processSession(msgs []core.IncomingMessage, pol chatPolicy, sess *activeSession, drainSteering func() []agent.SteeringMessage) {
 	last := msgs[len(msgs)-1]
 	target := s.pickTurnTarget(msgs)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	budget := newJobBudget(10 * time.Minute)
+	ctx := tools.WithDeadlineExtender(budget, budget)
+	cancel := budget.Cancel
 	defer cancel()
 	if sess != nil {
 		sess.setCancel(cancel)
@@ -971,6 +972,21 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		return history
 	}
 	history := buildHist()
+	// Carry the previous job's investigation (final reply, file paths,
+	// tool digest) into this follow-up turn in the same chat.
+	prevJobReply := ""
+	if opts.historyOverride == nil && initiator != "subagent" {
+		if _, pr, _, ok := s.previousChatJob(acct.ID, msg.ChatID, runID); ok {
+			prevJobReply = pr
+		}
+		if f := s.previousJobFindings(acct.ID, msg.ChatID, runID); f != "" {
+			history = append(history, agent.UserMessage(f))
+		}
+	}
+	delegateImmediate, delegateCandidate := false, false
+	if opts.overridePrompt == "" && opts.historyOverride == nil {
+		delegateImmediate, delegateCandidate = delegationIntent(turnUserText(msg, opts), prevJobReply)
+	}
 	// Compaction thrash guard: unified model context threshold (single source of truth).
 	// If estimated context exceeds the limit, run Letta self-summarizer compaction
 	// (with pre-eviction memory save) once and re-check; still over means stop and report.
@@ -1124,9 +1140,11 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		}
 	}
 	hooks := &agent.RunHooks{
-		DrainSteering:     opts.drainSteering,
-		Background:        isUnattended(initiator),
-		CheckLoopStop:     func() string { return deps.LoopStopReason(runID) },
+		DrainSteering: opts.drainSteering,
+		Background:    isUnattended(initiator),
+		CheckLoopStop: func() string { return deps.LoopStopReason(runID) },
+		Delegate: &agent.DelegateGuard{Available: cursorHandoffAvailable(tc) && toolListHas(toolList, "cursor_task"),
+			Immediate: delegateImmediate, Candidate: delegateCandidate},
 		ContextTokenLimit: limit,
 		Summarize: func(sctx context.Context, text string) (string, error) {
 			return s.generateUtility(sctx, acct, letta.SelfSummarizerSystemPrompt, text)
@@ -1235,14 +1253,34 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 			fmt.Sprintf("agent run wrapped up early (stop_reason=%s, tool_calls=%d)", res.StopReason, res.ToolCalls))
 	}
 	text := strings.TrimSpace(res.Text)
+	cursorRan := false
+	promiseUnfulfilled := false
 	// Cursor handoff: when this turn dispatched cursor_task, the chat gets
 	// a short summary of Cursor's result instead of Cursor's long report
 	// or the chat model's own text.
 	if co, ok := deps.TakeCursorOutcome(runID); ok {
+		cursorRan = true
 		if ct := s.summarizeCursorOutcome(ctx, acct, co); ct != "" {
 			text = ct
 		}
 	}
+
+	// Promise check: a reply that says the work will be / was handed to
+	// Cursor while cursor_task never ran is either delegated for real or
+	// rewritten to say it has not been handed off yet.
+	if !cursorRan && text != "" && text != "HEARTBEAT_OK" {
+		var forced bool
+		text, promiseUnfulfilled, forced = s.promiseCheck(ctx, acct, deps, tc, runID, text, delegateCandidate || delegateImmediate, cursorRan)
+		if forced {
+			cursorRan = true
+			if co, ok := deps.TakeCursorOutcome(runID); ok {
+				if ct := s.summarizeCursorOutcome(ctx, acct, co); ct != "" {
+					text = ct
+				}
+			}
+		}
+	}
+	cutoff := res.StopReason != ""
 
 	// Stop-check: unattended runs that hand work back to a human
 	// without using tools get pushed back at most twice (nudge is not
@@ -1298,6 +1336,16 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 
 	jobStatus = "done"
 	jobReply = text
+	if promiseUnfulfilled {
+		jobStatus = "incomplete"
+		jobErrText = "回覆提到交給 Cursor，但 cursor_task 沒有執行"
+	} else if cutoff && !cursorRan {
+		jobStatus = "incomplete"
+		jobErrText = "reached limit, wrapped up early (stop_reason=" + res.StopReason + ")"
+	}
+	if progress != nil && (cutoff || promiseUnfulfilled) {
+		progress.markNotDone()
+	}
 	if text == "" || text == "HEARTBEAT_OK" {
 		return text, nil
 	}

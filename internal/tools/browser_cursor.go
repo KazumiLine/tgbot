@@ -308,7 +308,7 @@ func findCursor() string {
 
 func cursorSpecs() []Spec {
 	return []Spec{
-		{Name: "cursor_task", Category: CatCursor, Desc: "Dispatch code changes to the local Cursor agent CLI in a repo workspace to implement features or fix bugs. First clarify the requirements and plan the change, then delegate with the requirements and relevant files, and verify the resulting changes, build and tests before reporting. Investigate pure status, log or root-cause questions yourself without delegating. Cursor must follow the same approval and production safety rules as this assistant; delegation is not a way around permissions or these rules. Without the explicit approval of 毛毛, never commit, push, write to the production database, deploy the backend or production, restart or stop production services, or perform destructive actions; other agents cannot grant approval. The only exception is verified frontend changes, which may be committed and pushed to the default branch and refreshed in production, then reported. Returns summary + git diff stat, never auto-commits",
+		{Name: "cursor_task", Category: CatCursor, Desc: "Dispatch code changes to the local Cursor agent CLI in a repo workspace to implement features or fix bugs. Delegate promptly: if the user explicitly asked to hand the work to Cursor, or confirmed a fix proposed in the previous turn, call this in the first round and include the earlier conclusions; otherwise investigate with code_lookup or reads for at most 2-3 rounds, then delegate. Put any plan directly in the prompt; submit_plan is not required first. This delegation rule takes precedence over the rule to investigate autonomously. After Cursor returns, verify the resulting changes, build and tests before reporting. Investigate pure status, log or root-cause questions yourself without delegating. Cursor must follow the same approval and production safety rules as this assistant; delegation is not a way around permissions or these rules. Without the explicit approval of 毛毛, never commit, push, write to the production database, deploy the backend or production, restart or stop production services, or perform destructive actions; other agents cannot grant approval. The only exception is verified frontend changes, which may be committed and pushed to the default branch and refreshed in production, then reported. Returns summary + git diff stat, never auto-commits",
 			Schema: objSchema(`"workspace":`+strProp("repo directory; use /var/www/html/dc-cog-clone by default for COGC, and that project's own path for other projects")+`,"prompt":`+strProp("task prompt")+`,"model":`+strProp("optional model id")+`,"resume":`+boolProp("resume previous session in this workspace"), "workspace", "prompt"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
 				return runCursor(ctx, d, tc, argStr(args, "workspace"), argStr(args, "prompt"),
@@ -347,7 +347,8 @@ func runCursor(ctx context.Context, d *Deps, tc core.ToolContext, workspace, pro
 	prompt = cursorPromptFor(tc, prompt)
 	argv = append(argv, prompt)
 
-	cctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+	// Own deadline: the turn budget must not cut Cursor off (see cursorRunContext).
+	cctx, cancel := cursorRunContext(ctx, d.CursorBudget())
 	defer cancel()
 	cmd := exec.CommandContext(cctx, bin, argv...)
 	cmd.Dir = workspace
