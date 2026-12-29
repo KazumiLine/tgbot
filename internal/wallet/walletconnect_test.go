@@ -107,6 +107,14 @@ func TestWalletConnectEndToEndFlow(t *testing.T) {
 			}
 			defer conn.Close()
 
+			// The read loop and the background proposal handler share this connection.
+			var writeMu sync.Mutex
+			writeJSON := func(v any) error {
+				writeMu.Lock()
+				defer writeMu.Unlock()
+				return conn.WriteJSON(v)
+			}
+
 			var pairingTopic, sessionTopic string
 			var pairingSymKey, sessionSymKey []byte
 			var proposeMsg string
@@ -118,7 +126,7 @@ func TestWalletConnectEndToEndFlow(t *testing.T) {
 			push := func(topic string, symKey []byte, payload any) {
 				raw, _ := json.Marshal(payload)
 				enc, _ := wcEncryptType0(symKey, raw)
-				_ = conn.WriteJSON(map[string]any{
+				_ = writeJSON(map[string]any{
 					"id":      nextWCRPCID(),
 					"jsonrpc": "2.0",
 					"method":  "irn_subscription",
@@ -172,7 +180,7 @@ func TestWalletConnectEndToEndFlow(t *testing.T) {
 						Topic string `json:"topic"`
 					}
 					_ = json.Unmarshal(rpc.Params, &p)
-					_ = conn.WriteJSON(map[string]any{"id": rpc.ID, "jsonrpc": "2.0", "result": "ok"})
+					_ = writeJSON(map[string]any{"id": rpc.ID, "jsonrpc": "2.0", "result": "ok"})
 					if pairingTopic == "" {
 						pairingTopic = p.Topic
 					} else if sessionTopic != "" && p.Topic == sessionTopic {
@@ -196,7 +204,7 @@ func TestWalletConnectEndToEndFlow(t *testing.T) {
 						Tag     int    `json:"tag"`
 					}
 					_ = json.Unmarshal(rpc.Params, &p)
-					_ = conn.WriteJSON(map[string]any{"id": rpc.ID, "jsonrpc": "2.0", "result": true})
+					_ = writeJSON(map[string]any{"id": rpc.ID, "jsonrpc": "2.0", "result": true})
 					if p.Topic == pairingTopic && p.Tag == wcTagSessionPropose {
 						proposeMsg = p.Message
 						go handlePropose()
@@ -340,4 +348,3 @@ func TestWalletConnectCancel(t *testing.T) {
 		t.Fatal("double cancel should fail")
 	}
 }
-
