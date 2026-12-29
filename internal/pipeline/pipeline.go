@@ -78,6 +78,10 @@ type Service struct {
 	RejectPayment  func(ctx context.Context, accountID, intentID string) (string, error)
 	// ToolsDeps builds tool dependencies for an account (bridge filled by pipeline).
 	ToolsDeps func(accountID string) *tools.Deps
+	// DisableTools offers no tools to the model at all (text-only
+	// runs, e.g. cmd/benchadapter benchmark sessions). Default false:
+	// production behavior is unchanged.
+	DisableTools bool
 
 	mu        sync.Mutex
 	queues    map[string]*chatQueue
@@ -1050,7 +1054,10 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 			toolQuery = bt
 		}
 	}
-	toolList := toolRegistry{deps: deps, tc: tc}.ToolsForQuery(toolQuery)
+	var toolList []agent.Tool
+	if !s.DisableTools {
+		toolList = toolRegistry{deps: deps, tc: tc}.ToolsForQuery(toolQuery)
+	}
 
 	s.setActive(acct.ID, activeRun{ChatID: msg.ChatID, Initiator: initiator, RunID: runID})
 	defer s.clearActive(acct.ID, runID)
