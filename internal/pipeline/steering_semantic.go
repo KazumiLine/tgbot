@@ -112,3 +112,22 @@ func (s *Service) logSteeringDecision(msg core.IncomingMessage, steer bool, reas
 		"steering_decision chat=%d msg=%d decision=%s same_task=%.3f new_topic=%.3f reason=%s",
 		msg.ChatID, msg.MsgID, d, same, nt, reason))
 }
+
+// logSteeringAction records the router's real action for a batch that
+// arrived while sessions were running (steer for inject, otherwise the
+// action itself: new_session, ignore, cancel_or_modify, or failed).
+func (s *Service) logSteeringAction(msg core.IncomingMessage, d SessionRouteDecision) {
+	if s.Store == nil {
+		return
+	}
+	action := d.Action
+	switch {
+	case d.Failed || action == "":
+		action = "failed"
+	case action == RouteActionInject:
+		action = "steer"
+	}
+	s.Store.LogChat("info", msg.AccountID, msg.ChatID, fmt.Sprintf(
+		"steering_decision chat=%d msg=%d decision=%s same_task=%.3f new_topic=%.3f reason=%s",
+		msg.ChatID, msg.MsgID, action, -1.0, -1.0, d.Reason))
+}

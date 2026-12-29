@@ -69,6 +69,9 @@ type Service struct {
 	LettaSleepTime *letta.SleepTimeStore
 	lettaOnce      sync.Once
 
+	holdOnce sync.Once
+	hold     *watermarkHold
+
 	BridgeFor func(accountID string) (core.Bridge, bool)
 	// Wallet/payment approval callbacks (wired in main).
 	ApprovePayment func(ctx context.Context, accountID, intentID string) (string, error)
@@ -186,6 +189,12 @@ type chatQueue struct {
 	// Multi-session tracking for concurrent sessions up to MaxConcurrentSessions.
 	sessions    []*activeSession
 	queuedTurns [][]core.IncomingMessage
+	// queuedIndependent parallels queuedTurns: true when the queued turn
+	// was routed as an independent new request while sessions ran.
+	queuedIndependent []bool
+	// deferredRoute holds batches whose routing failed; they are
+	// re-evaluated after the running sessions end.
+	deferredRoute []core.IncomingMessage
 }
 
 func (s *Service) LoadAccount(id string) (*Account, error) {
@@ -317,76 +326,14 @@ func (s *Service) enqueue(msg core.IncomingMessage, pol chatPolicy) {
 	addressed := s.addressesBot(msg)
 
 	q.mu.Lock()
-	if len(q.sessions) > 0 && strings.TrimSpace(msg.Text) != "" && msg.MediaPath == "" {
-		snaps := snapshotSessions(q.sessions)
+	if len(q.sessions) > 0 {
+		// A session is running: collect the message in the normal debounce
+		// window (so the sender can finish sending or editing). When the
+		// window closes, flush routes the whole batch through the router
+		// model. Nothing is judged or consumed before that.
+		s.enqueuePendingLocked(key, q, pol, msg)
 		q.mu.Unlock()
-
-		acct, _ := s.LoadAccount(msg.AccountID)
-		decision := s.routeActiveSession(acct, pol, msg, snaps)
-		if s.Store != nil {
-			s.Store.LogChat("info", msg.AccountID, msg.ChatID,
-				fmt.Sprintf("session_route msg=%d action=%s target=%s modify=%v reason=%s",
-					msg.MsgID, decision.Action, decision.TargetSessionID, decision.IsModify, decision.Reason))
-			s.logSteeringDecision(msg, decision.Action == RouteActionInject, decision.Reason, -1, -1)
-		}
-
-		switch decision.Action {
-		case RouteActionIgnore:
-			s.markTurn(msg.AccountID, msg.ChatID, []int{msg.MsgID}, "silent")
-			s.advanceWatermark(msg.AccountID, msg.ChatID, msg.MsgID)
-			return
-		case RouteActionInject:
-			q.mu.Lock()
-			var target *activeSession
-			for _, sess := range q.sessions {
-				if sess.id == decision.TargetSessionID {
-					target = sess
-					break
-				}
-			}
-			if target == nil && len(q.sessions) > 0 {
-				target = q.sessions[len(q.sessions)-1]
-			}
-			if target != nil {
-				target.appendSteering(msg)
-				q.mu.Unlock()
-				s.advanceWatermark(msg.AccountID, msg.ChatID, msg.MsgID)
-				return
-			}
-			// Session ended while routing: fall through to normal enqueue.
-			s.enqueuePendingLocked(key, q, pol, msg)
-			q.mu.Unlock()
-			return
-		case RouteActionCancelOrModify:
-			q.mu.Lock()
-			var target *activeSession
-			for _, sess := range q.sessions {
-				if sess.id == decision.TargetSessionID {
-					target = sess
-					break
-				}
-			}
-			if target == nil && len(q.sessions) > 0 {
-				target = q.sessions[len(q.sessions)-1]
-			}
-			q.mu.Unlock()
-			if target != nil {
-				s.cancelSession(target)
-			}
-			s.advanceWatermark(msg.AccountID, msg.ChatID, msg.MsgID)
-			if !decision.IsModify {
-				s.markTurn(msg.AccountID, msg.ChatID, []int{msg.MsgID}, "silent")
-				return
-			}
-			// Modify: start (or queue) a fresh session with the new instruction.
-			s.dispatchTurnBatch([]core.IncomingMessage{msg}, pol)
-			return
-		case RouteActionNewSession:
-			q.mu.Lock()
-			s.enqueuePendingLocked(key, q, pol, msg)
-			q.mu.Unlock()
-			return
-		}
+		return
 	}
 
 	// No active session (or media message): apply per-chat sampling mode.
@@ -427,10 +374,18 @@ func (s *Service) flush(key string, q *chatQueue, pol chatPolicy) {
 		q.mu.Unlock()
 		return
 	}
+	if len(q.sessions) > 0 {
+		snaps := snapshotSessions(q.sessions)
+		q.mu.Unlock()
+		s.routeBatchWhileRunning(key, q, msgs, pol, snaps)
+		return
+	}
 	capSessions := s.maxSessionsFor(pol)
 	if len(q.sessions) >= capSessions {
 		q.queuedTurns = append(q.queuedTurns, msgs)
+		q.queuedIndependent = append(q.queuedIndependent, false)
 		q.mu.Unlock()
+		s.noticeQueued(msgs)
 		return
 	}
 	sess := s.registerSessionLocked(q, msgs)
@@ -453,7 +408,9 @@ func (s *Service) dispatchTurnBatch(msgs []core.IncomingMessage, pol chatPolicy)
 	q.mu.Lock()
 	if len(q.sessions) >= capSessions {
 		q.queuedTurns = append(q.queuedTurns, msgs)
+		q.queuedIndependent = append(q.queuedIndependent, false)
 		q.mu.Unlock()
+		s.noticeQueued(msgs)
 		return
 	}
 	sess := s.registerSessionLocked(q, msgs)
@@ -482,6 +439,7 @@ func (s *Service) registerSessionLocked(q *chatQueue, msgs []core.IncomingMessag
 	q.activeBatch = msgs
 	q.activeReplied = false
 	q.activeStale = false
+	s.trackSession(sess)
 	return sess
 }
 
@@ -489,6 +447,9 @@ func (s *Service) runSession(key string, q *chatQueue, sess *activeSession, msgs
 	defer func() {
 		remSteering := sess.takeRemainingSteering()
 		var nextTurn []core.IncomingMessage
+
+		s.untrackSession(sess)
+		nextIndependent := false
 
 		q.mu.Lock()
 		for i, cur := range q.sessions {
@@ -515,6 +476,19 @@ func (s *Service) runSession(key string, q *chatQueue, sess *activeSession, msgs
 		} else if len(q.queuedTurns) > 0 && len(q.sessions) < s.maxSessionsFor(pol) {
 			nextTurn = q.queuedTurns[0]
 			q.queuedTurns = q.queuedTurns[1:]
+			if len(q.queuedIndependent) > 0 {
+				nextIndependent = q.queuedIndependent[0]
+				q.queuedIndependent = q.queuedIndependent[1:]
+			}
+		} else if len(q.deferredRoute) > 0 && len(q.sessions) == 0 {
+			// Routing failed earlier: re-evaluate through the normal
+			// debounce + judgment path now that no session is running.
+			q.pending = append(q.deferredRoute, q.pending...)
+			q.deferredRoute = nil
+			if q.firstAt.IsZero() {
+				q.firstAt = time.Now()
+			}
+			s.schedulePendingLocked(key, q, pol, s.policyDebounceDelay(pol))
 		} else if len(q.pending) > 0 && len(q.sessions) < s.maxSessionsFor(pol) {
 			for _, m := range q.pending {
 				if s.addressesBot(m) {
@@ -533,6 +507,7 @@ func (s *Service) runSession(key string, q *chatQueue, sess *activeSession, msgs
 		var nextSess *activeSession
 		if len(nextTurn) > 0 {
 			nextSess = s.registerSessionLocked(q, nextTurn)
+			nextSess.independent = nextIndependent
 		}
 		q.mu.Unlock()
 
@@ -575,6 +550,7 @@ func (s *Service) processSession(msgs []core.IncomingMessage, pol chatPolicy, se
 	anyOperator := batchHasOperator(msgs)
 	batchIDs := msgIDsOf(msgs)
 	maxID := maxMsgID(msgs)
+	s.releaseHandled(last.AccountID, last.ChatID, batchIDs)
 	s.advanceWatermark(last.AccountID, last.ChatID, maxID)
 
 	directlyAddressed := s.isDirectlyAddressed(acct.ID, last.ChatID, msgs)
@@ -667,6 +643,7 @@ func (s *Service) processSession(msgs []core.IncomingMessage, pol chatPolicy, se
 		batch:               msgs,
 		drainSteering:       drainSteering,
 		sessionID:           sessionID,
+		independentSession:  sess != nil && sess.independent,
 		sessionMode:         sessionMode,
 		taskSummary:         taskSummary,
 		ackText:             ackText,
@@ -834,6 +811,7 @@ type runOptions struct {
 	drainSteering       func() []agent.SteeringMessage
 	triggerSource       string
 	sessionID           string
+	independentSession  bool
 	subagentRunID       string
 	sessionMode         string // "react" | "plan_execute" | ""
 	taskSummary         string
@@ -975,7 +953,7 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	// Carry the previous job's investigation (final reply, file paths,
 	// tool digest) into this follow-up turn in the same chat.
 	prevJobReply := ""
-	if opts.historyOverride == nil && initiator != "subagent" {
+	if opts.historyOverride == nil && initiator != "subagent" && !opts.independentSession {
 		if _, pr, _, ok := s.previousChatJob(acct.ID, msg.ChatID, runID); ok {
 			prevJobReply = pr
 		}
@@ -1077,6 +1055,24 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	s.setActive(acct.ID, activeRun{ChatID: msg.ChatID, Initiator: initiator, RunID: runID})
 	defer s.clearActive(acct.ID, runID)
 
+	prevToolStart, prevToolEnd := deps.OnToolStart, deps.OnToolEnd
+	deps.OnToolStart = func(rID, toolName, argsJSON string) {
+		if rID == runID {
+			s.noteToolStart(runID, toolName)
+		}
+		if prevToolStart != nil {
+			prevToolStart(rID, toolName, argsJSON)
+		}
+	}
+	deps.OnToolEnd = func(rID, toolName, argsJSON, result string, toolErr error, durMS int64) {
+		if rID == runID {
+			s.noteToolEnd(runID, toolName)
+		}
+		if prevToolEnd != nil {
+			prevToolEnd(rID, toolName, argsJSON, result, toolErr, durMS)
+		}
+	}
+	defer s.noteToolEnd(runID, "")
 	if s.Jobs != nil {
 		deps.OnMemoryEdit = func(rID string) {
 			if rID == runID {

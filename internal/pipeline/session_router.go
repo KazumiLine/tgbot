@@ -29,6 +29,11 @@ type SessionRouteDecision struct {
 	TargetSessionID string `json:"session_id,omitempty"`
 	IsModify        bool   `json:"is_modify,omitempty"`
 	Reason          string `json:"reason,omitempty"`
+	// Failed is set when no model produced a routing verdict. The message
+	// is then left unhandled for the next sample instead of being consumed.
+	Failed bool `json:"-"`
+	// Judged is set when a model (decision or utility) chose the action.
+	Judged bool `json:"-"`
 }
 
 // activeSession tracks one running agent session inside a chat.
@@ -43,6 +48,15 @@ type activeSession struct {
 	activePrompt string
 	batch        []core.IncomingMessage
 	startedAt    time.Time
+
+	// independent marks a session opened as a new, unrelated request
+	// while another session was running in the same chat; it must not
+	// inherit that concurrent job's findings.
+	independent bool
+	// currentTool is the tool this session is executing right now ("" when
+	// the model is thinking); currentToolAt is when it started.
+	currentTool   string
+	currentToolAt time.Time
 
 	mu       sync.Mutex
 	replied  bool
@@ -94,6 +108,43 @@ func (as *activeSession) abort() {
 	}
 }
 
+func (as *activeSession) setCurrentTool(name string) {
+	as.mu.Lock()
+	as.currentTool = name
+	as.currentToolAt = time.Now()
+	as.mu.Unlock()
+}
+
+func (as *activeSession) clearCurrentTool(name string) {
+	as.mu.Lock()
+	if as.currentTool == name || name == "" {
+		as.currentTool = ""
+	}
+	as.mu.Unlock()
+}
+
+// longRunningTool returns the long-running tool this session is blocked in,
+// or "" when injected messages can be picked up at the next step boundary.
+func (as *activeSession) longRunningTool() string {
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	if as.currentTool != "" && isLongRunningTool(as.currentTool) {
+		return as.currentTool
+	}
+	return ""
+}
+
+// isLongRunningTool reports tools that can block a session for minutes, so
+// injected messages would not be read until they finish.
+func isLongRunningTool(name string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	switch n {
+	case "cursor_task", "handoff", "spawn_subagent", "shell", "exec", "run_command", "bash", "ssh_exec":
+		return true
+	}
+	return strings.HasPrefix(n, "cursor_") || strings.Contains(n, "browser") || strings.Contains(n, "handoff")
+}
+
 type sessionSnapshot struct {
 	ID           string
 	SenderID     int64
@@ -101,6 +152,7 @@ type sessionSnapshot struct {
 	TaskSummary  string
 	ActivePrompt string
 	StartedAt    time.Time
+	LongTool     string
 }
 
 func snapshotSessions(sessions []*activeSession) []sessionSnapshot {
@@ -113,6 +165,7 @@ func snapshotSessions(sessions []*activeSession) []sessionSnapshot {
 			TaskSummary:  as.taskSummary,
 			ActivePrompt: as.activePrompt,
 			StartedAt:    as.startedAt,
+			LongTool:     as.longRunningTool(),
 		})
 	}
 	return out
@@ -133,8 +186,12 @@ func formatActiveSessionsSummary(snaps []sessionSnapshot) string {
 		if elapsed < 0 {
 			elapsed = 0
 		}
-		fmt.Fprintf(&sb, "- session[%d] id=%s mode=%s elapsed=%ds: %s\n",
-			i+1, sn.ID, mode, elapsed, summary)
+		busy := ""
+		if sn.LongTool != "" {
+			busy = " 目前卡在長時間工具 " + sn.LongTool + "，要等它結束才會讀到插入的訊息"
+		}
+		fmt.Fprintf(&sb, "- session[%d] id=%s mode=%s elapsed=%ds: %s%s\n",
+			i+1, sn.ID, mode, elapsed, summary, busy)
 	}
 	return sb.String()
 }
@@ -185,9 +242,14 @@ func pickDefaultSession(snaps []sessionSnapshot, senderID int64) string {
 }
 
 // sessionSteeringAllowed checks whether msg is allowed to inject into or
-// cancel a running session in selective groups.
+// cancel a running session in selective groups. It only limits steering
+// (inject / cancel / modify); it never decides whether a message is
+// handled at all. That is the router model's job.
 func (s *Service) sessionSteeringAllowed(sn sessionSnapshot, pol chatPolicy, msg core.IncomingMessage) bool {
 	if !pol.Selective || !isGroupChat(msg.ChatType) {
+		return true
+	}
+	if msg.IsOperator {
 		return true
 	}
 	if s.addressesBot(msg) {
@@ -221,14 +283,110 @@ func normalizeRouteAction(v string) string {
 	}
 }
 
-// routeActiveSession decides how to handle a new message arriving while one or
-// more sessions are running in the same chat: inject, new_session, ignore, or
-// cancel_or_modify. Never holds q.mu.
-func (s *Service) routeActiveSession(acct *Account, pol chatPolicy, msg core.IncomingMessage, snaps []sessionSnapshot) SessionRouteDecision {
-	targetID := pickDefaultSession(snaps, msg.SenderID)
-	t := strings.TrimSpace(msg.Text)
+// routeStateText renders the router input for a debounced batch: running
+// sessions with their task summaries, and each new message with sender
+// identity/role and the message it replies to.
+func (s *Service) routeStateText(acct *Account, pol chatPolicy, msgs []core.IncomingMessage, snaps []sessionSnapshot) string {
+	var sb strings.Builder
+	sb.WriteString("目前此聊天室正在運作中的 Session：\n")
+	sb.WriteString(formatActiveSessionsSummary(snaps))
+	nonOperator := false
+	sb.WriteString("\n處理期間新收到的訊息（同一段緩衝時間內收到的，已合併，編輯過的以最新內容為準）：\n")
+	for _, m := range msgs {
+		who := s.speakerName(m.AccountID, m.SenderID, m.SenderName)
+		role := "群組成員"
+		if m.IsOperator || (acct != nil && acct.OperatorUserID != 0 && m.SenderID == acct.OperatorUserID) {
+			role = "操作者（擁有者）"
+		} else {
+			nonOperator = true
+		}
+		if s.Memory != nil && m.SenderID > 0 {
+			if p, err := s.Memory.GetPerson(m.AccountID, m.SenderID); err == nil && p != nil && strings.TrimSpace(p.Role) != "" {
+				role += "，身分：" + strings.TrimSpace(p.Role)
+			}
+		}
+		fmt.Fprintf(&sb, "- [msg %d] %s（%s）", m.MsgID, who, role)
+		if m.Mentioned {
+			sb.WriteString(" [@了助理]")
+		}
+		if rc := s.judgeReplyContext(m); rc != "" {
+			sb.WriteString(" " + rc)
+		}
+		sb.WriteString("：" + strings.TrimSpace(m.Text))
+		if m.MediaPath != "" {
+			sb.WriteString(" [附件]")
+		}
+		sb.WriteString("\n")
+	}
+	if nonOperator && isGroupChat(msgs[len(msgs)-1].ChatType) && pol.Selective {
+		conds := strings.TrimSpace(pol.SelectiveConditions)
+		if conds == "" {
+			conds = strings.TrimSpace(pol.Rules)
+		}
+		if conds != "" {
+			sb.WriteString("\n這個群組對非操作者成員的選擇性回覆條件（不符合且與進行中任務無關的成員訊息才忽略）：\n" + conds + "\n")
+		} else {
+			sb.WriteString("\n這個群組沒有設定非操作者成員的選擇性回覆條件：非操作者成員沒有叫助理的訊息，除非是進行中任務的補充，否則忽略。\n")
+		}
+	}
+	return sb.String()
+}
 
-	if msg.IsButtonCallback || strings.HasPrefix(t, "[按鈕選擇]") {
+// batchIsButton reports whether every message in the batch is a button press.
+func batchIsButton(msgs []core.IncomingMessage) bool {
+	if len(msgs) == 0 {
+		return false
+	}
+	for _, m := range msgs {
+		if !(m.IsButtonCallback || strings.HasPrefix(strings.TrimSpace(m.Text), "[按鈕選擇]")) {
+			return false
+		}
+	}
+	return true
+}
+
+func batchHasButton(msgs []core.IncomingMessage) bool {
+	for _, m := range msgs {
+		if m.IsButtonCallback || strings.HasPrefix(strings.TrimSpace(m.Text), "[按鈕選擇]") {
+			return true
+		}
+	}
+	return false
+}
+
+func batchAll(msgs []core.IncomingMessage, f func(string) bool) bool {
+	any := false
+	for _, m := range msgs {
+		t := strings.TrimSpace(m.Text)
+		if t == "" {
+			continue
+		}
+		any = true
+		if !f(t) {
+			return false
+		}
+	}
+	return any
+}
+
+// routeActiveSession decides how to handle one new message arriving while
+// sessions are running. See routeActiveBatch.
+func (s *Service) routeActiveSession(acct *Account, pol chatPolicy, msg core.IncomingMessage, snaps []sessionSnapshot) SessionRouteDecision {
+	return s.routeActiveBatch(acct, pol, []core.IncomingMessage{msg}, snaps)
+}
+
+// routeActiveBatch decides how to handle a debounced batch of messages
+// that arrived while one or more sessions were running in the same chat:
+// inject, new_session, ignore, or cancel_or_modify. Every batch reaches
+// the router model unless it is a button press or a clear cancel/modify
+// from someone allowed to steer. When no model returns a verdict, Failed
+// is set and the caller leaves the batch unhandled. Never holds q.mu.
+func (s *Service) routeActiveBatch(acct *Account, pol chatPolicy, msgs []core.IncomingMessage, snaps []sessionSnapshot) SessionRouteDecision {
+	last := msgs[len(msgs)-1]
+	targetID := pickDefaultSession(snaps, last.SenderID)
+	t := batchPromptText(msgs)
+
+	if batchIsButton(msgs) {
 		return SessionRouteDecision{Action: RouteActionInject, TargetSessionID: targetID, Reason: "button_callback"}
 	}
 
@@ -239,35 +397,24 @@ func (s *Service) routeActiveSession(acct *Account, pol chatPolicy, msg core.Inc
 			break
 		}
 	}
-	allowed := s.sessionSteeringAllowed(targetSnap, pol, msg)
-
-	if allowed && isPureCancelText(t) {
-		return SessionRouteDecision{
-			Action:          RouteActionCancelOrModify,
-			TargetSessionID: targetID,
-			IsModify:        false,
-			Reason:          "keyword_cancel",
-		}
-	}
-	if allowed && isModifyText(t) {
-		return SessionRouteDecision{
-			Action:          RouteActionCancelOrModify,
-			TargetSessionID: targetID,
-			IsModify:        true,
-			Reason:          "keyword_modify",
+	allowed := true
+	for _, m := range msgs {
+		if !s.sessionSteeringAllowed(targetSnap, pol, m) {
+			allowed = false
 		}
 	}
 
-	if pol.SamplingMode == SamplingModeMentionOnly && !s.addressesBot(msg) {
-		return SessionRouteDecision{Action: RouteActionIgnore, Reason: "mention_only_not_addressed"}
+	if allowed && batchAll(msgs, isPureCancelText) {
+		return SessionRouteDecision{Action: RouteActionCancelOrModify, TargetSessionID: targetID, Reason: "keyword_cancel"}
 	}
-	if !allowed && isGroupChat(msg.ChatType) && pol.Selective && !s.addressesBot(msg) {
-		return SessionRouteDecision{Action: RouteActionIgnore, Reason: "selective_group_other_member"}
+	if allowed && len(msgs) == 1 && isModifyText(t) {
+		return SessionRouteDecision{Action: RouteActionCancelOrModify, TargetSessionID: targetID, IsModify: true, Reason: "keyword_modify"}
 	}
 
-	stateText := "目前此聊天室正在運作中的 Session：\n" + formatActiveSessionsSummary(snaps) +
-		"\n處理期間新收到的訊息：\n" + t
+	stateText := s.routeStateText(acct, pol, msgs, snaps)
 
+	decided := SessionRouteDecision{}
+	haveDecision := false
 	var decErr error
 	if dec := s.decisionService(); dec != nil && (dec.Override != nil || dec.Config().Provider != decision.ProviderOff) {
 		ctx, cancel := context.WithTimeout(context.Background(), steeringDecisionTimeout)
@@ -277,10 +424,10 @@ func (s *Service) routeActiveSession(acct *Account, pol chatPolicy, msg core.Inc
 			Questions: map[string]decision.Question{
 				"route": {
 					Type:         "choice",
-					Instructions: "判斷這則新訊息應該怎麼處理？",
+					Instructions: "判斷這批新訊息應該怎麼處理？操作者的新請求即使是回覆其他成員、沒有 @ 助理，也要處理。",
 					ChoiceCriteria: map[string]string{
 						RouteActionInject:         "是針對目前正在執行中任務的補充、澄清、線索或進度詢問，應在步驟間插入現有 session",
-						RouteActionNewSession:     "是另一個獨立的新問題或新任務，需要另開一個新的 session 處理",
+						RouteActionNewSession:     "是另一個獨立的新問題、新請求或新任務，需要另開一個新的 session 處理",
 						RouteActionIgnore:         "是與助理和目前任務都無關的閒聊、短回應或別人之間的對話，忽略即可",
 						RouteActionCancelOrModify: "使用者要求取消目前任務（例如不用了、算了）或大幅修改目標（例如改成查另一個）",
 					},
@@ -293,31 +440,32 @@ func (s *Service) routeActiveSession(acct *Account, pol chatPolicy, msg core.Inc
 		if err == nil && resp != nil {
 			if ans, ok := resp.Answers["route"]; ok {
 				if act := normalizeRouteAction(ans.Choice); act != "" {
-					return SessionRouteDecision{
-						Action:          act,
-						TargetSessionID: targetID,
-						IsModify:        act == RouteActionCancelOrModify && isModifyText(t),
-						Reason:          "decision_choice",
-					}
+					decided = SessionRouteDecision{Action: act, TargetSessionID: targetID,
+						IsModify: act == RouteActionCancelOrModify && isModifyText(t), Reason: "decision_choice", Judged: true}
+					haveDecision = true
 				}
 			}
-			if sa, okS := resp.Answers["same_task"]; okS {
-				if na, okN := resp.Answers["new_topic"]; okN {
-					same, nt := sa.Noul, na.Noul
-					if same >= 0.50 || (same >= nt && nt < 0.65) {
-						return SessionRouteDecision{Action: RouteActionInject, TargetSessionID: targetID, Reason: "decision_legacy_noul"}
+			if !haveDecision {
+				if sa, okS := resp.Answers["same_task"]; okS {
+					if na, okN := resp.Answers["new_topic"]; okN {
+						same, nt := sa.Noul, na.Noul
+						act := RouteActionNewSession
+						if same >= 0.50 || (same >= nt && nt < 0.65) {
+							act = RouteActionInject
+						}
+						decided = SessionRouteDecision{Action: act, TargetSessionID: targetID, Reason: "decision_legacy_noul", Judged: true}
+						haveDecision = true
 					}
-					return SessionRouteDecision{Action: RouteActionNewSession, TargetSessionID: targetID, Reason: "decision_legacy_noul"}
 				}
 			}
 		}
 	}
 
-	if acct != nil && s.Runner != nil {
+	if !haveDecision && acct != nil && s.Runner != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), steeringDecisionTimeout)
 		defer cancel()
 		raw, err := s.generateUtility(ctx, acct,
-			"You route a new Telegram message arriving while a session is running in the same chat. "+
+			"You route new Telegram messages arriving while a session is running in the same chat. "+
 				"Return strict JSON only: {\"action\":\"inject|new_session|ignore|cancel_or_modify\",\"session_id\":\"...\",\"is_modify\":false,\"reason\":\"...\"}.",
 			stateText)
 		if err == nil {
@@ -332,24 +480,64 @@ func (s *Service) routeActiveSession(acct *Account, pol chatPolicy, msg core.Inc
 						if out.Reason == "" {
 							out.Reason = "utility_json"
 						}
-						return out
+						out.Judged = true
+						decided = out
+						haveDecision = true
 					}
 				}
 			}
 		}
 	}
 
-	if allowed {
-		reason := "fallback_inject"
+	if !haveDecision {
+		reason := "routing_failed_no_model"
 		if decErr != nil {
-			reason = fmt.Sprintf("fallback_decision_error:%v", decErr)
+			reason = fmt.Sprintf("routing_failed:%v", decErr)
 		}
-		return SessionRouteDecision{Action: RouteActionInject, TargetSessionID: targetID, Reason: reason}
+		return SessionRouteDecision{TargetSessionID: targetID, Reason: reason, Failed: true}
 	}
-	if isGroupChat(msg.ChatType) && pol.Selective && !s.addressesBot(msg) {
-		return SessionRouteDecision{Action: RouteActionIgnore, Reason: "fallback_ignore"}
+
+	// Steering permission limits inject / cancel / modify only. It never
+	// turns a handle-worthy request into a silent drop.
+	if !allowed {
+		switch decided.Action {
+		case RouteActionCancelOrModify:
+			if decided.IsModify {
+				decided.Action = RouteActionNewSession
+				decided.IsModify = false
+			} else {
+				decided.Action = RouteActionIgnore
+			}
+			decided.Reason += "+steering_not_allowed"
+		case RouteActionInject:
+			if looksStandaloneRequest(t) {
+				decided.Action = RouteActionNewSession
+				decided.Reason += "+steering_not_allowed_standalone"
+			}
+		}
 	}
-	return SessionRouteDecision{Action: RouteActionNewSession, TargetSessionID: targetID, Reason: "fallback_new_session"}
+	return decided
+}
+
+// looksStandaloneRequest reports whether a message reads as a request that
+// can be handled on its own (as opposed to a pure supplement such as
+// 「補充一下」「還有」).
+func looksStandaloneRequest(text string) bool {
+	t := strings.TrimSpace(text)
+	if t == "" {
+		return false
+	}
+	for _, p := range []string{"補充", "另外", "還有", "對了", "而且", "更正", "補一下", "順便說"} {
+		if strings.HasPrefix(t, p) {
+			return false
+		}
+	}
+	for _, kw := range []string{"幫我", "幫幫", "請", "查", "看一下", "調閱", "為什麼", "怎麼", "如何", "修", "部署", "處理", "?", "？", "嗎"} {
+		if strings.Contains(t, kw) {
+			return true
+		}
+	}
+	return len([]rune(t)) >= 16
 }
 
 // cancelSession cancels a running session immediately using the existing

@@ -184,7 +184,7 @@ func TestSemanticSteeringSteerVsQueue(t *testing.T) {
 	}
 	lg := sr.logs(t)
 	if !strings.Contains(lg, "steering_decision chat=100 msg=2 decision=steer") ||
-		!strings.Contains(lg, "steering_decision chat=100 msg=3 decision=queue") {
+		!strings.Contains(lg, "steering_decision chat=100 msg=3 decision=new_session") {
 		t.Fatalf("missing steering_decision logs: %s", lg)
 	}
 	q.mu.Lock()
@@ -194,29 +194,39 @@ func TestSemanticSteeringSteerVsQueue(t *testing.T) {
 }
 
 func TestSemanticSteeringFallback(t *testing.T) {
-	// Decision error: legacy behavior steers.
+	// Decision error and no utility verdict: routing failed, so the message
+	// is neither injected nor consumed; it is re-evaluated later.
 	sr := startSemanticRun(t, &topicDecider{err: errors.New("boom")})
 	sr.mid("帳房能多開一個管理嗎", 2)
-	if d := sr.finish(t); len(d) != 1 {
-		t.Fatalf("error fallback should steer, got %+v", d)
+	time.Sleep(100 * time.Millisecond)
+	if d := sr.finish(t); len(d) != 0 {
+		t.Fatalf("failed routing must not inject, got %+v", d)
 	}
-	if lg := sr.logs(t); !strings.Contains(lg, "decision=steer") || !strings.Contains(lg, "fallback_decision_error") {
-		t.Fatalf("fallback log missing: %s", lg)
+	if lg := sr.logs(t); !strings.Contains(lg, "decision=failed") || !strings.Contains(lg, "routing_failed") {
+		t.Fatalf("failed routing log missing: %s", lg)
+	}
+	var st2 string
+	_ = sr.env.st.DB().QueryRow("SELECT turn_state FROM messages WHERE chat_id=100 AND tg_msg_id=2").Scan(&st2)
+	if st2 == "silent" {
+		t.Fatalf("unrouted message must not be marked silent")
 	}
 
 	// Decision disabled: legacy behavior steers, no decision call.
 	sr2 := startSemanticRun(t, nil)
 	_ = sr2.env.st.SetSetting("decision_provider", "off")
 	sr2.mid("帳房能多開一個管理嗎", 2)
-	if d := sr2.finish(t); len(d) != 1 {
-		t.Fatalf("disabled fallback should steer, got %+v", d)
+	time.Sleep(100 * time.Millisecond)
+	if d := sr2.finish(t); len(d) != 0 {
+		t.Fatalf("without a model verdict nothing should be injected, got %+v", d)
 	}
 
 	// Button press injects without calling decision; clear cancel ("先不用查了") triggers cancel_or_modify without calling decision.
 	dec := &topicDecider{}
 	sr3 := startSemanticRun(t, dec)
 	sr3.mid("[按鈕選擇] 確認", 3)
+	waitSteeringBuffered(t, sr3.svc, "a1", 100, 1)
 	sr3.mid("先不用查了，剛恢復了", 2)
+	waitSteeringBuffered(t, sr3.svc, "a1", 100, 1)
 	if d := sr3.finish(t); len(d) != 1 || d[0].Text != "[按鈕選擇] 確認" {
 		t.Fatalf("button should inject and cancel should abort without steering, got %+v", d)
 	}

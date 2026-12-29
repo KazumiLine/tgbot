@@ -168,6 +168,19 @@ func (s *Service) advanceWatermark(accountID string, chatID int64, msgID int) {
 	if s.Store == nil || msgID <= 0 {
 		return
 	}
+	// Never move past a message that was neither handled nor judged
+	// irrelevant by a model (e.g. routing failed).
+	h := s.holdState()
+	hkey := chatKey(accountID, chatID)
+	h.mu.Lock()
+	if msgID > h.maxSeen[hkey] {
+		h.maxSeen[hkey] = msgID
+	}
+	msgID = capWatermark(h, hkey, msgID)
+	h.mu.Unlock()
+	if msgID <= 0 {
+		return
+	}
 	res, err := s.Store.DB().Exec(
 		"UPDATE chat_policies SET last_processed_msg_id=? WHERE account_id=? AND chat_id=? AND COALESCE(last_processed_msg_id,0) < ?",
 		msgID, accountID, chatID, msgID)
@@ -296,9 +309,15 @@ func (s *Service) SampleIntervalChat(ctx context.Context, accountID string, chat
 	if chatType == "" {
 		chatType = "group"
 	}
+	buffered := s.bufferedMsgIDs(accountID, chatID)
 	msgs := make([]core.IncomingMessage, 0, len(entries))
 	maxID := wm
 	for _, e := range entries {
+		if buffered[e.TGMsgID] {
+			// Still inside a debounce window or waiting for re-routing:
+			// stop here so it is judged with its batch, not sampled early.
+			break
+		}
 		if e.TGMsgID > maxID {
 			maxID = e.TGMsgID
 		}
@@ -319,6 +338,9 @@ func (s *Service) SampleIntervalChat(ctx context.Context, accountID string, chat
 			IsOperator: acct.OperatorUserID != 0 && e.SenderID == acct.OperatorUserID,
 			At:         at,
 		})
+	}
+	if len(msgs) == 0 {
+		return 0
 	}
 	s.advanceWatermark(accountID, chatID, maxID)
 	s.dispatchTurnBatch(msgs, pol)

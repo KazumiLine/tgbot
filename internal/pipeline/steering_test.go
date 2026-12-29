@@ -9,9 +9,33 @@ import (
 
 	"tgagent/internal/agent"
 	"tgagent/internal/core"
+	"tgagent/internal/decision"
 	"tgagent/internal/memory"
 	"tgagent/internal/store"
 )
+
+// waitSteeringBuffered waits until the debounce window closed and n messages
+// were injected into a running session of the chat.
+func waitSteeringBuffered(t *testing.T, svc *Service, accountID string, chatID int64, n int) {
+	t.Helper()
+	q := svc.queueFor(accountID, chatID)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		c := 0
+		q.mu.Lock()
+		for _, sess := range q.sessions {
+			sess.mu.Lock()
+			c += len(sess.steering)
+			sess.mu.Unlock()
+		}
+		q.mu.Unlock()
+		if c >= n {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("steering message was not injected after the debounce window")
+}
 
 type steeringFakeRunner struct {
 	mu      sync.Mutex
@@ -87,6 +111,7 @@ func TestMidTurnSteeringAndUnreadRequeue(t *testing.T) {
 		Store:    st,
 		Memory:   mem,
 		Runner:   fr,
+		Decision: &decision.Service{Store: st, Override: &choiceDecider{choice: func(string) string { return RouteActionInject }}},
 		Pacing:   &PacingConfig{},
 		Debounce: &DebounceConfig{Min: 1 * time.Millisecond, Max: 2 * time.Millisecond},
 	}
@@ -107,6 +132,7 @@ func TestMidTurnSteeringAndUnreadRequeue(t *testing.T) {
 		AccountID: "a1", ChatID: 100, ChatType: "private",
 		SenderID: 100, SenderName: "Boss", Text: "change focus to B", MsgID: 2, IsOperator: true,
 	})
+	waitSteeringBuffered(t, svc, "a1", 100, 1)
 	close(releaseRun)
 
 	select {

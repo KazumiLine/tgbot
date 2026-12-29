@@ -105,10 +105,16 @@ func (s *Service) OnEdit(msg core.IncomingMessage) {
 	q := s.queueFor(msg.AccountID, msg.ChatID)
 	q.mu.Lock()
 	if replaceEdited(q.pending, msg) {
-		if s.addressesBot(msg) && !q.fast {
+		// An edit means the sender is still finishing the message: restart
+		// the quiet window so the batch is judged with the final text.
+		if s.addressesBot(msg) {
 			q.fast = true
-			s.schedulePendingLocked(chatKey(msg.AccountID, msg.ChatID), q, pol, s.fastTrackDelay())
 		}
+		delay := s.policyDebounceDelay(pol)
+		if q.fast {
+			delay = s.fastTrackDelay()
+		}
+		s.schedulePendingLocked(chatKey(msg.AccountID, msg.ChatID), q, pol, delay)
 		q.mu.Unlock()
 		logEdit("updated queued message; it will be evaluated with the edited text")
 		return
@@ -143,6 +149,18 @@ func (s *Service) OnEdit(msg core.IncomingMessage) {
 			return
 		}
 		sess.mu.Unlock()
+	}
+	for i := range q.queuedTurns {
+		if replaceEdited(q.queuedTurns[i], msg) {
+			q.mu.Unlock()
+			logEdit("updated queued turn; it will run with the edited text")
+			return
+		}
+	}
+	if replaceEdited(q.deferredRoute, msg) {
+		q.mu.Unlock()
+		logEdit("updated deferred message; it will be re-evaluated with the edited text")
+		return
 	}
 	if replaceEdited(q.steering, msg) {
 		q.mu.Unlock()
