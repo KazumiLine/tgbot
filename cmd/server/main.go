@@ -24,6 +24,7 @@ import (
 	"tgagent/internal/decision"
 	"tgagent/internal/inlinebot"
 	"tgagent/internal/jobs"
+	"tgagent/internal/letta"
 	"tgagent/internal/memory"
 	"tgagent/internal/pipeline"
 	"tgagent/internal/scheduler"
@@ -258,9 +259,30 @@ func run() error {
 	if n, err := jobHub.RecoverStale(); err == nil && n > 0 {
 		log.Printf("recovered %d stale running jobs from previous process", n)
 	}
+	lettaBlocks, err := letta.NewBlockStore(st)
+	if err != nil {
+		return err
+	}
+	_ = lettaBlocks.MigrateAllAccounts()
+	lettaSources, err := letta.NewSourceStore(st)
+	if err != nil {
+		return err
+	}
+	lettaToolRules, err := letta.NewToolRuleStore(st)
+	if err != nil {
+		return err
+	}
+	lettaSleepTime, err := letta.NewSleepTimeStore(st)
+	if err != nil {
+		return err
+	}
 	decSvc := &decision.Service{Store: st, Secrets: sec}
-	pipe := &pipeline.Service{Store: st, Secrets: sec, Memory: mem, Runner: runner, Scheduler: sched, Jobs: jobHub, Decision: decSvc}
+	pipe := &pipeline.Service{
+		Store: st, Secrets: sec, Memory: mem, Runner: runner, Scheduler: sched, Jobs: jobHub, Decision: decSvc,
+		LettaBlocks: lettaBlocks, LettaSources: lettaSources, LettaToolRules: lettaToolRules, LettaSleepTime: lettaSleepTime,
+	}
 	pipe.StartSampler(context.Background())
+	go pipe.RunSleepTimeLoop(context.Background())
 
 	saveSession := func(accountID string, session []byte) error {
 		enc, err := sec.EncryptBytes(session)
@@ -364,6 +386,9 @@ func run() error {
 			BrowserDir:      filepath.Join(cfg.DataDir, "browser-profile"),
 			CursorKey:       cursorKey,
 			Memory:          mem,
+			LettaBlocks:     lettaBlocks,
+			LettaSources:    lettaSources,
+			LettaToolRules:  lettaToolRules,
 			Vault:           vaultSvc,
 			Wallet:          &walletAdapter{svc: walletSvc, notify: pipe.NotifyOperator, accountID: accountID, pipe: pipe, st: st},
 			Schedule:        sched,
@@ -389,6 +414,18 @@ func run() error {
 		Store: st, Secrets: sec, DataDir: cfg.DataDir,
 		AdminUser: cfg.AdminUser, AdminPass: cfg.AdminPass,
 		TG: tgAdapter{m: tgMgr}, Wallet: walletSvc, Scheduler: sched, Memory: mem, Vault: vaultSvc, Jobs: jobHub,
+		LettaBlocks: lettaBlocks, LettaSources: lettaSources, LettaToolRules: lettaToolRules, LettaSleepTime: lettaSleepTime,
+		TriggerSleepTime: func(ctx context.Context, accountID string, chatID int64) error {
+			acct, err := pipe.LoadAccount(accountID)
+			if err != nil {
+				return err
+			}
+			ct := "group"
+			if chatID > 0 {
+				ct = "private"
+			}
+			return pipe.RunSleepTimeConsolidation(ctx, acct, chatID, ct)
+		},
 		RemoteBrowser:     remoteBrowser,
 		Static:            static,
 		OnSettingsChanged: inlineSvc.Reload,

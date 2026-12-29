@@ -10,6 +10,8 @@ import (
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
+
+	"tgagent/internal/letta"
 )
 
 // SteeringMessage is a new user message that arrived while the agent
@@ -45,6 +47,8 @@ type RunHooks struct {
 	// OnModelStart / OnModelEnd report each ReAct loop model invocation for live job tracking.
 	OnModelStart func(ctx context.Context, iter int, msgCount int)
 	OnModelEnd   func(ctx context.Context, iter int, durationMS int64, text string, toolCalls []string, promptTokens, completionTokens int)
+	// OnReasoning records inner-thoughts / reasoning content for admin debugging (Q7, never sent to Telegram).
+	OnReasoning  func(ctx context.Context, iter int, reasoning string)
 	// WrapUpReserve, if positive, triggers a graceful tool-less wrap-up
 	// ("time_budget") when ctx.Deadline() has <= WrapUpReserve remaining
 	// (for iter > 1). When zero, a default 90s reserve applies once the
@@ -141,6 +145,7 @@ type loopMiddleware struct {
 	lastPromptTokens     int
 	lastMsgCountAtReport int
 	summaryCache         tier2SummaryCache
+	memoryPressureWarned bool
 	currentStep          *stepCoordinator
 	modelStartAt         time.Time
 	runStartAt           time.Time
@@ -213,12 +218,14 @@ func (mw *loopMiddleware) BeforeModelRewriteState(
 		}
 	}
 
-	// 2. Tiered context overflow management using provider-reported prompt tokens.
-	limit := defaultContextTokenLimit
+	// 2. Letta sliding-window context management with MemGPT memory-pressure warning (Q4 B).
+	limit := 0
 	if hooks != nil && hooks.ContextTokenLimit > 0 {
 		limit = hooks.ContextTokenLimit
 	}
-	threshold := contextBudgetThreshold(limit, mw.modelName)
+	th := letta.ModelThresholdFor(mw.modelName, limit)
+	threshold := th.CompactionTokens()
+	warnThreshold := th.WarnTokens()
 	currentTokens := 0
 	if lastReportedPrompt > 0 {
 		currentTokens = lastReportedPrompt
@@ -227,6 +234,20 @@ func (mw *loopMiddleware) BeforeModelRewriteState(
 		}
 	} else {
 		currentTokens = estimateMessagesTokens(state.Messages)
+	}
+	if currentTokens >= warnThreshold && currentTokens <= threshold {
+		mw.mu.Lock()
+		alreadyWarned := mw.memoryPressureWarned
+		if !alreadyWarned {
+			mw.memoryPressureWarned = true
+		}
+		mw.mu.Unlock()
+		if !alreadyWarned {
+			state.Messages = append(state.Messages, schema.UserMessage(letta.MemoryPressureWarning(currentTokens, th.ContextWindow)))
+			if mw.runner != nil {
+				mw.runner.emit(acctID, "letta_memory_pressure_warn", fmt.Sprintf("tokens=%d limit=%d", currentTokens, th.ContextWindow))
+			}
+		}
 	}
 	if currentTokens > threshold {
 		evicted, saved := evictOlderToolResults(state.Messages, keepRecentToolMessages)
@@ -347,6 +368,19 @@ func (mw *loopMiddleware) AfterModelRewriteState(
 	iter := mw.iteration
 	startedAt := mw.modelStartAt
 	mw.mu.Unlock()
+	if last != nil && last.Role == schema.Assistant {
+		if reasoning, cleaned := extractInnerThoughts(last); reasoning != "" {
+			if cleaned != last.Content {
+				cp := *last
+				cp.Content = cleaned
+				state.Messages[len(state.Messages)-1] = &cp
+				last = &cp
+			}
+			if hooks := runHooksFromContext(ctx); hooks != nil && hooks.OnReasoning != nil {
+				hooks.OnReasoning(ctx, iter, reasoning)
+			}
+		}
+	}
 	if hooks := runHooksFromContext(ctx); hooks != nil && hooks.OnModelEnd != nil && last != nil {
 		var durMS int64
 		if !startedAt.IsZero() {

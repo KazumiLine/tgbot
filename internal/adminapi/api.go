@@ -19,6 +19,7 @@ import (
 
 	"tgagent/internal/core"
 	"tgagent/internal/jobs"
+	"tgagent/internal/letta"
 	"tgagent/internal/memory"
 	"tgagent/internal/scheduler"
 	"tgagent/internal/secrets"
@@ -60,8 +61,13 @@ type Server struct {
 	Wallet    *wallet.Service
 	Scheduler *scheduler.Service
 	Memory    *memory.Service
-	Vault     *vault.Service
-	Jobs      *jobs.Hub
+	Vault            *vault.Service
+	Jobs             *jobs.Hub
+	LettaBlocks      *letta.BlockStore
+	LettaSources     *letta.SourceStore
+	LettaToolRules   *letta.ToolRuleStore
+	LettaSleepTime   *letta.SleepTimeStore
+	TriggerSleepTime func(ctx context.Context, accountID string, chatID int64) error
 	Static    http.Handler
 
 	RemoteBrowser RemoteBrowserController
@@ -103,6 +109,30 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/model-profiles", s.auth(s.createProfile))
 	mux.HandleFunc("PUT /api/model-profiles/{id}", s.auth(s.updateProfile))
 	mux.HandleFunc("DELETE /api/model-profiles/{id}", s.auth(s.deleteProfile))
+	mux.HandleFunc("GET /api/letta/blocks", s.auth(s.listLettaBlocks))
+	mux.HandleFunc("POST /api/letta/blocks", s.auth(s.createLettaBlock))
+	mux.HandleFunc("PUT /api/letta/blocks/{id}", s.auth(s.updateLettaBlock))
+	mux.HandleFunc("DELETE /api/letta/blocks/{id}", s.auth(s.deleteLettaBlock))
+	mux.HandleFunc("GET /api/letta/blocks/{id}/versions", s.auth(s.listLettaBlockVersions))
+	mux.HandleFunc("POST /api/letta/blocks/{id}/rollback", s.auth(s.rollbackLettaBlock))
+	mux.HandleFunc("POST /api/letta/blocks/{id}/links", s.auth(s.linkLettaBlock))
+	mux.HandleFunc("DELETE /api/letta/blocks/{id}/links", s.auth(s.unlinkLettaBlock))
+	mux.HandleFunc("GET /api/letta/blocks/export-memfs", s.auth(s.exportLettaMemFS))
+	mux.HandleFunc("GET /api/letta/edit-log", s.auth(s.listLettaEditLog))
+	mux.HandleFunc("GET /api/letta/folders", s.auth(s.listLettaFolders))
+	mux.HandleFunc("POST /api/letta/folders", s.auth(s.createLettaFolder))
+	mux.HandleFunc("DELETE /api/letta/folders/{id}", s.auth(s.deleteLettaFolder))
+	mux.HandleFunc("GET /api/letta/folders/{id}/files", s.auth(s.listLettaFolderFiles))
+	mux.HandleFunc("POST /api/letta/folders/{id}/files", s.auth(s.importLettaFolderFile))
+	mux.HandleFunc("DELETE /api/letta/folders/{id}/files/{fileId}", s.auth(s.deleteLettaFolderFile))
+	mux.HandleFunc("GET /api/letta/context-overview", s.auth(s.getLettaContextOverview))
+	mux.HandleFunc("GET /api/letta/agentfile/export", s.auth(s.exportLettaAgentFile))
+	mux.HandleFunc("POST /api/letta/agentfile/import", s.auth(s.importLettaAgentFile))
+	mux.HandleFunc("GET /api/letta/sleeptime", s.auth(s.getLettaSleepTime))
+	mux.HandleFunc("PUT /api/letta/sleeptime", s.auth(s.saveLettaSleepTime))
+	mux.HandleFunc("POST /api/letta/sleeptime/run", s.auth(s.runLettaSleepTime))
+	mux.HandleFunc("GET /api/letta/tool-rules", s.auth(s.getLettaToolRules))
+	mux.HandleFunc("PUT /api/letta/tool-rules", s.auth(s.saveLettaToolRules))
 	mux.HandleFunc("GET /api/skills", s.auth(s.listSkills))
 	mux.HandleFunc("POST /api/skills", s.auth(s.createSkill))
 	mux.HandleFunc("PUT /api/skills/{id}", s.auth(s.updateSkill))

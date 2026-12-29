@@ -68,16 +68,17 @@ func TestHistoryCompressionKeepsStablePrefix(t *testing.T) {
 			if len(sumInputs) != 1 {
 				t.Fatalf("expected 1 compression, got %d", len(sumInputs))
 			}
-			if !strings.Contains(sumInputs[0], "msg-030") || strings.Contains(sumInputs[0], "msg-031") {
-				t.Fatalf("compression input should cover msg-001..msg-030: %s", sumInputs[0])
+			// Q4 B: Letta sliding-window (keepFraction=0.35): 40 msgs -> keep 14, evict msg-001..msg-026.
+			if !strings.Contains(sumInputs[0], "msg-026") || strings.Contains(sumInputs[0], "msg-027") {
+				t.Fatalf("compression input should cover msg-001..msg-026: %s", sumInputs[0])
 			}
 			h := histContents(env, tc.chat, tc.chatType)
-			if !strings.Contains(h[0], "摘要v1") || countContaining(h, "msg-") != 10 || countContaining(h, "msg-031") != 1 {
+			if !strings.Contains(h[0], "摘要v1") || countContaining(h, "msg-") != 14 || countContaining(h, "msg-027") != 1 {
 				t.Fatalf("unexpected history after compression: %q", h)
 			}
 
 			base := histContents(env, tc.chat, tc.chatType)
-			for i := 41; i <= 69; i++ {
+			for i := 41; i <= 65; i++ {
 				add(i)
 				env.svc.maybeCompact(context.Background(), acct, tc.chat)
 			}
@@ -88,7 +89,7 @@ func TestHistoryCompressionKeepsStablePrefix(t *testing.T) {
 			if !strings.HasPrefix(strings.Join(cur, "\n"), strings.Join(base[:len(base)-1], "\n")) || countContaining(cur, "msg-") != 39 {
 				t.Fatalf("prefix not stable while accumulating: %q", cur)
 			}
-			add(70)
+			add(66)
 			env.svc.maybeCompact(context.Background(), acct, tc.chat)
 			if len(sumInputs) != 2 {
 				t.Fatalf("expected 2nd compression, got %d", len(sumInputs))
@@ -96,11 +97,11 @@ func TestHistoryCompressionKeepsStablePrefix(t *testing.T) {
 			if !strings.Contains(sumInputs[1], "摘要v1") || !strings.Contains(sumInputs[1], "既有摘要") {
 				t.Fatalf("previous summary not merged: %s", sumInputs[1])
 			}
-			if !strings.Contains(sumInputs[1], "以較新的內容為準") {
+			if !strings.Contains(sumInputs[1], "以新對話為準") {
 				t.Fatalf("summary prompt lacks newer-wins rule: %s", sumInputs[1])
 			}
 			h = histContents(env, tc.chat, tc.chatType)
-			if !strings.Contains(h[0], "摘要v2") || countContaining(h, "msg-") != 10 {
+			if !strings.Contains(h[0], "摘要v2") || countContaining(h, "msg-") != 14 {
 				t.Fatalf("unexpected history after 2nd compression: %q", h)
 			}
 		})
@@ -129,11 +130,12 @@ func TestHistoryCompressionBatchJumpAndExistingSummary(t *testing.T) {
 		t.Fatalf("history should be summary + all 47 messages after it: %q", h)
 	}
 	env.svc.maybeCompact(context.Background(), acct, chat)
-	if len(inputs) != 1 || !strings.Contains(inputs[0], "舊摘要") || !strings.Contains(inputs[0], "new-37") || strings.Contains(inputs[0], "new-38") {
+	// 47 msgs with keepFraction=0.35 -> keep 16, evict new-01..new-31.
+	if len(inputs) != 1 || !strings.Contains(inputs[0], "舊摘要") || !strings.Contains(inputs[0], "new-31") || strings.Contains(inputs[0], "new-32") {
 		t.Fatalf("jump compression wrong: %q", inputs)
 	}
 	h = histContents(env, chat, "supergroup")
-	if !strings.Contains(h[0], "新摘要") || countContaining(h, "new-") != 10 || countContaining(h, "new-38") != 1 {
+	if !strings.Contains(h[0], "新摘要") || countContaining(h, "new-") != 16 || countContaining(h, "new-32") != 1 {
 		t.Fatalf("after jump compression: %q", h)
 	}
 }
@@ -157,8 +159,8 @@ func TestRunAgentCompressesBeforeBuildingHistory(t *testing.T) {
 	if err := env.svc.RunRoutine(context.Background(), *r); err != nil {
 		t.Fatal(err)
 	}
-	if seen != 10 {
-		t.Fatalf("run should see the 10 kept messages, saw %d", seen)
+	if seen != 14 {
+		t.Fatalf("run should see the 14 sliding-window kept messages, saw %d", seen)
 	}
 	sum, _ := env.svc.Memory.GetSummary("a1", 7)
 	if sum != "摘要" {

@@ -11,6 +11,7 @@ import { ChatDefaultsPage } from './pages/ChatSampling';
 import WalletsPage from './pages/Wallets';
 import { PeoplePage } from './pages/People';
 import { VaultPage } from './pages/Vault';
+import { LettaBlocksPage, LettaEditLogPage, LettaFoldersPage, LettaOpsPage } from './pages/Letta';
 import { ApprovalGrantsPage, MemoriesPage, ObservabilityPage, RoutinesPage, SettingsPage } from './pages/Ops';
 
 const NAV = [
@@ -33,8 +34,12 @@ const GROUPS = [
   {
     key: 'memory-persona',
     tabs: [
-      { key: 'memories', label: '記憶（TG 審核）' },
+      { key: 'blocks', label: '核心記憶區塊' },
+      { key: 'memories', label: '歸檔記憶' },
       { key: 'skills', label: '人格 / Skills' },
+      { key: 'folders', label: '知識庫資料夾' },
+      { key: 'edit-log', label: '記憶編輯紀錄' },
+      { key: 'letta-ops', label: '上下文與設定' },
     ],
   },
   {
@@ -319,7 +324,11 @@ export default function App() {
             {view === 'mcp' && <McpPage {...scoped} />}
             {view === 'wallets' && <WalletsPage />}
             {view === 'routines' && <RoutinesPage {...scoped} />}
+            {view === 'blocks' && <LettaBlocksPage {...scoped} />}
             {view === 'memories' && <MemoriesPage {...scoped} />}
+            {view === 'folders' && <LettaFoldersPage {...scoped} />}
+            {view === 'edit-log' && <LettaEditLogPage {...scoped} />}
+            {view === 'letta-ops' && <LettaOpsPage {...scoped} />}
             {view === 'people' && <PeoplePage {...scoped} />}
             {view === 'vault' && <VaultPage accounts={accounts} />}
             {view === 'grants' && <ApprovalGrantsPage />}

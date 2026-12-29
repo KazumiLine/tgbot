@@ -114,6 +114,10 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	s.ensureLettaStores()
+	if s.LettaBlocks != nil {
+		_, _ = s.LettaBlocks.EnsurePersonaBlock(id, in.Persona)
+	}
 	writeJSON(w, 200, map[string]any{"id": id})
 }
 
@@ -145,6 +149,10 @@ func (s *Server) updateAccount(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, err)
 		return
+	}
+	s.ensureLettaStores()
+	if s.LettaBlocks != nil {
+		_ = s.LettaBlocks.SyncPersonaFromAccount(r.PathValue("id"), in.Persona, "admin")
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }

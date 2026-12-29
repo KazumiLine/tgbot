@@ -20,6 +20,7 @@ import (
 	"tgagent/internal/core"
 	"tgagent/internal/decision"
 	"tgagent/internal/jobs"
+	"tgagent/internal/letta"
 	"tgagent/internal/memory"
 	"tgagent/internal/scheduler"
 	"tgagent/internal/secrets"
@@ -60,8 +61,13 @@ type Service struct {
 	Memory    *memory.Service
 	Runner    RunnerIface
 	Scheduler *scheduler.Service
-	Jobs      *jobs.Hub
-	Decision  *decision.Service
+	Jobs           *jobs.Hub
+	Decision       *decision.Service
+	LettaBlocks    *letta.BlockStore
+	LettaSources   *letta.SourceStore
+	LettaToolRules *letta.ToolRuleStore
+	LettaSleepTime *letta.SleepTimeStore
+	lettaOnce      sync.Once
 
 	BridgeFor func(accountID string) (core.Bridge, bool)
 	// Wallet/payment approval callbacks (wired in main).
@@ -1002,6 +1008,16 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	// Handoff execution + tool narrowing selector injection.
 	depth := opts.handoffDepth
 	deps.HandoffDepth = depth
+	s.ensureLetta()
+	if deps.LettaBlocks == nil {
+		deps.LettaBlocks = s.LettaBlocks
+	}
+	if deps.LettaSources == nil {
+		deps.LettaSources = s.LettaSources
+	}
+	if deps.LettaToolRules == nil {
+		deps.LettaToolRules = s.LettaToolRules
+	}
 	deps.Handoff = func(hctx context.Context, htc core.ToolContext, to, task, bounds, expected string) (string, error) {
 		return s.handoff(hctx, htc, to, task, bounds, expected, depth)
 	}
@@ -1040,6 +1056,11 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	defer s.clearActive(acct.ID, runID)
 
 	if s.Jobs != nil {
+		deps.OnMemoryEdit = func(rID string) {
+			if rID == runID {
+				s.Jobs.RecordMemoryEdit(runID, 1)
+			}
+		}
 		deps.OnToolStart = func(rID, toolName, argsJSON string) {
 			if rID != runID {
 				return
@@ -1102,9 +1123,7 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		CheckLoopStop:     func() string { return deps.LoopStopReason(runID) },
 		ContextTokenLimit: limit,
 		Summarize: func(sctx context.Context, text string) (string, error) {
-			return s.generateUtility(sctx, acct,
-				"Summarize these earlier conversation turns concisely, preserving key facts, IDs, errors, and decisions.",
-				text)
+			return s.generateUtility(sctx, acct, letta.SelfSummarizerSystemPrompt, text)
 		},
 	}
 	if progress != nil {
@@ -1149,10 +1168,16 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 			if pt > 0 || ct > 0 {
 				parts = append(parts, fmt.Sprintf("tokens=%d/%d", pt, ct))
 			}
+			if pt > 0 {
+				s.Jobs.RecordContextTokens(runID, pt)
+			}
 			s.Jobs.RecordStep(runID, iter, "model_end", "", strings.Join(parts, " · "), durMS, false)
 			if strings.TrimSpace(content) != "" && len(toolCalls) > 0 {
 				s.Jobs.RecordStep(runID, iter, "assistant_text", "", content, 0, false)
 			}
+		}
+		hooks.OnReasoning = func(_ context.Context, iter int, reasoning string) {
+			s.Jobs.RecordStepWithReasoning(runID, iter, "thought", "", "內心獨白", reasoning, 0, false)
 		}
 	}
 	if cursorOutcomeTestHook != nil {
@@ -1295,13 +1320,9 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		}
 	}
 	s.maybeCompact(ctx, acct, msg.ChatID)
-	// Auto-learning: operator conversations only, async after reply.
-	if !opts.skipLearning && msg.IsOperator {
-		go func() {
-			lctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-			defer cancel()
-			s.learnFromRun(lctx, acct, msg, text)
-		}()
+	// Q5 B: Sleep-time background consolidation replaces per-turn learnFromRun.
+	if !opts.skipLearning {
+		s.recordSleepTimeTurn(acct, msg.ChatID, msg.ChatType)
 	}
 	return text, nil
 }
@@ -1508,6 +1529,13 @@ func (s *Service) turnTailContext(acct *Account, msg core.IncomingMessage, batch
 	if pc := s.personContextBatch(acct, msg, batch); pc != "" {
 		parts = append(parts, pc)
 	}
+	// Mutable Letta core memory blocks (including persona, working_notes, shared blocks)
+	// live in the volatile tail so edits never invalidate the cached prompt prefix.
+	if _, mutable := s.lettaBlocksSplit(acct, msg.ChatID); len(mutable) > 0 {
+		if xml := letta.CompileBlocks(mutable, true); xml != "" {
+			parts = append(parts, xml)
+		}
+	}
 	// Focus block goes last so the tail still starts with the identity
 	// block (prompt-cache tests and layout rely on that marker).
 	if focus := s.groupTurnFocus(msg, batch); focus != "" {
@@ -1526,10 +1554,46 @@ const (
 	historyKeepVerbatim = 10
 )
 
-// maybeCompact folds older messages into the chat summary once the
-// messages after the summary point reach historyCompressAt.
+// maybeCompact implements Letta sliding-window compaction + self-summarizer (Q4 B).
+// It evicts older messages once either message count or estimated token usage
+// crosses the model threshold, rolling them into the persisted chat summary.
 func (s *Service) maybeCompact(ctx context.Context, acct *Account, chatID int64) {
-	s.compact(ctx, acct, chatID, historyKeepVerbatim, historyCompressAt)
+	prev, upTo := s.Memory.GetSummary(acct.ID, chatID)
+	old, err := s.Memory.After(acct.ID, chatID, upTo)
+	if err != nil || len(old) <= historyKeepVerbatim {
+		return
+	}
+	modelName := ""
+	if prof, perr := s.LoadProfile(acct.ModelProfileID); perr == nil && prof != nil {
+		modelName = prof.Model
+	}
+	th := letta.ModelThresholdFor(modelName, 0)
+	estTokens := letta.EstimateTokens(prev)
+	sliding := make([]letta.SlidingMsg, len(old))
+	for i, e := range old {
+		tok := letta.EstimateTokens(e.Content) + 4
+		estTokens += tok
+		sliding[i] = letta.SlidingMsg{Role: e.Role, Tokens: tok}
+	}
+	// Trigger when either token budget reaches compaction threshold or raw message count >= historyCompressAt.
+	if estTokens < th.CompactionTokens() && len(old) < historyCompressAt {
+		return
+	}
+	start, end := letta.SelectEvictionCutoff(sliding, th.KeepFraction, historyKeepVerbatim)
+	if end <= start || end > len(old) {
+		return
+	}
+	toSummarize := old[start:end]
+	var transcript strings.Builder
+	for _, e := range toSummarize {
+		fmt.Fprintf(&transcript, "%s: %s\n", e.Sender, e.Content)
+	}
+	payload := letta.FormatSelfSummaryInput(prev, transcript.String())
+	out, err := s.generateUtility(ctx, acct, letta.SelfSummarizerSystemPrompt, payload)
+	if err != nil || strings.TrimSpace(out) == "" {
+		return
+	}
+	_ = s.Memory.SetSummary(acct.ID, chatID, toSummarize[len(toSummarize)-1].ID, strings.TrimSpace(out))
 }
 
 // compact summarizes all but the last keepRecent messages after the

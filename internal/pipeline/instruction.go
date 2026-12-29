@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"tgagent/internal/core"
+	"tgagent/internal/letta"
 )
 
 // Three-layer instruction limits (runes). Over-limit layers are
@@ -47,12 +48,29 @@ func (s *Service) buildInstruction(acct *Account, msg core.IncomingMessage, pol 
 		sb.WriteString("\n" +
 			s.truncateLayer("global", g, GlobalInstructionLimit) + "\n\n")
 	}
-	persona := acct.Persona
-	if strings.TrimSpace(persona) == "" {
-		persona = "你透過 Telegram 與人對話，用自然口語的方式聊天，不自稱 AI、機器人或助理。"
+	readOnlyBlocks, mutableBlocks := s.lettaBlocksSplit(acct, msg.ChatID)
+	hasMutablePersona := false
+	for _, b := range mutableBlocks {
+		if b.Label == letta.PersonaBlockLabel {
+			hasMutablePersona = true
+			break
+		}
 	}
-	sb.WriteString("\n" +
-		s.truncateLayer("persona", persona, PersonaInstructionLimit) + "\n\n")
+	if hasMutablePersona {
+		sb.WriteString("\n你的核心人格（persona）與可編輯記憶區塊位於本輪脈絡的 <memory_blocks> 中；可在全域指令允許範圍內使用 core_memory_append / core_memory_replace / memory_insert / memory_rethink 即時調整。\n\n")
+	} else {
+		persona := acct.Persona
+		if strings.TrimSpace(persona) == "" {
+			persona = "你透過 Telegram 與人對話，用自然口語的方式聊天，不自稱 AI、機器人或助理。"
+		}
+		sb.WriteString("\n" +
+			s.truncateLayer("persona", persona, PersonaInstructionLimit) + "\n\n")
+	}
+	if len(readOnlyBlocks) > 0 {
+		if roXML := letta.CompileBlocks(readOnlyBlocks, false); roXML != "" {
+			sb.WriteString(roXML + "\n\n")
+		}
+	}
 
 	if strings.TrimSpace(pol.Rules) != "" {
 		sb.WriteString("\n" +

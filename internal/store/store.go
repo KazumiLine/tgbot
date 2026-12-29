@@ -215,10 +215,20 @@ func (s *Store) migrate() error {
 		{"chat_policies", "lookback_count", `ALTER TABLE chat_policies ADD COLUMN lookback_count INTEGER NOT NULL DEFAULT 0`},
 		{"chat_policies", "max_concurrent_sessions", `ALTER TABLE chat_policies ADD COLUMN max_concurrent_sessions INTEGER NOT NULL DEFAULT 0`},
 		{"chat_policies", "last_processed_msg_id", `ALTER TABLE chat_policies ADD COLUMN last_processed_msg_id INTEGER NOT NULL DEFAULT 0`},
+		// Letta metrics & inner-thoughts logging (Q7) + archival tags (Q3 B).
+		{"agent_jobs", "memory_edits", `ALTER TABLE agent_jobs ADD COLUMN memory_edits INTEGER NOT NULL DEFAULT 0`},
+		{"agent_jobs", "context_tokens", `ALTER TABLE agent_jobs ADD COLUMN context_tokens INTEGER NOT NULL DEFAULT 0`},
+		{"agent_job_steps", "reasoning", `ALTER TABLE agent_job_steps ADD COLUMN reasoning TEXT NOT NULL DEFAULT ''`},
+		{"memories", "tags_json", `ALTER TABLE memories ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'`},
 	} {
 		if err := s.ensureColumn(c.table, c.column, c.ddl); err != nil {
 			return fmt.Errorf("migrate %s.%s: %w", c.table, c.column, err)
 		}
+	}
+	// Q3 B one-time idempotent migration: promote pre-existing pending memories to approved.
+	if s.GetSetting("letta_migrated_pending_memories") == "" {
+		_, _ = s.db.Exec(`UPDATE memories SET status='approved' WHERE status='pending'`)
+		_ = s.SetSetting("letta_migrated_pending_memories", "1")
 	}
 	return nil
 }

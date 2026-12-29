@@ -31,6 +31,7 @@ const STEP_KIND_LABELS: Record<string, { label: string; tone: 'ok' | 'warn' | 'e
   tool_start: { label: '工具呼叫', tone: 'warn' },
   tool_end: { label: '工具結果', tone: 'ok' },
   assistant_text: { label: '進度回覆', tone: 'muted' },
+  thought: { label: '內心獨白', tone: 'muted' },
   status: { label: '狀態變更', tone: 'warn' },
   error: { label: '錯誤', tone: 'err' },
   plan_skip: { label: '不規劃，直接處理', tone: 'muted' },
@@ -389,6 +390,7 @@ export default function JobsPage() {
                     <div><span className="muted small">耗時</span><div className="mono small">{formatDuration(selectedJob.started_at, selectedJob.finished_at, nowMs)}</div></div>
                     <div><span className="muted small">Loop / 工具</span><div className="mono small">{selectedJob.iteration_count} 輪 / {selectedJob.tool_call_count} 次</div></div>
                     <div><span className="muted small">帳號 / Chat</span><div className="mono small">{selectedJob.account_id} / {selectedJob.chat_id || '—'}</div></div>
+                    <div><span className="muted small">記憶編輯 / 上下文 Token</span><div className="mono small">{selectedJob.memory_edits ?? 0} 次 / {(selectedJob.context_tokens ?? 0).toLocaleString()}</div></div>
                   </div>
 
                   {selectedJob.user_prompt && (
@@ -442,7 +444,13 @@ export default function JobsPage() {
                                 {formatTime(st.created_at)}
                               </div>
                             </div>
-                            {st.summary && <div className="step-summary pre-wrap mono small">{st.summary}</div>}
+                            {st.summary && !st.reasoning && <div className="step-summary pre-wrap mono small">{st.summary}</div>}
+                            {st.reasoning && (
+                              <details className="step-summary" style={{ marginTop: 4 }}>
+                                <summary className="small muted" style={{ cursor: 'pointer' }}>展開內心獨白（僅後台除錯可見）</summary>
+                                <div className="pre-wrap mono small" style={{ marginTop: 6 }}>{st.reasoning}</div>
+                              </details>
+                            )}
                           </div>
                         );
                       })}

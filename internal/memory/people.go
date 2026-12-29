@@ -2,6 +2,7 @@ package memory
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -23,8 +24,9 @@ type Person struct {
 	Username     string `json:"username"`
 	Role         string `json:"role"`
 	TrustLevel   string `json:"trust_level"`
-	PublicNotes  string `json:"public_notes"`
-	PrivateNotes string `json:"private_notes"`
+	PublicNotes  string            `json:"public_notes"`
+	PrivateNotes string            `json:"private_notes"`
+	Properties   map[string]string `json:"properties,omitempty"`
 	Source       string `json:"source"`
 	FirstSeenAt  string `json:"first_seen_at"`
 	LastSeenAt   string `json:"last_seen_at"`
@@ -39,6 +41,7 @@ type PersonPatch struct {
 	TrustLevel   *string
 	PublicNotes  *string
 	PrivateNotes *string
+	Properties   map[string]string // non-nil replaces/merges properties
 }
 
 // TrustLevels are the allowed trust_level values.
@@ -67,18 +70,43 @@ CREATE INDEX IF NOT EXISTS idx_people_username ON people(account_id, username);
 
 func (s *Service) migratePeople() {
 	_, _ = s.st.DB().Exec(peopleSchema)
+	// Add properties JSON KV column idempotently (Q2 A).
+	rows, err := s.st.DB().Query(`PRAGMA table_info(people)`)
+	if err == nil {
+		hasProps := false
+		for rows.Next() {
+			var cid int
+			var name, typ string
+			var nn, pk int
+			var dflt sql.NullString
+			if rows.Scan(&cid, &name, &typ, &nn, &dflt, &pk) == nil && name == "properties" {
+				hasProps = true
+			}
+		}
+		rows.Close()
+		if !hasProps {
+			_, _ = s.st.DB().Exec(`ALTER TABLE people ADD COLUMN properties TEXT NOT NULL DEFAULT '{}'`)
+		}
+	}
 }
 
-const personCols = `account_id,tg_user_id,display_name,username,role,trust_level,public_notes,private_notes,source,first_seen_at,last_seen_at,updated_at`
+const personCols = `account_id,tg_user_id,display_name,username,role,trust_level,public_notes,private_notes,properties,source,first_seen_at,last_seen_at,updated_at`
 
 type rowScanner interface{ Scan(dest ...any) error }
 
 func scanPerson(r rowScanner) (*Person, error) {
 	var p Person
+	var propsJSON string
 	err := r.Scan(&p.AccountID, &p.TGUserID, &p.DisplayName, &p.Username, &p.Role, &p.TrustLevel,
-		&p.PublicNotes, &p.PrivateNotes, &p.Source, &p.FirstSeenAt, &p.LastSeenAt, &p.UpdatedAt)
+		&p.PublicNotes, &p.PrivateNotes, &propsJSON, &p.Source, &p.FirstSeenAt, &p.LastSeenAt, &p.UpdatedAt)
 	if err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(propsJSON) != "" && propsJSON != "{}" {
+		var m map[string]string
+		if json.Unmarshal([]byte(propsJSON), &m) == nil && len(m) > 0 {
+			p.Properties = m
+		}
 	}
 	return &p, nil
 }
@@ -254,6 +282,19 @@ func (s *Service) UpsertPerson(accountID string, tgUserID int64, patch PersonPat
 		sets = append(sets, f.col+"=?")
 		args = append(args, val)
 	}
+	if patch.Properties != nil {
+		clean := make(map[string]string, len(patch.Properties))
+		for k, v := range patch.Properties {
+			k = strings.TrimSpace(k)
+			v = strings.TrimSpace(v)
+			if k != "" && v != "" {
+				clean[k] = v
+			}
+		}
+		raw, _ := json.Marshal(clean)
+		sets = append(sets, "properties=?")
+		args = append(args, string(raw))
+	}
 	args = append(args, accountID, tgUserID)
 	if _, err := tx.Exec(`UPDATE people SET `+strings.Join(sets, ",")+` WHERE account_id=? AND tg_user_id=?`, args...); err != nil {
 		return nil, err
@@ -262,6 +303,39 @@ func (s *Service) UpsertPerson(accountID string, tgUserID int64, patch PersonPat
 		return nil, err
 	}
 	return s.GetPerson(accountID, tgUserID)
+}
+
+// UpdatePersonPublic lets the agent update ONLY public_notes and custom
+// properties on a person (Q2 A). role, trust_level, and private_notes are
+// strictly operator-only and are never modified here.
+func (s *Service) UpdatePersonPublic(accountID string, tgUserID int64, publicNotes *string, mergeProps map[string]string, source string) (*Person, error) {
+	if accountID == "" || tgUserID == 0 {
+		return nil, fmt.Errorf("account_id and tg_user_id are required")
+	}
+	cur, err := s.GetPerson(accountID, tgUserID)
+	var merged map[string]string
+	if len(mergeProps) > 0 {
+		merged = make(map[string]string)
+		if err == nil && cur != nil {
+			for k, v := range cur.Properties {
+				merged[k] = v
+			}
+		}
+		for k, v := range mergeProps {
+			k = strings.TrimSpace(k)
+			v = strings.TrimSpace(v)
+			if k == "" {
+				continue
+			}
+			if v == "" {
+				delete(merged, k)
+			} else {
+				merged[k] = v
+			}
+		}
+	}
+	patch := PersonPatch{PublicNotes: publicNotes, Properties: merged}
+	return s.UpsertPerson(accountID, tgUserID, patch, source)
 }
 
 // DeletePerson removes a person record.

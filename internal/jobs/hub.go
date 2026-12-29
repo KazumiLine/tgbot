@@ -94,7 +94,13 @@ func (h *Hub) StartJob(parent context.Context, j store.AgentJob) (context.Contex
 
 // RecordStep appends one ReAct loop step, updates job counters/updated_at,
 // and broadcasts the step (plus job_updated when counters change).
+// RecordStep appends one ReAct loop step without reasoning.
 func (h *Hub) RecordStep(jobID string, iteration int, kind, toolName, summary string, durationMS int64, isError bool) {
+	h.RecordStepWithReasoning(jobID, iteration, kind, toolName, summary, "", durationMS, isError)
+}
+
+// RecordStepWithReasoning appends one ReAct loop step with optional inner-thought reasoning (admin-only).
+func (h *Hub) RecordStepWithReasoning(jobID string, iteration int, kind, toolName, summary, reasoning string, durationMS int64, isError bool) {
 	if h == nil || jobID == "" {
 		return
 	}
@@ -105,6 +111,10 @@ func (h *Hub) RecordStep(jobID string, iteration int, kind, toolName, summary st
 		limit = 4000
 	}
 	cleanSummary := TruncateRunes(RedactToolSummary(toolName, summary), limit)
+	cleanReasoning := ""
+	if strings.TrimSpace(reasoning) != "" {
+		cleanReasoning = TruncateRunes(RedactText(strings.TrimSpace(reasoning)), 4000)
+	}
 	now := store.Now()
 
 	var (
@@ -137,6 +147,7 @@ func (h *Hub) RecordStep(jobID string, iteration int, kind, toolName, summary st
 		Kind:       kind,
 		ToolName:   toolName,
 		Summary:    cleanSummary,
+		Reasoning:  cleanReasoning,
 		DurationMS: durationMS,
 		IsError:    isError,
 		CreatedAt:  now,
@@ -153,6 +164,50 @@ func (h *Hub) RecordStep(jobID string, iteration int, kind, toolName, summary st
 	h.broadcast(Event{Type: "step", Step: &stepCopy, Job: updatedJob})
 	if countersBump && updatedJob != nil {
 		h.broadcast(Event{Type: "job_updated", Job: updatedJob})
+	}
+}
+
+// RecordMemoryEdit increments memory_edits on an active job (Q7/Letta metrics).
+func (h *Hub) RecordMemoryEdit(jobID string, delta int) {
+	if h == nil || jobID == "" || delta <= 0 {
+		return
+	}
+	var updated *store.AgentJob
+	h.mu.Lock()
+	if aj, ok := h.active[jobID]; ok {
+		aj.job.MemoryEdits += delta
+		aj.job.UpdatedAt = store.Now()
+		cp := aj.job
+		updated = &cp
+	}
+	h.mu.Unlock()
+	if h.store != nil {
+		h.store.IncrementAgentJobMemoryEdits(jobID, delta)
+	}
+	if updated != nil {
+		h.broadcast(Event{Type: "job_updated", Job: updated})
+	}
+}
+
+// RecordContextTokens updates peak context_tokens on an active job.
+func (h *Hub) RecordContextTokens(jobID string, tokens int) {
+	if h == nil || jobID == "" || tokens <= 0 {
+		return
+	}
+	var updated *store.AgentJob
+	h.mu.Lock()
+	if aj, ok := h.active[jobID]; ok && tokens > aj.job.ContextTokens {
+		aj.job.ContextTokens = tokens
+		aj.job.UpdatedAt = store.Now()
+		cp := aj.job
+		updated = &cp
+	}
+	h.mu.Unlock()
+	if h.store != nil {
+		h.store.UpdateAgentJobContextTokens(jobID, tokens)
+	}
+	if updated != nil {
+		h.broadcast(Event{Type: "job_updated", Job: updated})
 	}
 }
 

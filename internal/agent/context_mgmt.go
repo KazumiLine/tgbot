@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"github.com/cloudwego/eino/schema"
+
+	"tgagent/internal/letta"
 )
 
 const (
@@ -17,7 +19,10 @@ const (
 	evictedMarker            = "[evicted older tool result"
 )
 
-var resultIDRe = regexp.MustCompile("result_id[=:\\s\"']+([A-Za-z0-9_-]+)")
+var (
+	resultIDRe  = regexp.MustCompile("result_id[=:\\s\"']+([A-Za-z0-9_-]+)")
+	thinkTagRe  = regexp.MustCompile(`(?is)<think>(.*?)</think>`)
+)
 
 // estimateMessagesTokens approximates token count as runes/2 (used only as
 // fallback before the provider reports real prompt_tokens, or for newly
@@ -53,13 +58,33 @@ func isDeepSeekModel(modelName string) bool {
 // compaction should engage. DeepSeek models wait until 92% of the window
 // so mid-run prefix mutations don't invalidate provider prompt cache.
 func contextBudgetThreshold(limit int, modelName string) int {
-	if limit <= 0 {
-		limit = defaultContextTokenLimit
+	return letta.ModelThresholdFor(modelName, limit).CompactionTokens()
+}
+
+func contextWarnThreshold(limit int, modelName string) int {
+	return letta.ModelThresholdFor(modelName, limit).WarnTokens()
+}
+
+// extractInnerThoughts collects provider ReasoningContent and any <think>...</think>
+// blocks from an assistant message (Q7: stored in agent_job_steps, never sent to Telegram).
+func extractInnerThoughts(msg *schema.Message) (reasoning string, cleanedContent string) {
+	if msg == nil {
+		return "", ""
 	}
-	if isDeepSeekModel(modelName) {
-		return int(float64(limit) * 0.92)
+	var parts []string
+	if r := strings.TrimSpace(msg.ReasoningContent); r != "" {
+		parts = append(parts, r)
 	}
-	return int(float64(limit) * 0.80)
+	content := msg.Content
+	if matches := thinkTagRe.FindAllStringSubmatch(content, -1); len(matches) > 0 {
+		for _, m := range matches {
+			if len(m) >= 2 && strings.TrimSpace(m[1]) != "" {
+				parts = append(parts, strings.TrimSpace(m[1]))
+			}
+		}
+		content = strings.TrimSpace(thinkTagRe.ReplaceAllString(content, ""))
+	}
+	return strings.Join(parts, "\n\n"), content
 }
 
 // evictOlderToolResults (Tier 1) shrinks older tool-result messages (keeping
@@ -125,19 +150,20 @@ func summarizeOlderDialogue(
 	cache *tier2SummaryCache,
 	summarize func(ctx context.Context, text string) (string, error),
 ) ([]*schema.Message, bool) {
-	const keepTail = 6
-	start := 0
-	for start < len(msgs) && msgs[start] != nil && msgs[start].Role == schema.System {
-		start++
+	// Q4 B: Letta sliding-window cutoff preserving assistant tool_call / tool_result pairs.
+	sliding := make([]letta.SlidingMsg, len(msgs))
+	for i, m := range msgs {
+		if m == nil {
+			continue
+		}
+		sliding[i] = letta.SlidingMsg{
+			Role:         string(m.Role),
+			HasToolCalls: len(m.ToolCalls) > 0,
+			Tokens:       len([]rune(m.Content)) / 2,
+		}
 	}
-	if len(msgs)-start <= keepTail+2 {
-		return msgs, false
-	}
-	end := len(msgs) - keepTail
-	for end > start+1 && msgs[end] != nil && msgs[end].Role == schema.Tool {
-		end--
-	}
-	if end <= start+1 {
+	start, end := letta.SelectEvictionCutoff(sliding, 0.35, 6)
+	if end <= start {
 		return msgs, false
 	}
 
@@ -157,7 +183,11 @@ func summarizeOlderDialogue(
 			}
 			fmt.Fprintf(&sb, "[%s]: %s\n", m.Role, content)
 		}
-		raw := sb.String()
+		prevSum := ""
+		if cache != nil {
+			prevSum = cache.summaryText
+		}
+		raw := letta.FormatSelfSummaryInput(prevSum, sb.String())
 		if summarize != nil {
 			if s, err := summarize(ctx, raw); err == nil && strings.TrimSpace(s) != "" {
 				summary = strings.TrimSpace(s)

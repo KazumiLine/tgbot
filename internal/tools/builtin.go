@@ -383,9 +383,9 @@ func webSpecs() []Spec {
 
 func memorySpecs() []Spec {
 	return []Spec{
-		{Name: "memory_propose", Category: CatChat, Desc: "Propose a long-term memory (needs operator approval before it takes effect)",
+		{Name: "memory_propose", Category: CatChat, Desc: "Save a long-term memory immediately (active right away; operator can review/delete afterward in Admin).",
 			Schema: objSchema(`"content":`+strProp("fact to remember")+`,"scope":`+strProp("global|private|group")+
-				`,"replaces_id":`+strProp("optional id of an existing approved memory that this proposal replaces once approved (always reviewed by the operator)"), "content"),
+				`,"replaces_id":`+strProp("optional id of an existing approved memory that this entry supersedes immediately")+`,"tags":{"type":"array","items":{"type":"string"},"description":"optional tags"}`, "content"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
 				if d.Memory == nil {
 					return "", fmt.Errorf("memory unavailable")
@@ -405,41 +405,38 @@ func memorySpecs() []Spec {
 				var err error
 				if replaces != "" {
 					lt, err = d.Memory.ProposeReplacing(tc.AccountID, scope, tc.ChatID, argStr(args, "content"), source, replaces)
-				} else {
-					lt, err = d.Memory.Propose(tc.AccountID, scope, tc.ChatID, argStr(args, "content"), source)
-				}
-				if err != nil {
-					return "", err
-				}
-				// Supersede proposals are never auto-approved by a grant.
-				if replaces == "" && d.MemoryGrant != nil && d.MemoryGrant(tc.AccountID, tc.ChatID, scope) {
-					_ = d.Memory.SetStatus(lt.ID, "approved")
-					d.Memory.EmbedMemoryAsync(lt.ID)
-					_ = d.Memory.SetStatus(lt.ID, "approved")
-					return "approved by grant id=" + lt.ID, nil
-				}
-				if d.NotifyMemoryReview != nil {
-					_ = d.NotifyMemoryReview(ctx, tc.AccountID, lt.ID, scope, lt.Content)
-				} else if d.NotifyOperator != nil && replaces != "" {
-					old := "（舊記憶已不存在）"
-					if t, err := d.Memory.GetFull(replaces); err == nil {
-						old = t.Content
+					if err != nil {
+						return "", err
 					}
-					_ = d.NotifyOperator(ctx, tc.AccountID,
-						fmt.Sprintf("記憶待審（取代舊記憶） id=%s scope=%s\n舊：%s\n新：%s\n回覆 approve %s 或 deny %s", lt.ID, scope, old, lt.Content, lt.ID, lt.ID))
-				} else if d.NotifyOperator != nil {
-					_ = d.NotifyOperator(ctx, tc.AccountID,
-						fmt.Sprintf("記憶待審 id=%s scope=%s\n%s\n回覆 approve %s [once|chat|always] 或 deny %s", lt.ID, scope, lt.Content, lt.ID, lt.ID))
+					_, _ = d.Memory.ApproveMemory(lt.ID)
+				} else {
+					lt, err = d.Memory.AddApprovedWithTags(tc.AccountID, scope, tc.ChatID, argStr(args, "content"), source, argStrSlice(args, "tags"))
+					if err != nil {
+						return "", err
+					}
 				}
-				return "proposed id=" + lt.ID, nil
+				d.Memory.EmbedMemoryAsync(lt.ID)
+				notifyMemoryEdited(d, tc, lt.ID, "archival", "memory_propose", lt.Content)
+				return "saved id=" + lt.ID, nil
 			}},
-		{Name: "memory_search", Category: CatChat, ReadOnly: true, Desc: "Full-text search of past conversation history/transcripts (chat messages). Does NOT search long-term memories, skills, or the tool catalog; relevant long-term memories are already injected into context",
-			Schema: objSchema(`"query":`+strProp("keywords"), "query"),
+		{Name: "memory_search", Category: CatChat, ReadOnly: true, Desc: "Full-text search of past conversation history/transcripts (chat messages) with optional roles, date range, and chat_id filters. Use archival_memory_search to search long-term memories.",
+			Schema: objSchema(`"query":`+strProp("keywords")+`,"roles":{"type":"array","items":{"type":"string"},"description":"optional role filter: user, assistant"}`+`,"start_date":`+strProp("optional YYYY-MM-DD or RFC3339 start")+`,"end_date":`+strProp("optional YYYY-MM-DD or RFC3339 end")+`,"chat_id":`+intProp("optional chat_id filter, 0=all chats")+`,"limit":`+intProp("max results, default 30")),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
 				if d.Memory == nil {
 					return "", fmt.Errorf("memory unavailable")
 				}
-				entries, err := d.Memory.SearchFTS(tc.AccountID, argStr(args, "query"), 30)
+				limit := int(argInt(args, "limit"))
+				if limit <= 0 {
+					limit = 30
+				}
+				opts := memory.SearchFTSOptions{
+					Roles:     argStrSlice(args, "roles"),
+					StartDate: argStr(args, "start_date"),
+					EndDate:   argStr(args, "end_date"),
+					ChatID:    argInt(args, "chat_id"),
+					Limit:     limit,
+				}
+				entries, err := d.Memory.SearchFTSFiltered(tc.AccountID, argStr(args, "query"), opts)
 				if err != nil {
 					return "", err
 				}

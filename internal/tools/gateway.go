@@ -22,6 +22,7 @@ import (
 	"github.com/eino-contrib/jsonschema"
 
 	"tgagent/internal/core"
+	"tgagent/internal/letta"
 	"tgagent/internal/memory"
 	"tgagent/internal/store"
 	"tgagent/internal/vault"
@@ -71,8 +72,12 @@ type Deps struct {
 	Workspace    string
 	BrowserDir   string
 	CursorKey    string
-	Memory       *memory.Service
-	Vault        *vault.Service
+	Memory         *memory.Service
+	LettaBlocks    *letta.BlockStore
+	LettaSources   *letta.SourceStore
+	LettaToolRules *letta.ToolRuleStore
+	OnMemoryEdit   func(runID string)
+	Vault          *vault.Service
 	Wallet       WalletIface
 	Schedule     ScheduleIface
 	WebSearchURL string // template containing {query}; empty = DuckDuckGo HTML
@@ -170,6 +175,33 @@ type runState struct {
 	captchaHinted        bool
 	browserHandoffCalled bool
 	browserUsed          bool
+
+	// Letta declarative ToolRuleSolver for this run.
+	ruleSolver *letta.ToolRuleSolver
+}
+
+func (d *Deps) toolRuleSolverFor(rs *runState, accountID string) *letta.ToolRuleSolver {
+	d.mu.Lock()
+	if rs.ruleSolver != nil {
+		s := rs.ruleSolver
+		d.mu.Unlock()
+		return s
+	}
+	d.mu.Unlock()
+	var rules []letta.ToolRule
+	if d.LettaToolRules != nil {
+		rules, _ = d.LettaToolRules.Get(accountID)
+	} else {
+		rules = letta.DefaultToolRules()
+	}
+	solver := letta.NewToolRuleSolver(rules)
+	d.mu.Lock()
+	if rs.ruleSolver == nil {
+		rs.ruleSolver = solver
+	}
+	s := rs.ruleSolver
+	d.mu.Unlock()
+	return s
 }
 
 func (d *Deps) runStateFor(runID string) *runState {
@@ -330,6 +362,7 @@ func Catalog() []Spec {
 	all = append(all, cursorSpecs()...)
 	all = append(all, webSpecs()...)
 	all = append(all, memorySpecs()...)
+	all = append(all, lettaSpecs()...)
 	all = append(all, peopleSpecs()...)
 	all = append(all, vaultSpecs()...)
 	all = append(all, secretInputSpecs()...)
@@ -695,11 +728,18 @@ func executeInner(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, 
 	if err := validateToolArgs(spec, args); err != nil {
 		return "", err
 	}
+	rs := d.runStateFor(tc.RunID)
+	var solver *letta.ToolRuleSolver
+	if spec.Name != "call_tool" && tc.RunID != "" {
+		solver = d.toolRuleSolverFor(rs, tc.AccountID)
+		if err := solver.ValidateCall(spec.Name); err != nil {
+			return "", err
+		}
+	}
 	// Loop detection: the same tool+args already produced the same
 	// result twice in this run -> refuse a third execution, flag repeating,
 	// and tell the model to answer from what it has. call_tool is a
 	// dispatcher; the inner call is tracked instead.
-	rs := d.runStateFor(tc.RunID)
 	callKey := spec.Name + "\x00" + canonicalJSON(args)
 	if spec.Name != "call_tool" {
 		d.mu.Lock()
@@ -717,6 +757,16 @@ func executeInner(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, 
 	})
 	warn := ""
 	if spec.Name != "call_tool" {
+		if err == nil && solver != nil {
+			solver.RecordCall(spec.Name)
+			if solver.IsTerminal(spec.Name) {
+				d.mu.Lock()
+				if rs.stopReason == "" {
+					rs.stopReason = "terminal_tool"
+				}
+				d.mu.Unlock()
+			}
+		}
 		warn = d.recordToolCallOutcome(rs, spec.Name, callKey, out, err)
 		d.probeBrowserURLAfter(tc.RunID, spec.Name)
 		if bw := d.recordBrowserRetryGuard(rs, spec.Name, args, out, err); bw != "" {
@@ -838,6 +888,8 @@ func visibleSpecs(tc core.ToolContext, specs []Spec) []Spec {
 // coreToolNames are always loaded when the catalog is narrowed.
 var coreToolNames = []string{
 	"search_tools", "skill_read", "ask_person", "memory_search",
+	"core_memory_append", "core_memory_replace", "memory_rethink",
+	"archival_memory_insert", "archival_memory_search", "human_memory_update",
 	"web_search", "web_fetch", "tg_history", "tg_search",
 	"send_buttons", "request_secret_input", "browser_handoff",
 }

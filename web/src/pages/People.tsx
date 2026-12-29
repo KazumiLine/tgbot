@@ -24,6 +24,7 @@ export interface Person {
   trust_level: string;
   public_notes: string;
   private_notes: string;
+  properties?: Record<string, string>;
   source: string;
   first_seen_at: string;
   last_seen_at: string;
@@ -152,7 +153,16 @@ export function PeoplePage({ account }: ScopedProps) {
                     <td>
                       <Badge tone={t.tone}>{t.label}</Badge>
                     </td>
-                    <td className="pre-wrap">{p.public_notes || '—'}</td>
+                    <td className="pre-wrap">
+                      {p.public_notes || '—'}
+                      {p.properties && Object.keys(p.properties).length > 0 && (
+                        <div className="row-actions" style={{ marginTop: 4, flexWrap: 'wrap' }}>
+                          {Object.entries(p.properties).map(([k, v]) => (
+                            <span key={k} className="badge mono small">{k}={v}</span>
+                          ))}
+                        </div>
+                      )}
+                    </td>
                     <td className="pre-wrap">{p.private_notes || '—'}</td>
                     <td style={{ whiteSpace: 'nowrap' }}>{fmtTime(p.last_seen_at)}</td>
                     <td>
@@ -206,6 +216,11 @@ function PersonModal({
   const [trust, setTrust] = useState(person?.trust_level || 'normal');
   const [publicNotes, setPublicNotes] = useState(person?.public_notes ?? '');
   const [privateNotes, setPrivateNotes] = useState(person?.private_notes ?? '');
+  const [propsText, setPropsText] = useState(() =>
+    Object.entries(person?.properties ?? {})
+      .map(([k, v]) => `${k}=${v}`)
+      .join('\n'),
+  );
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
 
@@ -226,6 +241,17 @@ function PersonModal({
       trust_level: trust,
       public_notes: publicNotes,
       private_notes: privateNotes,
+      properties: Object.fromEntries(
+        propsText
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter((l) => l.includes('='))
+          .map((l) => {
+            const i = l.indexOf('=');
+            return [l.slice(0, i).trim(), l.slice(i + 1).trim()];
+          })
+          .filter(([k, v]) => k && v),
+      ),
     };
     try {
       if (person) {
@@ -278,6 +304,9 @@ function PersonModal({
       </Field>
       <Field label="公開備註" hint="可在私訊與群組中作為背景資料使用。">
         <textarea value={publicNotes} onChange={(e) => setPublicNotes(e.target.value)} />
+      </Field>
+      <Field label="自訂屬性（KV，每行一組 key=value）" hint="Agent 可自動補充公開屬性（例如：tz=Asia/Taipei、team=後端）。">
+        <textarea rows={3} value={propsText} onChange={(e) => setPropsText(e.target.value)} placeholder="tz=Asia/Taipei&#10;prefer=短句" />
       </Field>
       <Field label="內部備註（僅操作者）" hint="只在操作者本人私訊 Agent 時提供，不會出現在群組或其他人的私訊。">
         <textarea value={privateNotes} onChange={(e) => setPrivateNotes(e.target.value)} />

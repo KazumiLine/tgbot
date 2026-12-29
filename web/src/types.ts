@@ -299,6 +299,8 @@ export interface AgentJob {
   status: 'running' | 'waiting_input' | 'done' | 'failed' | 'canceled' | string;
   iteration_count: number;
   tool_call_count: number;
+  memory_edits?: number;
+  context_tokens?: number;
   final_reply: string;
   error_text: string;
   started_at: string;
@@ -314,6 +316,7 @@ export interface AgentJobStep {
   kind: 'model_start' | 'model_end' | 'tool_start' | 'tool_end' | 'assistant_text' | 'status' | 'error' | string;
   tool_name: string;
   summary: string;
+  reasoning?: string;
   duration_ms: number;
   is_error: boolean;
   created_at: string;

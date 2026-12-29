@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"encoding/json"
 	"sort"
 	"strings"
 	"unicode"
@@ -166,6 +167,82 @@ func (s *Service) Retrieve(ctx context.Context, accountID string, chatID int64, 
 		ranked = ranked[:k]
 	}
 	return ranked, len(qv) > 0
+}
+
+// SearchArchival searches approved visible archival memories with optional
+// tags and date range filters (Letta archival_memory_search).
+func (s *Service) SearchArchival(ctx context.Context, accountID string, chatID int64, chatType, query string, tags []string, startDate, endDate string, limit int) []Scored {
+	if limit <= 0 || limit > 30 {
+		limit = 8
+	}
+	tagMap := map[string][]string{}
+	if rows, err := s.st.DB().Query(`SELECT id, tags_json FROM memories WHERE account_id=? AND status='approved'`, accountID); err == nil {
+		for rows.Next() {
+			var id, tj string
+			if rows.Scan(&id, &tj) == nil && tj != "" && tj != "[]" {
+				var ts []string
+				if json.Unmarshal([]byte(tj), &ts) == nil {
+					tagMap[id] = ts
+				}
+			}
+		}
+		rows.Close()
+	}
+	needTags := make([]string, 0, len(tags))
+	for _, t := range tags {
+		if t = strings.ToLower(strings.TrimSpace(t)); t != "" {
+			needTags = append(needTags, t)
+		}
+	}
+	sd := strings.TrimSpace(startDate)
+	ed := strings.TrimSpace(endDate)
+	if len(ed) == 10 {
+		ed += "T23:59:59Z"
+	}
+	var cands []LongTerm
+	for _, lt := range s.ApprovedVisible(accountID, chatID, chatType) {
+		lt.Tags = tagMap[lt.ID]
+		if sd != "" && lt.CreatedAt < sd {
+			continue
+		}
+		if ed != "" && lt.CreatedAt > ed {
+			continue
+		}
+		if len(needTags) > 0 {
+			matched := false
+			for _, nt := range needTags {
+				for _, ht := range lt.Tags {
+					if strings.ToLower(ht) == nt {
+						matched = true
+						break
+					}
+				}
+				if matched {
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		cands = append(cands, lt)
+	}
+	if len(cands) == 0 {
+		return nil
+	}
+	if strings.TrimSpace(query) == "" {
+		var out []Scored
+		for i := len(cands) - 1; i >= 0 && len(out) < limit; i-- {
+			out = append(out, Scored{LongTerm: cands[i], Score: 1})
+		}
+		return out
+	}
+	qv, model := s.embedQuery(ctx, query)
+	ranked := s.RankSimilar(cands, query, qv, model)
+	if len(ranked) > limit {
+		ranked = ranked[:limit]
+	}
+	return ranked
 }
 
 // SimilarForLearning returns up to k visible approved memories most

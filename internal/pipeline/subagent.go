@@ -186,6 +186,8 @@ func (s *Service) executeSubagentJob(baseCtx context.Context, job *subagentJob) 
 	}
 	if job.readOnly {
 		prompt += "\nConstraint: read-only mode (do not modify files or external state)."
+	} else {
+		prompt += "\nShared Memory: you share core memory blocks (<memory_blocks>) with the parent chat and may update writable shared blocks via core_memory_append/core_memory_replace/memory_rethink."
 	}
 
 	chatType := job.chatType
