@@ -1,7 +1,7 @@
 import { useState, type ChangeEvent } from 'react';
 import { api, errMsg } from '../api';
 import type { ChatPolicy, Settings } from '../types';
-import { ErrorBox, Field, OkBox } from '../ui';
+import { ErrorBox, Field, Loading, OkBox, PageHead, useLoad } from '../ui';
 
 export type SamplingKey = 'sampling_interval_min' | 'debounce_sec' | 'lookback_count' | 'max_concurrent_sessions';
 type DefaultKey =
@@ -169,7 +169,7 @@ export function SamplingFields({
         hint={
           !draft.sampling_mode && !selective
             ? '目前未啟用選擇性回覆，沿用舊有行為使用即時模式；可在上方明確選擇其他模式。'
-            : '選擇「用通用設定」會套用「設定」頁面中的聊天室通用設定。'
+            : '選擇「用通用設定」會套用「聊天室管理 → 預設值」中的設定。'
         }
       >
         <select
@@ -294,7 +294,7 @@ export function ChatDefaultSettings({ data }: { data: Settings }) {
     <div className="card" id="chat-default-settings">
       <h3>聊天室通用設定</h3>
       <p className="muted small" style={{ marginBottom: 12 }}>
-        套用到所有未個別設定的聊天室。留空表示使用系統預設值。
+        這裡的預設值只套用到沒有自己設定的聊天室（或該聊天室未設定的項目）；聊天室有自己的設定時，以聊天室設定為準。留空表示使用系統預設值。
       </p>
       <ErrorBox message={error} />
       <OkBox message={ok} />
@@ -342,5 +342,16 @@ export function ChatDefaultSettings({ data }: { data: Settings }) {
         {saving ? '儲存中…' : '儲存聊天室通用設定'}
       </button>
     </div>
+  );
+}
+
+export function ChatDefaultsPage() {
+  const { data, loading, error } = useLoad(() => api.get<Settings>('/api/settings'));
+  return (
+    <>
+      <PageHead title="預設值" desc="所有 TG 帳號共用的聊天室預設值。個別聊天室請到「Accepted Chats」點選「設定」調整。" />
+      <ErrorBox message={error} />
+      {loading && !data ? <Loading /> : data ? <ChatDefaultSettings data={data} /> : null}
+    </>
   );
 }

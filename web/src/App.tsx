@@ -7,6 +7,7 @@ import JobsPage from './pages/Jobs';
 import AccountsPage from './pages/Accounts';
 import ModelsPage from './pages/Models';
 import { ChatsPage, McpPage, SkillsPage, ToolsPage } from './pages/AccountScoped';
+import { ChatDefaultsPage } from './pages/ChatSampling';
 import WalletsPage from './pages/Wallets';
 import { PeoplePage } from './pages/People';
 import { VaultPage } from './pages/Vault';
@@ -19,10 +20,9 @@ const NAV = [
   { key: 'models', label: '模型 Profiles', icon: '⬡' },
   { key: 'memory-persona', label: '記憶與人格', icon: '▤' },
   { key: 'mcp-tools', label: 'MCP 與工具權限', icon: '⛓' },
-  { key: 'chats', label: 'Accepted Chats', icon: '✉' },
+  { key: 'chats', label: '聊天室管理', icon: '✉' },
   { key: 'security', label: '錢包・密碼庫・授權', icon: '◈' },
   { key: 'routines', label: '排程', icon: '◷' },
-  { key: 'people', label: '人物身分', icon: '◉' },
   { key: 'observability', label: '用量 / Audit / 日誌', icon: '≣' },
   { key: 'settings', label: '設定', icon: '☰' },
 ] as const;
@@ -42,6 +42,14 @@ const GROUPS = [
     tabs: [
       { key: 'mcp', label: 'MCP Servers' },
       { key: 'tools', label: '工具權限' },
+    ],
+  },
+  {
+    key: 'chats',
+    tabs: [
+      { key: 'chats', label: 'Accepted Chats' },
+      { key: 'people', label: '人物身分' },
+      { key: 'defaults', label: '預設值' },
     ],
   },
   {
@@ -72,7 +80,8 @@ function resolveRoute(input: string): Route {
   const params = new URLSearchParams(q < 0 ? '' : input.slice(q + 1));
 
   for (const g of GROUPS) {
-    const legacy = g.tabs.find((item) => item.key === key);
+    // The chat group shares its key with its first tab; resolve that route below.
+    const legacy = g.tabs.find((item) => item.key === key && item.key !== g.key);
     if (legacy) {
       const rest = q < 0 ? '' : input.slice(q + 1);
       const suffix = rest ? '&' + rest : '';
@@ -306,6 +315,7 @@ export default function App() {
             {view === 'skills' && <SkillsPage {...scoped} />}
             {view === 'tools' && <ToolsPage {...scoped} />}
             {view === 'chats' && <ChatsPage {...scoped} />}
+            {view === 'defaults' && <ChatDefaultsPage />}
             {view === 'mcp' && <McpPage {...scoped} />}
             {view === 'wallets' && <WalletsPage />}
             {view === 'routines' && <RoutinesPage {...scoped} />}

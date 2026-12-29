@@ -433,7 +433,7 @@ export function ChatsPage({ account }: ScopedProps) {
       ) : !policies.data || policies.data.length === 0 ? (
         <Empty text="尚無聊天政策。從對話清單一鍵加入，或手動填入 chat_id。" />
       ) : (
-        <div className="table-wrap">
+        <div className="table-wrap chat-table-wrap">
           <table>
             <thead>
               <tr>
@@ -442,7 +442,7 @@ export function ChatsPage({ account }: ScopedProps) {
                 <th>Accepted</th>
                 <th>Full Access</th>
                 <th>選擇性回覆</th>
-                <th>規則</th>
+                <th>回覆策略</th>
                 <th>選擇性回覆條件</th>
                 <th>採樣與上下文</th>
                 <th>操作</th>
@@ -454,6 +454,9 @@ export function ChatsPage({ account }: ScopedProps) {
                   <td>
                     <strong>{p.title || '（無標題）'}</strong>
                     <div className="mono muted">{p.chat_id}</div>
+                    <button className="btn btn-sm btn-primary chat-settings-mobile" onClick={() => setEditing(p)}>
+                      設定
+                    </button>
                   </td>
                   <td>{p.chat_type || '—'}</td>
                   <td>
@@ -472,8 +475,8 @@ export function ChatsPage({ account }: ScopedProps) {
                   </td>
                   <td>
                     <div className="row-actions">
-                      <button className="btn btn-sm" onClick={() => setEditing(p)}>
-                        編輯
+                      <button className="btn btn-sm btn-primary chat-settings-desktop" onClick={() => setEditing(p)}>
+                        設定
                       </button>
                       <button className="btn btn-sm btn-danger" onClick={() => void remove(p)}>
                         刪除
@@ -511,7 +514,7 @@ export function ChatsPage({ account }: ScopedProps) {
           onSaved={async () => {
             setCreating(false);
             setEditing(null);
-            setOk('聊天政策已儲存。');
+            setOk('聊天室設定已儲存。');
             await policies.reload();
           }}
         />
@@ -702,7 +705,7 @@ function ChatPolicyForm({
   };
 
   return (
-    <Modal title={policy ? `編輯聊天政策：${policy.title || policy.chat_id}` : '手動新增聊天政策'} onClose={onClose} wide>
+    <Modal title={policy ? `聊天室設定：${policy.title || policy.chat_id}` : '手動新增聊天政策'} onClose={onClose} wide>
       <ErrorBox message={error} />
       <div className="form-row">
         <Field label="chat_id">
@@ -720,8 +723,15 @@ function ChatPolicyForm({
       <Field label="標題（顯示用）">
         <input type="text" value={title} onChange={(e) => setTitle(e.target.value)} />
       </Field>
-      <Field label="此聊天專屬規則" hint="例如：只回答訂單問題、不要主動發言…">
-        <textarea value={rules} onChange={(e) => setRules(e.target.value)} />
+      <Field
+        label="回覆策略（此聊天室）"
+        hint="只套用到這個聊天室。例如：只回答訂單問題、不要主動發言…。留空表示使用「聊天室管理 → 預設值」中的通用回覆策略。"
+      >
+        <textarea
+          value={rules}
+          onChange={(e) => setRules(e.target.value)}
+          placeholder={settings?.chat_default_reply_strategy || '例如：只回答與這個聊天室有關的問題'}
+        />
       </Field>
       <Field
         label="選擇性回覆條件（沒有 @ 也沒有回覆助理時）"

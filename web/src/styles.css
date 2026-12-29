@@ -330,3 +330,10 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
   .section-tabs { margin-bottom: 16px; }
   .section-tabs .tab { padding: 7px 10px; }
 }
+
+.chat-settings-mobile { display: none; }
+@media (max-width: 860px) {
+  .chat-settings-mobile { display: block; margin-top: 8px; }
+  .chat-settings-desktop { display: none; }
+  .chat-table-wrap td:first-child { min-width: 100px; }
+}
