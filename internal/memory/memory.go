@@ -23,6 +23,7 @@ func New(st *store.Store) *Service {
 	s.migrate()
 	s.migratePeople()
 	s.migrateRetrieval()
+	s.migrateVersions()
 	return s
 }
 

@@ -833,6 +833,7 @@ type runOptions struct {
 	drainSteering       func() []agent.SteeringMessage
 	triggerSource       string
 	sessionID           string
+	subagentRunID       string
 	sessionMode         string // "react" | "plan_execute" | ""
 	taskSummary         string
 	ackText             string
@@ -939,8 +940,12 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		jobErrText = "run paused: " + err.Error()
 		return "", err
 	}
+	subagentScopeID := opts.subagentRunID
+	if subagentScopeID == "" && initiator == "subagent" {
+		subagentScopeID = runID
+	}
 	instruction := s.buildInstruction(acct, msg, pol, cursorHandoffAvailable(core.ToolContext{
-		Initiator: initiator, FullAccess: opts.fullAccess || msg.IsOperator, ReadOnly: opts.readOnly}))
+		Initiator: initiator, FullAccess: opts.fullAccess || msg.IsOperator, ReadOnly: opts.readOnly}), subagentScopeID)
 	// Compress before building history so a chat that already reached the
 	// threshold (e.g. one summarized under the old rules) starts this turn
 	// from the compressed, stable prefix.
@@ -952,7 +957,7 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		if opts.historyOverride != nil {
 			history = append(history, opts.historyOverride...)
 		} else {
-			history = s.buildHistoryBatch(ctx, acct, msg, opts.batch)
+			history = s.buildHistoryBatch(ctx, acct, msg, opts.batch, subagentScopeID)
 			if opts.overridePrompt != "" {
 				history = append(history, agent.UserMessage(opts.overridePrompt))
 			}
@@ -966,12 +971,13 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		return history
 	}
 	history := buildHist()
-	// Compaction thrash guard: if estimated context (chars/2 approx)
-	// exceeds the limit, compact once and re-check; still over means
-	// stop and report — never silently truncate.
-	limit := s.contextTokenLimit()
+	// Compaction thrash guard: unified model context threshold (single source of truth).
+	// If estimated context exceeds the limit, run Letta self-summarizer compaction
+	// (with pre-eviction memory save) once and re-check; still over means stop and report.
+	th := s.contextThreshold(acct)
+	limit := th.ContextWindow
 	if est := estimateContext(instruction, history); est > limit {
-		s.compact(ctx, acct, msg.ChatID, 10, 10)
+		s.compactWithSelfSummarizer(ctx, acct, msg.ChatID, msg.ChatType, historyKeepVerbatim, historyKeepVerbatim)
 		history = buildHist()
 		if est2 := estimateContext(instruction, history); est2 > limit {
 			reason := fmt.Sprintf(
@@ -1124,6 +1130,9 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		ContextTokenLimit: limit,
 		Summarize: func(sctx context.Context, text string) (string, error) {
 			return s.generateUtility(sctx, acct, letta.SelfSummarizerSystemPrompt, text)
+		},
+		OnPreEvictionSave: func(sctx context.Context, evicting []*agent.Message) {
+			s.preEvictionSaveMessages(sctx, acct, msg.ChatID, msg.ChatType, evicting)
 		},
 	}
 	if progress != nil {
@@ -1426,7 +1435,7 @@ func (s *Service) buildHistoryCtx(ctx context.Context, acct *Account, msg core.I
 	return s.buildHistoryBatch(ctx, acct, msg, nil)
 }
 
-func (s *Service) buildHistoryBatch(ctx context.Context, acct *Account, msg core.IncomingMessage, batch []core.IncomingMessage) []*agent.Message {
+func (s *Service) buildHistoryBatch(ctx context.Context, acct *Account, msg core.IncomingMessage, batch []core.IncomingMessage, subagentRunID ...string) []*agent.Message {
 	var out []*agent.Message
 	sum, upTo := s.Memory.GetSummary(acct.ID, msg.ChatID)
 	if sum != "" {
@@ -1491,7 +1500,7 @@ func (s *Service) buildHistoryBatch(ctx context.Context, acct *Account, msg core
 	// so the prefix [system, summary, memories, history incl. the
 	// previous turns] stays byte-identical across turns and providers'
 	// automatic prefix caches keep hitting.
-	tail := s.turnTailContext(acct, msg, batch)
+	tail := s.turnTailContext(acct, msg, batch, subagentRunID...)
 	// Retrieval mode: Top-K relevant memories go into the volatile tail,
 	// AFTER all history (and after an override prompt such as a routine
 	// task, see runAgent), so the stable prefix is unchanged by retrieval.
@@ -1509,7 +1518,7 @@ func (s *Service) buildHistoryBatch(ctx context.Context, acct *Account, msg core
 
 // turnTailContext renders the per-turn volatile context: mention markers
 // for the current batch followed by the speaker identity block.
-func (s *Service) turnTailContext(acct *Account, msg core.IncomingMessage, batch []core.IncomingMessage) string {
+func (s *Service) turnTailContext(acct *Account, msg core.IncomingMessage, batch []core.IncomingMessage, subagentRunID ...string) string {
 	var parts []string
 	cur := batch
 	if len(cur) == 0 {
@@ -1531,7 +1540,7 @@ func (s *Service) turnTailContext(acct *Account, msg core.IncomingMessage, batch
 	}
 	// Mutable Letta core memory blocks (including persona, working_notes, shared blocks)
 	// live in the volatile tail so edits never invalidate the cached prompt prefix.
-	if _, mutable := s.lettaBlocksSplit(acct, msg.ChatID); len(mutable) > 0 {
+	if _, mutable := s.lettaBlocksSplit(acct, msg.ChatID, subagentRunID...); len(mutable) > 0 {
 		if xml := letta.CompileBlocks(mutable, true); xml != "" {
 			parts = append(parts, xml)
 		}
@@ -1563,11 +1572,7 @@ func (s *Service) maybeCompact(ctx context.Context, acct *Account, chatID int64)
 	if err != nil || len(old) <= historyKeepVerbatim {
 		return
 	}
-	modelName := ""
-	if prof, perr := s.LoadProfile(acct.ModelProfileID); perr == nil && prof != nil {
-		modelName = prof.Model
-	}
-	th := letta.ModelThresholdFor(modelName, 0)
+	th := s.contextThreshold(acct)
 	estTokens := letta.EstimateTokens(prev)
 	sliding := make([]letta.SlidingMsg, len(old))
 	for i, e := range old {
@@ -1575,7 +1580,7 @@ func (s *Service) maybeCompact(ctx context.Context, acct *Account, chatID int64)
 		estTokens += tok
 		sliding[i] = letta.SlidingMsg{Role: e.Role, Tokens: tok}
 	}
-	// Trigger when either token budget reaches compaction threshold or raw message count >= historyCompressAt.
+	// Trigger when either unified token budget reaches compaction threshold or raw message count >= historyCompressAt.
 	if estTokens < th.CompactionTokens() && len(old) < historyCompressAt {
 		return
 	}
@@ -1584,6 +1589,11 @@ func (s *Service) maybeCompact(ctx context.Context, acct *Account, chatID int64)
 		return
 	}
 	toSummarize := old[start:end]
+	chatType := defaultChatScope("", chatID)
+	// Pre-eviction memory-pressure save pass: give sleep-time consolidation a
+	// chance to persist important facts before these messages are evicted.
+	s.preEvictionMemorySave(ctx, acct, chatID, chatType, toSummarize)
+
 	var transcript strings.Builder
 	for _, e := range toSummarize {
 		fmt.Fprintf(&transcript, "%s: %s\n", e.Sender, e.Content)
@@ -1596,11 +1606,9 @@ func (s *Service) maybeCompact(ctx context.Context, acct *Account, chatID int64)
 	_ = s.Memory.SetSummary(acct.ID, chatID, toSummarize[len(toSummarize)-1].ID, strings.TrimSpace(out))
 }
 
-// compact summarizes all but the last keepRecent messages after the
-// summary point (when at least minOld such messages exist) into the
-// chat summary. A batch that jumps past the threshold is handled the
-// same way: everything except the newest keepRecent is summarized.
-func (s *Service) compact(ctx context.Context, acct *Account, chatID int64, keepRecent, minOld int) {
+// compactWithSelfSummarizer replaces the legacy emergency compact() path using
+// Letta's self-summarizer prompt plus a pre-eviction memory-save pass.
+func (s *Service) compactWithSelfSummarizer(ctx context.Context, acct *Account, chatID int64, chatType string, keepRecent, minOld int) {
 	prev, upTo := s.Memory.GetSummary(acct.ID, chatID)
 	old, err := s.Memory.After(acct.ID, chatID, upTo)
 	if err != nil {
@@ -1609,28 +1617,19 @@ func (s *Service) compact(ctx context.Context, acct *Account, chatID int64, keep
 	if len(old) < minOld || len(old) <= keepRecent {
 		return
 	}
-	var sb strings.Builder
-	if prev != "" {
-		sb.WriteString("既有摘要（請完整併入新摘要，不要遺漏其中的事實、決定與待辦）:\n" + prev + "\n\n")
-	}
 	toSummarize := old[:len(old)-keepRecent]
-	sb.WriteString("要併入摘要的較舊對話（依時間順序）:\n")
+	s.preEvictionMemorySave(ctx, acct, chatID, chatType, toSummarize)
+	var transcript strings.Builder
 	for _, e := range toSummarize {
-		fmt.Fprintf(&sb, "%s: %s\n", e.Sender, e.Content)
+		fmt.Fprintf(&transcript, "%s: %s\n", e.Sender, e.Content)
 	}
-	out, err := s.generateUtility(ctx, acct, historySummaryPrompt, sb.String())
+	payload := letta.FormatSelfSummaryInput(prev, transcript.String())
+	out, err := s.generateUtility(ctx, acct, letta.SelfSummarizerSystemPrompt, payload)
 	if err != nil || strings.TrimSpace(out) == "" {
 		return
 	}
 	_ = s.Memory.SetSummary(acct.ID, chatID, toSummarize[len(toSummarize)-1].ID, strings.TrimSpace(out))
 }
-
-// historySummaryPrompt is the utility-model instruction for folding old
-// messages (and the previous summary) into the stored chat summary.
-const historySummaryPrompt = "把「既有摘要」和「較舊對話」合併壓縮成一份簡潔的對話摘要。" +
-	"保留事實、已做出的決定、待辦事項、未解決的問題，以及人名、數字、路徑、分支等具體資訊。" +
-	"既有摘要裡仍然有效的內容要保留；若較新的對話與較舊內容或既有摘要衝突，以較新的內容為準。" +
-	"只輸出摘要本身，不要加前言。"
 
 // sendBubbles splits text into natural consecutive short messages and
 // returns the Telegram message ID of the first sent bubble (0 on error).
@@ -1648,6 +1647,7 @@ func (s *Service) sendBubblesPaced(ctx context.Context, accountID string, chatID
 		return 0
 	}
 	b, ok := s.BridgeFor(accountID)
+	text = core.SanitizeOutgoingText(text)
 	if !ok || text == "" {
 		return 0
 	}

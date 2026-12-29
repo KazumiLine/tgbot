@@ -156,11 +156,36 @@ func (s *Server) updateLettaBlock(w http.ResponseWriter, r *http.Request) {
 func (s *Server) deleteLettaBlock(w http.ResponseWriter, r *http.Request) {
 	s.ensureLettaStores()
 	id := r.PathValue("id")
-	if err := s.LettaBlocks.Delete(id); err != nil {
+	if err := s.LettaBlocks.DeleteBy(id, "admin"); err != nil {
 		writeErr(w, err)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) listDeletedLettaBlocks(w http.ResponseWriter, r *http.Request) {
+	s.ensureLettaStores()
+	blocks, err := s.LettaBlocks.ListDeleted()
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, blocks)
+}
+
+func (s *Server) restoreLettaBlock(w http.ResponseWriter, r *http.Request) {
+	s.ensureLettaStores()
+	id := r.PathValue("id")
+	b, err := s.LettaBlocks.Restore(id, "admin")
+	if err != nil {
+		if errors.Is(err, letta.ErrBlockNotFound) {
+			writeJSON(w, 404, map[string]any{"error": "deleted block not found"})
+			return
+		}
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, b)
 }
 
 func (s *Server) listLettaBlockVersions(w http.ResponseWriter, r *http.Request) {
@@ -377,9 +402,15 @@ func (s *Server) getLettaContextOverview(w http.ResponseWriter, r *http.Request)
 		_ = s.Store.DB().QueryRow(`SELECT COUNT(*) FROM memories WHERE account_id=? AND status='approved'`, acctID).Scan(&archivalCount)
 	}
 	folderFilesCount := s.LettaSources.CountFilesForAccount(acctID)
+	overrideLimit := 0
+	if v := strings.TrimSpace(s.Store.GetSetting("context_token_limit")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			overrideLimit = n
+		}
+	}
 	// Estimate tool defs (~80 tokens per loaded tool)
 	toolDefsTokens := len(tools.Catalog()) * 75
-	ov := letta.ComputeContextOverview(model, sysPrompt, blocks, sum, histTexts, toolDefsTokens, archivalCount, folderFilesCount)
+	ov := letta.ComputeContextOverviewWithLimit(model, overrideLimit, sysPrompt, blocks, sum, histTexts, toolDefsTokens, archivalCount, folderFilesCount)
 	writeJSON(w, 200, ov)
 }
 
@@ -485,11 +516,20 @@ func (s *Server) importLettaAgentFile(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, b := range af.Blocks {
 		if existing, err := s.LettaBlocks.GetByLabel("account", acctID, b.Label); err == nil {
-			_, _ = s.LettaBlocks.UpdateAdmin(existing.ID, b, "agentfile_import")
-			importedBlocks++
+			if updated, uerr := s.LettaBlocks.UpdateAdmin(existing.ID, b, "agentfile_import"); uerr == nil && updated != nil {
+				s.LettaBlocks.RecordEditLog(letta.EditLogEntry{
+					AccountID: acctID, BlockID: updated.ID, Label: updated.Label,
+					Op: "agentfile_import_block", Summary: updated.Value, EditedBy: "agentfile_import",
+				})
+				importedBlocks++
+			}
 		} else {
 			b.ID = ""
-			if _, cerr := s.LettaBlocks.CreateBy(b, "account", acctID, "agentfile_import"); cerr == nil {
+			if created, cerr := s.LettaBlocks.CreateBy(b, "account", acctID, "agentfile_import"); cerr == nil && created != nil {
+				s.LettaBlocks.RecordEditLog(letta.EditLogEntry{
+					AccountID: acctID, BlockID: created.ID, Label: created.Label,
+					Op: "agentfile_import_block", Summary: created.Value, EditedBy: "agentfile_import",
+				})
 				importedBlocks++
 			}
 		}
@@ -523,6 +563,11 @@ func (s *Server) importLettaAgentFile(w http.ResponseWriter, r *http.Request) {
 				scope = "global"
 			}
 			if lt, merr := s.Memory.AddApprovedWithTags(acctID, scope, 0, m.Content, "agentfile_import", m.Tags); merr == nil {
+				s.Memory.RecordMemoryVersion(lt, "agentfile_import", "agentfile_import")
+				s.LettaBlocks.RecordEditLog(letta.EditLogEntry{
+					AccountID: acctID, BlockID: lt.ID, Label: "archival",
+					Op: "agentfile_import_memory", Summary: lt.Content, EditedBy: "agentfile_import",
+				})
 				s.Memory.EmbedMemoryAsync(lt.ID)
 				importedMems++
 			}
@@ -547,6 +592,17 @@ func (s *Server) importLettaAgentFile(w http.ResponseWriter, r *http.Request) {
 func (s *Server) getLettaSleepTime(w http.ResponseWriter, r *http.Request) {
 	s.ensureLettaStores()
 	writeJSON(w, 200, s.LettaSleepTime.Config())
+}
+
+func (s *Server) listLettaSleepTimeStates(w http.ResponseWriter, r *http.Request) {
+	s.ensureLettaStores()
+	acctID := strings.TrimSpace(r.URL.Query().Get("account_id"))
+	states, err := s.LettaSleepTime.ListStates(acctID, 50)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, states)
 }
 
 func (s *Server) saveLettaSleepTime(w http.ResponseWriter, r *http.Request) {

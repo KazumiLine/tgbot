@@ -39,7 +39,12 @@ func TestHistoryCompressionKeepsStablePrefix(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			env := newTestEnv(t)
 			var sumInputs []string
+			var preEvictInputs []string
 			env.runner.genFunc = func(system, user string) (string, error) {
+				if strings.Contains(system, "Sleep-time") {
+					preEvictInputs = append(preEvictInputs, user)
+					return `{"block_edits":[],"archival_inserts":[],"person_updates":[]}`, nil
+				}
 				sumInputs = append(sumInputs, system+"\n"+user)
 				return fmt.Sprintf("摘要v%d", len(sumInputs)), nil
 			}
@@ -65,6 +70,9 @@ func TestHistoryCompressionKeepsStablePrefix(t *testing.T) {
 			}
 
 			env.svc.maybeCompact(context.Background(), acct, tc.chat)
+			if len(preEvictInputs) != 1 || !strings.Contains(preEvictInputs[0], "記憶壓力提醒") {
+				t.Fatalf("expected 1 pre-eviction memory-save pass before compression, got %d", len(preEvictInputs))
+			}
 			if len(sumInputs) != 1 {
 				t.Fatalf("expected 1 compression, got %d", len(sumInputs))
 			}
@@ -111,7 +119,12 @@ func TestHistoryCompressionKeepsStablePrefix(t *testing.T) {
 func TestHistoryCompressionBatchJumpAndExistingSummary(t *testing.T) {
 	env := newTestEnv(t)
 	var inputs []string
+	var preEvict []string
 	env.runner.genFunc = func(system, user string) (string, error) {
+		if strings.Contains(system, "Sleep-time") {
+			preEvict = append(preEvict, user)
+			return `{"block_edits":[],"archival_inserts":[],"person_updates":[]}`, nil
+		}
 		inputs = append(inputs, user)
 		return "新摘要", nil
 	}
@@ -130,6 +143,9 @@ func TestHistoryCompressionBatchJumpAndExistingSummary(t *testing.T) {
 		t.Fatalf("history should be summary + all 47 messages after it: %q", h)
 	}
 	env.svc.maybeCompact(context.Background(), acct, chat)
+	if len(preEvict) != 1 {
+		t.Fatalf("expected 1 pre-eviction pass on batch jump, got %d", len(preEvict))
+	}
 	// 47 msgs with keepFraction=0.35 -> keep 16, evict new-01..new-31.
 	if len(inputs) != 1 || !strings.Contains(inputs[0], "舊摘要") || !strings.Contains(inputs[0], "new-31") || strings.Contains(inputs[0], "new-32") {
 		t.Fatalf("jump compression wrong: %q", inputs)

@@ -36,6 +36,7 @@ func (a *account) SendText(ctx context.Context, chatID int64, text string, reply
 	if err := a.ready(); err != nil {
 		return 0, err
 	}
+	text = core.SanitizeOutgoingText(text)
 	if strings.TrimSpace(text) == "" {
 		return 0, errors.New("telegram: text is empty")
 	}
@@ -69,6 +70,7 @@ func (a *account) EditText(ctx context.Context, chatID int64, msgID int, text st
 	if err := a.ready(); err != nil {
 		return err
 	}
+	text = core.SanitizeOutgoingText(text)
 	if strings.TrimSpace(text) == "" {
 		return errors.New("telegram: text is empty")
 	}

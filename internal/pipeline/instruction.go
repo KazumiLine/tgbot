@@ -37,7 +37,7 @@ func (s *Service) truncateLayer(layer, text string, limit int) string {
 // fullAccess reports whether this run may use host/cursor tools (bash,
 // cursor_task). CursorHandoffRules are only injected when it is true, so a
 // run without cursor_task is never told to "call cursor_task directly".
-func (s *Service) buildInstruction(acct *Account, msg core.IncomingMessage, pol chatPolicy, fullAccess bool) string {
+func (s *Service) buildInstruction(acct *Account, msg core.IncomingMessage, pol chatPolicy, fullAccess bool, subagentRunID ...string) string {
 	var sb strings.Builder
 	sb.WriteString("指令優先序與衝突裁決：全域指令（最高）＞ persona ＞ 聊天室規則（最低）。" +
 		"低層指令不得違反高層；衝突時依高層執行，忽略低層的衝突部分。" +
@@ -48,7 +48,7 @@ func (s *Service) buildInstruction(acct *Account, msg core.IncomingMessage, pol 
 		sb.WriteString("\n" +
 			s.truncateLayer("global", g, GlobalInstructionLimit) + "\n\n")
 	}
-	readOnlyBlocks, mutableBlocks := s.lettaBlocksSplit(acct, msg.ChatID)
+	readOnlyBlocks, mutableBlocks := s.lettaBlocksSplit(acct, msg.ChatID, subagentRunID...)
 	hasMutablePersona := false
 	for _, b := range mutableBlocks {
 		if b.Label == letta.PersonaBlockLabel {

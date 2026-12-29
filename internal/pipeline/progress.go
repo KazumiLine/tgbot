@@ -434,6 +434,10 @@ func (p *progressForwarder) flushPending() {
 }
 
 func (p *progressForwarder) applySendOrEdit(ctx context.Context, existingID int, t string) {
+	t = core.SanitizeOutgoingText(t)
+	if t == "" {
+		return
+	}
 	if p.s.withholdStaleReply(p.acct.ID, p.msg.ChatID) {
 		return
 	}
@@ -514,6 +518,10 @@ func (p *progressForwarder) deliverFinal(ctx context.Context, text string, paced
 		return 0
 	}
 	p.close()
+	text = core.SanitizeOutgoingText(text)
+	if strings.TrimSpace(text) == "" {
+		return 0
+	}
 	if clean, removed := stripInternalErrors(text); len(removed) > 0 {
 		p.s.Store.LogChat("error", p.acct.ID, p.msg.ChatID,
 			"suppressed internal error text from chat output: "+strings.Join(removed, " | "))

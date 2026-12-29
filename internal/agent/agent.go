@@ -302,8 +302,8 @@ func (a *chatAgent) Run(ctx context.Context, accountID string, history []*Messag
 						usage.Completion += out.ResponseMeta.Usage.CompletionTokens
 						usage.Cached += out.ResponseMeta.Usage.PromptTokenDetails.CachedTokens
 					}
-					if strings.TrimSpace(out.Content) != "" {
-						last = out.Content
+					if cleaned := core.SanitizeOutgoingText(out.Content); cleaned != "" {
+						last = cleaned
 					}
 					stopReason = "step_limit"
 					break
@@ -328,10 +328,13 @@ func (a *chatAgent) Run(ctx context.Context, accountID string, history []*Messag
 			toolCalls++
 		}
 		if msg.Role == schema.Assistant && strings.TrimSpace(msg.Content) != "" {
-			last = msg.Content
-			if len(msg.ToolCalls) > 0 {
-				if h := runHooksFromContext(ctx); h != nil && h.OnProgressText != nil && !h.Background {
-					h.OnProgressText(ctx, msg.Content)
+			cleaned := core.SanitizeOutgoingText(msg.Content)
+			if cleaned != "" {
+				last = cleaned
+				if len(msg.ToolCalls) > 0 {
+					if h := runHooksFromContext(ctx); h != nil && h.OnProgressText != nil && !h.Background {
+						h.OnProgressText(ctx, cleaned)
+					}
 				}
 			}
 		}

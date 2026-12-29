@@ -58,6 +58,7 @@ type Block struct {
 	Links       []ScopeRef `json:"links,omitempty"`
 	CreatedAt   string     `json:"created_at"`
 	UpdatedAt   string     `json:"updated_at"`
+	DeletedAt   string     `json:"deleted_at,omitempty"`
 }
 
 // BlockVersion is a point-in-time snapshot of a memory block for rollback.
@@ -145,12 +146,37 @@ CREATE TABLE IF NOT EXISTS letta_memory_edit_log(
 CREATE INDEX IF NOT EXISTS idx_letta_edit_log_acct ON letta_memory_edit_log(account_id, id DESC);
 `
 
-// NewBlockStore initializes the Letta block tables.
+// NewBlockStore initializes the Letta block tables and runs idempotent migrations.
 func NewBlockStore(st *store.Store) (*BlockStore, error) {
 	if _, err := st.DB().Exec(blockSchema); err != nil {
 		return nil, err
 	}
-	return &BlockStore{st: st}, nil
+	bs := &BlockStore{st: st}
+	bs.migrate()
+	return bs, nil
+}
+
+func (bs *BlockStore) migrate() {
+	cols := map[string]bool{}
+	rows, err := bs.st.DB().Query(`PRAGMA table_info(letta_memory_blocks)`)
+	if err != nil {
+		return
+	}
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, typ string
+		var dflt sql.NullString
+		if rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk) == nil {
+			cols[name] = true
+		}
+	}
+	rows.Close()
+	if !cols["deleted_at"] {
+		_, _ = bs.st.DB().Exec(`ALTER TABLE letta_memory_blocks ADD COLUMN deleted_at TEXT NOT NULL DEFAULT ''`)
+	}
+	if !cols["deleted_links_json"] {
+		_, _ = bs.st.DB().Exec(`ALTER TABLE letta_memory_blocks ADD COLUMN deleted_links_json TEXT NOT NULL DEFAULT '[]'`)
+	}
 }
 
 // Enabled reports whether Letta core blocks are enabled. Defaults to true
@@ -342,7 +368,7 @@ func (bs *BlockStore) GetByID(id string) (*Block, error) {
 	var tagsJSON string
 	err := bs.st.DB().QueryRow(`
 		SELECT id, label, description, value, char_limit, read_only, hidden, tags_json, created_at, updated_at
-		FROM letta_memory_blocks WHERE id=?`, id).Scan(
+		FROM letta_memory_blocks WHERE id=? AND deleted_at=''`, id).Scan(
 		&b.ID, &b.Label, &b.Description, &b.Value, &b.Limit, &ro, &hid, &tagsJSON, &b.CreatedAt, &b.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -362,7 +388,7 @@ func (bs *BlockStore) GetByID(id string) (*Block, error) {
 func (bs *BlockStore) ListAll() ([]Block, error) {
 	rows, err := bs.st.DB().Query(`
 		SELECT id, label, description, value, char_limit, read_only, hidden, tags_json, created_at, updated_at
-		FROM letta_memory_blocks ORDER BY label ASC, created_at ASC`)
+		FROM letta_memory_blocks WHERE deleted_at='' ORDER BY label ASC, created_at ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -395,7 +421,7 @@ func (bs *BlockStore) ListForScope(scopeType, scopeID string) ([]Block, error) {
 		SELECT b.id, b.label, b.description, b.value, b.char_limit, b.read_only, b.hidden, b.tags_json, b.created_at, b.updated_at
 		FROM letta_memory_blocks b
 		JOIN letta_block_links l ON l.block_id = b.id
-		WHERE l.scope_type = ? AND l.scope_id = ?
+		WHERE l.scope_type = ? AND l.scope_id = ? AND b.deleted_at = ''
 		ORDER BY b.label ASC, b.created_at ASC`, scopeType, scopeID)
 	if err != nil {
 		return nil, err
@@ -456,7 +482,7 @@ func (bs *BlockStore) GetByLabel(scopeType, scopeID, label string) (*Block, erro
 		SELECT b.id, b.label, b.description, b.value, b.char_limit, b.read_only, b.hidden, b.tags_json, b.created_at, b.updated_at
 		FROM letta_memory_blocks b
 		JOIN letta_block_links l ON l.block_id = b.id
-		WHERE l.scope_type = ? AND l.scope_id = ? AND b.label = ?
+		WHERE l.scope_type = ? AND l.scope_id = ? AND b.label = ? AND b.deleted_at = ''
 		LIMIT 1`, scopeType, scopeID, label).Scan(
 		&b.ID, &b.Label, &b.Description, &b.Value, &b.Limit, &ro, &hid, &tagsJSON, &b.CreatedAt, &b.UpdatedAt,
 	)
@@ -538,12 +564,136 @@ func (bs *BlockStore) UpdateAdmin(id string, patch Block, editedBy string) (*Blo
 	return cur, nil
 }
 
-// Delete removes a block, its links, and its version history.
+// Delete soft-deletes a block while preserving its version history and edit log.
 func (bs *BlockStore) Delete(id string) error {
+	return bs.DeleteBy(id, "admin")
+}
+
+// DeleteBy soft-deletes a block, unmounts its links (saving them for restore),
+// records a tombstone version snapshot, and appends a letta_memory_edit_log row.
+func (bs *BlockStore) DeleteBy(id, editedBy string) error {
+	if editedBy == "" {
+		editedBy = "admin"
+	}
+	cur, err := bs.GetByID(id)
+	if errors.Is(err, ErrBlockNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	linksJSON, _ := json.Marshal(cur.Links)
+	if len(cur.Links) == 0 {
+		linksJSON = []byte("[]")
+	}
+	now := store.Now()
+	bs.recordVersion(cur, editedBy, "deleted")
 	_, _ = bs.st.DB().Exec(`DELETE FROM letta_block_links WHERE block_id=?`, id)
-	_, _ = bs.st.DB().Exec(`DELETE FROM letta_block_versions WHERE block_id=?`, id)
-	_, err := bs.st.DB().Exec(`DELETE FROM letta_memory_blocks WHERE id=?`, id)
-	return err
+	_, err = bs.st.DB().Exec(
+		`UPDATE letta_memory_blocks SET deleted_at=?, deleted_links_json=?, updated_at=? WHERE id=?`,
+		now, string(linksJSON), now, id,
+	)
+	if err != nil {
+		return err
+	}
+	acctID := ""
+	for _, l := range cur.Links {
+		if l.Type == "account" && l.ID != "" {
+			acctID = l.ID
+			break
+		}
+	}
+	bs.RecordEditLog(EditLogEntry{
+		AccountID: acctID,
+		BlockID:   cur.ID,
+		Label:     cur.Label,
+		Op:        "block_delete",
+		Summary:   cur.Value,
+		EditedBy:  editedBy,
+	})
+	return nil
+}
+
+// ListDeleted returns soft-deleted blocks (newest deletion first) so operators can restore them.
+func (bs *BlockStore) ListDeleted() ([]Block, error) {
+	rows, err := bs.st.DB().Query(`
+		SELECT id, label, description, value, char_limit, read_only, hidden, tags_json, deleted_links_json, created_at, updated_at, deleted_at
+		FROM letta_memory_blocks WHERE deleted_at != '' ORDER BY deleted_at DESC LIMIT 100`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Block{}
+	for rows.Next() {
+		var b Block
+		var ro, hid int
+		var tagsJSON, linksJSON string
+		if err := rows.Scan(&b.ID, &b.Label, &b.Description, &b.Value, &b.Limit, &ro, &hid, &tagsJSON, &linksJSON, &b.CreatedAt, &b.UpdatedAt, &b.DeletedAt); err != nil {
+			return nil, err
+		}
+		b.ReadOnly = ro != 0
+		b.Hidden = hid != 0
+		_ = json.Unmarshal([]byte(tagsJSON), &b.Tags)
+		_ = json.Unmarshal([]byte(linksJSON), &b.Links)
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+// Restore un-deletes a soft-deleted block, restores its saved scope links,
+// records a version snapshot, and appends an edit log entry.
+func (bs *BlockStore) Restore(id, editedBy string) (*Block, error) {
+	if editedBy == "" {
+		editedBy = "admin"
+	}
+	var b Block
+	var ro, hid int
+	var tagsJSON, linksJSON string
+	err := bs.st.DB().QueryRow(`
+		SELECT id, label, description, value, char_limit, read_only, hidden, tags_json, deleted_links_json, created_at, updated_at, deleted_at
+		FROM letta_memory_blocks WHERE id=? AND deleted_at != ''`, id).Scan(
+		&b.ID, &b.Label, &b.Description, &b.Value, &b.Limit, &ro, &hid, &tagsJSON, &linksJSON, &b.CreatedAt, &b.UpdatedAt, &b.DeletedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrBlockNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	now := store.Now()
+	_, err = bs.st.DB().Exec(
+		`UPDATE letta_memory_blocks SET deleted_at='', deleted_links_json='[]', updated_at=? WHERE id=?`,
+		now, id,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var savedLinks []ScopeRef
+	_ = json.Unmarshal([]byte(linksJSON), &savedLinks)
+	acctID := ""
+	for _, l := range savedLinks {
+		if l.Type != "" && l.ID != "" {
+			_ = bs.Link(id, l.Type, l.ID)
+			if l.Type == "account" && acctID == "" {
+				acctID = l.ID
+			}
+		}
+	}
+	restored, err := bs.GetByID(id)
+	if err != nil {
+		return nil, err
+	}
+	bs.recordVersion(restored, editedBy, "restored")
+	bs.syncPersonaToAccounts(restored)
+	bs.RecordEditLog(EditLogEntry{
+		AccountID: acctID,
+		BlockID:   restored.ID,
+		Label:     restored.Label,
+		Op:        "block_restore",
+		Summary:   restored.Value,
+		EditedBy:  editedBy,
+	})
+	return restored, nil
 }
 
 // ListVersions returns all saved snapshots for blockID, newest first.
@@ -652,10 +802,23 @@ func (bs *BlockStore) SyncPersonaFromAccount(accountID, persona, editedBy string
 	if bs == nil || accountID == "" {
 		return nil
 	}
+	if editedBy == "" {
+		editedBy = "admin"
+	}
 	b, err := bs.GetByLabel("account", accountID, PersonaBlockLabel)
 	if errors.Is(err, ErrBlockNotFound) {
-		_, err = bs.EnsurePersonaBlock(accountID, persona)
-		return err
+		created, cerr := bs.EnsurePersonaBlock(accountID, persona)
+		if cerr == nil && created != nil {
+			bs.RecordEditLog(EditLogEntry{
+				AccountID: accountID,
+				BlockID:   created.ID,
+				Label:     PersonaBlockLabel,
+				Op:        "account_persona_sync",
+				Summary:   created.Value,
+				EditedBy:  editedBy,
+			})
+		}
+		return cerr
 	}
 	if err != nil {
 		return err
@@ -664,7 +827,17 @@ func (bs *BlockStore) SyncPersonaFromAccount(accountID, persona, editedBy string
 		return nil
 	}
 	b.Value = persona
-	_, err = bs.UpdateAdmin(b.ID, *b, editedBy)
+	updated, err := bs.UpdateAdmin(b.ID, *b, editedBy)
+	if err == nil && updated != nil {
+		bs.RecordEditLog(EditLogEntry{
+			AccountID: accountID,
+			BlockID:   updated.ID,
+			Label:     PersonaBlockLabel,
+			Op:        "account_persona_sync",
+			Summary:   updated.Value,
+			EditedBy:  editedBy,
+		})
+	}
 	return err
 }
 

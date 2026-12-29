@@ -50,7 +50,7 @@ func TestJobCreatedBeforeCompactionAndToolSelection(t *testing.T) {
 				switch {
 				case strings.Contains(system, "工具選擇器"):
 					kind = "tool_selection"
-				case strings.Contains(system, "摘要"):
+				case strings.Contains(system, "摘要") || strings.Contains(system, "Sleep-time"):
 					kind = "compaction"
 				}
 				entered <- kind

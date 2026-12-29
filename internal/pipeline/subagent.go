@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -206,6 +205,8 @@ func (s *Service) executeSubagentJob(baseCtx context.Context, job *subagentJob) 
 	pol := chatPolicy{Found: true, Accepted: true, FullAccess: job.fullAccess}
 	out, runErr := s.runAgent(ctx, acct, profile, synthetic, pol, runOptions{
 		initiator:      "subagent",
+		sessionID:      job.id,
+		subagentRunID:  job.id,
 		overridePrompt: prompt,
 		readOnly:       job.readOnly,
 		fullAccess:     job.fullAccess,
@@ -221,7 +222,7 @@ func (s *Service) executeSubagentJob(baseCtx context.Context, job *subagentJob) 
 // the parent chat queue to handle it on the next turn.
 func (s *Service) deliverSubagentResult(job *subagentJob, out string, runErr error) {
 	status := "ok"
-	body := strings.TrimSpace(out)
+	body := core.SanitizeOutgoingText(out)
 	if runErr != nil {
 		status = "error"
 		body = runErr.Error()

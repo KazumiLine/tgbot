@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"tgagent/internal/letta"
 	"tgagent/internal/secrets"
 	"tgagent/internal/store"
 )
@@ -238,12 +239,37 @@ func isUnattended(initiator string) bool {
 // closer to 4 chars/token); it only gates the thrash guard, not billing.
 func EstimateTokens(s string) int { return len([]rune(s)) / 2 }
 
-func (s *Service) contextTokenLimit() int {
-	v := s.Store.GetSetting("context_token_limit")
+// contextTokenLimitOverride returns an explicit operator override from settings
+// (0 when unset, meaning use the model's native context window).
+func (s *Service) contextTokenLimitOverride() int {
+	if s == nil || s.Store == nil {
+		return 0
+	}
+	v := strings.TrimSpace(s.Store.GetSetting("context_token_limit"))
 	n := 0
 	_, _ = fmt.Sscanf(v, "%d", &n)
 	if n <= 0 {
-		return 24000
+		return 0
 	}
 	return n
+}
+
+// contextThreshold is the single source of truth for context window,
+// memory-pressure warning, and sliding-window compaction thresholds.
+func (s *Service) contextThreshold(acct *Account) letta.ModelThreshold {
+	modelName := ""
+	if acct != nil && acct.ModelProfileID != "" {
+		if prof, err := s.LoadProfile(acct.ModelProfileID); err == nil && prof != nil {
+			modelName = prof.Model
+		}
+	}
+	return letta.ModelThresholdFor(modelName, s.contextTokenLimitOverride())
+}
+
+func (s *Service) contextTokenLimit(acct ...*Account) int {
+	var a *Account
+	if len(acct) > 0 {
+		a = acct[0]
+	}
+	return s.contextThreshold(a).ContextWindow
 }

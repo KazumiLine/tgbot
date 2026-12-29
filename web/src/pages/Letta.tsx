@@ -32,6 +32,33 @@ export interface LettaBlock {
   links?: ScopeRef[];
   created_at: string;
   updated_at: string;
+  deleted_at?: string;
+}
+
+export interface MemoryVersion {
+  id: number;
+  memory_id: string;
+  account_id: string;
+  scope: string;
+  chat_id: number;
+  content: string;
+  status: string;
+  op: string;
+  edited_by: string;
+  created_at: string;
+}
+
+export interface LettaSleepTimeState {
+  account_id: string;
+  chat_id: number;
+  last_msg_id: number;
+  turns_since_run: number;
+  last_activity_at: string;
+  last_run_at: string;
+  last_status: string;
+  last_error: string;
+  last_edits: number;
+  run_count: number;
 }
 
 export interface LettaBlockVersion {
@@ -130,6 +157,11 @@ export function LettaBlocksPage({ account }: ScopedProps) {
         : Promise.resolve([] as LettaBlock[]),
     [accountId],
   );
+  const { data: deletedData, reload: reloadDeleted } = useLoad(
+    () => (accountId ? api.get<LettaBlock[]>('/api/letta/blocks/deleted').then(asArray) : Promise.resolve([] as LettaBlock[])),
+    [accountId],
+  );
+  const [showDeleted, setShowDeleted] = useState(false);
   const [editing, setEditing] = useState<LettaBlock | 'new' | null>(null);
   const [verBlock, setVerBlock] = useState<LettaBlock | null>(null);
   const [linkBlock, setLinkBlock] = useState<LettaBlock | null>(null);
@@ -146,8 +178,20 @@ export function LettaBlocksPage({ account }: ScopedProps) {
     setOk('');
     try {
       await api.del(`/api/letta/blocks/${encodeURIComponent(b.id)}`);
-      setOk('已刪除記憶區塊。');
-      await reload();
+      setOk('已軟刪除記憶區塊（版本紀錄已保留，可隨時還原）。');
+      await Promise.all([reload(), reloadDeleted()]);
+    } catch (e) {
+      setActionError(errMsg(e));
+    }
+  };
+
+  const restoreBlock = async (b: LettaBlock) => {
+    setActionError('');
+    setOk('');
+    try {
+      await api.post(`/api/letta/blocks/${encodeURIComponent(b.id)}/restore`, {});
+      setOk(`已還原記憶區塊「${b.label}」。`);
+      await Promise.all([reload(), reloadDeleted()]);
     } catch (e) {
       setActionError(errMsg(e));
     }
@@ -172,6 +216,9 @@ export function LettaBlocksPage({ account }: ScopedProps) {
         desc="常駐上下文區塊（含可由 Agent 自行微調的 persona 與共享工作區塊），支援版本歷史回滾與 Markdown memfs 匯出。"
         actions={
           <>
+            <button className="btn btn-sm" onClick={() => setShowDeleted((v) => !v)}>
+              {showDeleted ? '隱藏已刪除' : `已刪除（${(deletedData ?? []).length}）`}
+            </button>
             <button className="btn btn-sm" onClick={() => void exportMemFS()}>
               匯出 Markdown
             </button>
@@ -256,6 +303,38 @@ export function LettaBlocksPage({ account }: ScopedProps) {
               })}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {showDeleted && (
+        <div className="card" style={{ marginTop: 14 }}>
+          <h3>已刪除的記憶區塊（可還原）</h3>
+          {(deletedData ?? []).length === 0 ? (
+            <div className="muted small">目前沒有已刪除的記憶區塊。</div>
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>標籤</th><th>最後內容</th><th>刪除時間</th><th /></tr>
+                </thead>
+                <tbody>
+                  {(deletedData ?? []).map((b) => (
+                    <tr key={b.id}>
+                      <td><strong>{b.label}</strong><div className="mono small muted">{b.id}</div></td>
+                      <td className="pre-wrap small">{b.value || '（空）'}</td>
+                      <td style={{ whiteSpace: 'nowrap' }}>{b.deleted_at ? fmtTime(b.deleted_at) : '—'}</td>
+                      <td>
+                        <div className="row-actions">
+                          <button className="btn btn-sm" onClick={() => setVerBlock(b)}>版本</button>
+                          <button className="btn btn-primary btn-sm" onClick={() => void restoreBlock(b)}>還原</button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
 
@@ -770,18 +849,47 @@ export function LettaEditLogPage({ account }: ScopedProps) {
         : Promise.resolve([] as LettaEditLog[]),
     [accountId],
   );
+  const [verMemId, setVerMemId] = useState<string | null>(null);
+  const [memVers, setMemVers] = useState<MemoryVersion[]>([]);
+  const [actionErr, setActionErr] = useState('');
+  const [ok, setOk] = useState('');
 
   if (!account) return <NoAccount />;
   const list = data ?? [];
+
+  const openMemVersions = async (memoryId: string) => {
+    setActionErr('');
+    setOk('');
+    setVerMemId(memoryId);
+    try {
+      const vs = await api.get<MemoryVersion[]>(`/api/memories/${encodeURIComponent(memoryId)}/versions`).then(asArray);
+      setMemVers(vs);
+    } catch (e) {
+      setActionErr(errMsg(e));
+    }
+  };
+
+  const restoreMemVersion = async (v: MemoryVersion) => {
+    setActionErr('');
+    try {
+      await api.post(`/api/memories/${encodeURIComponent(v.memory_id)}/restore`, { version_id: v.id });
+      setOk(`已還原長期記憶 ${v.memory_id} 至快照 #${v.id}。`);
+      setVerMemId(null);
+      await reload();
+    } catch (e) {
+      setActionErr(errMsg(e));
+    }
+  };
 
   return (
     <>
       <PageHead
         title="記憶編輯紀錄"
-        desc="所有核心記憶區塊、歸檔記憶與人物公開筆記的即時寫入紀錄，方便事後檢視或至區塊版本回滾。"
+        desc="所有核心記憶區塊、歸檔記憶與人物公開筆記的即時寫入紀錄，支援檢視與還原歷史版本。"
         actions={<button className="btn btn-sm" onClick={() => void reload()}>重新整理</button>}
       />
-      <ErrorBox message={error} />
+      <ErrorBox message={error || actionErr} />
+      <OkBox message={ok} />
       {loading ? (
         <Loading />
       ) : list.length === 0 ? (
@@ -790,7 +898,7 @@ export function LettaEditLogPage({ account }: ScopedProps) {
         <div className="table-wrap">
           <table>
             <thead>
-              <tr><th>時間</th><th>操作者</th><th>操作</th><th>區塊 / 目標</th><th>內容摘要</th></tr>
+              <tr><th>時間</th><th>操作者</th><th>操作</th><th>區塊 / 目標</th><th>內容摘要</th><th /></tr>
             </thead>
             <tbody>
               {list.map((e) => (
@@ -800,11 +908,41 @@ export function LettaEditLogPage({ account }: ScopedProps) {
                   <td className="mono small">{e.op}</td>
                   <td className="mono small">{e.label}</td>
                   <td className="pre-wrap small">{e.summary}</td>
+                  <td>
+                    {e.label === 'archival' && e.block_id && (
+                      <button className="btn btn-sm" onClick={() => void openMemVersions(e.block_id)}>版本</button>
+                    )}
+                  </td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
+      )}
+      {verMemId && (
+        <Modal title={`長期記憶版本歷史：${verMemId}`} onClose={() => setVerMemId(null)}>
+          {memVers.length === 0 ? (
+            <div className="muted small">此記憶尚無版本快照。</div>
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead><tr><th>#</th><th>操作</th><th>狀態</th><th>內容</th><th>時間</th><th /></tr></thead>
+                <tbody>
+                  {memVers.map((v) => (
+                    <tr key={v.id}>
+                      <td className="mono small">{v.id}</td>
+                      <td className="mono small">{v.op}</td>
+                      <td><Badge tone={v.status === 'approved' ? 'ok' : 'muted'}>{v.status}</Badge></td>
+                      <td className="pre-wrap small">{v.content}</td>
+                      <td style={{ whiteSpace: 'nowrap' }}>{fmtTime(v.created_at)}</td>
+                      <td><button className="btn btn-sm btn-primary" onClick={() => void restoreMemVersion(v)}>還原</button></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Modal>
       )}
     </>
   );
@@ -825,6 +963,13 @@ export function LettaOpsPage({ account }: ScopedProps) {
   const { data: stCfg, setData: setStCfg } = useLoad(
     () => api.get<LettaSleepTimeConfig>('/api/letta/sleeptime'),
     [],
+  );
+  const { data: stStates, reload: reloadStStates } = useLoad(
+    () =>
+      accountId
+        ? api.get<LettaSleepTimeState[]>(`/api/letta/sleeptime/states?account_id=${encodeURIComponent(String(accountId))}`).then(asArray)
+        : Promise.resolve([] as LettaSleepTimeState[]),
+    [accountId],
   );
   const { data: rules, setData: setRules } = useLoad(
     () =>
@@ -942,7 +1087,29 @@ export function LettaOpsPage({ account }: ScopedProps) {
             <div className="row-actions">
               <button className="btn btn-primary btn-sm" disabled={busy} onClick={() => void saveSleepTime()}>儲存設定</button>
               <button className="btn btn-sm" disabled={busy} onClick={() => void runSleepTimeNow()}>對上方 Chat ID 立即整理</button>
+              <button className="btn btn-sm" onClick={() => void reloadStStates()}>更新執行紀錄</button>
             </div>
+            {(stStates ?? []).length > 0 && (
+              <div className="table-wrap" style={{ marginTop: 12 }}>
+                <table>
+                  <thead>
+                    <tr><th>Chat ID</th><th>狀態</th><th>次數</th><th>上次異動</th><th>上次執行</th><th>錯誤訊息</th></tr>
+                  </thead>
+                  <tbody>
+                    {(stStates ?? []).map((st) => (
+                      <tr key={`${st.account_id}:${st.chat_id}`}>
+                        <td className="mono small">{st.chat_id}</td>
+                        <td><Badge tone={st.last_status === 'error' ? 'err' : st.last_status === 'ok' ? 'ok' : 'muted'}>{st.last_status || 'pending'}</Badge></td>
+                        <td className="mono small">{st.run_count}</td>
+                        <td className="mono small">{st.last_edits}</td>
+                        <td style={{ whiteSpace: 'nowrap' }}>{st.last_run_at ? fmtTime(st.last_run_at) : '—'}</td>
+                        <td className="small muted">{st.last_error || '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </>
         )}
       </div>

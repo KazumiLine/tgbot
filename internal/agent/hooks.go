@@ -39,6 +39,10 @@ type RunHooks struct {
 	// Summarize optionally summarizes older dialogue turns during Tier 2
 	// context compaction.
 	Summarize func(ctx context.Context, text string) (string, error)
+	// OnPreEvictionSave is optionally called right before Tier 2 sliding-window
+	// eviction when tokens jumped straight past the compaction threshold without
+	// a prior warning turn, so critical facts can be saved to memory first.
+	OnPreEvictionSave func(ctx context.Context, evicting []*schema.Message)
 	// OnProgressText is called (synchronously, in loop order) with the
 	// assistant text emitted alongside tool calls in an intermediate
 	// step, e.g. a short opening ack before a multi-step investigation.
@@ -235,17 +239,21 @@ func (mw *loopMiddleware) BeforeModelRewriteState(
 	} else {
 		currentTokens = estimateMessagesTokens(state.Messages)
 	}
-	if currentTokens >= warnThreshold && currentTokens <= threshold {
+	justWarned := false
+	if currentTokens >= warnThreshold {
 		mw.mu.Lock()
 		alreadyWarned := mw.memoryPressureWarned
 		if !alreadyWarned {
 			mw.memoryPressureWarned = true
+			justWarned = true
 		}
 		mw.mu.Unlock()
-		if !alreadyWarned {
-			state.Messages = append(state.Messages, schema.UserMessage(letta.MemoryPressureWarning(currentTokens, th.ContextWindow)))
+		if justWarned {
 			if mw.runner != nil {
 				mw.runner.emit(acctID, "letta_memory_pressure_warn", fmt.Sprintf("tokens=%d limit=%d", currentTokens, th.ContextWindow))
+			}
+			if currentTokens <= threshold {
+				state.Messages = append(state.Messages, schema.UserMessage(letta.MemoryPressureWarning(currentTokens, th.ContextWindow)))
 			}
 		}
 	}
@@ -258,17 +266,36 @@ func (mw *loopMiddleware) BeforeModelRewriteState(
 			}
 		}
 		if currentTokens > threshold {
-			var summarizeFn func(context.Context, string) (string, error)
-			if hooks != nil {
-				summarizeFn = hooks.Summarize
-			}
-			mw.mu.Lock()
-			compacted, ok := summarizeOlderDialogue(ctx, state.Messages, &mw.summaryCache, summarizeFn)
-			mw.mu.Unlock()
-			if ok {
-				state.Messages = compacted
-				if mw.runner != nil {
-					mw.runner.emit(acctID, "context_tier2_summarize", fmt.Sprintf("messages=%d", len(compacted)))
+			if justWarned && currentTokens < th.ContextWindow {
+				state.Messages = append(state.Messages, schema.UserMessage(letta.MemoryPressureWarning(currentTokens, th.ContextWindow)))
+			} else {
+				if justWarned && hooks != nil && hooks.OnPreEvictionSave != nil {
+					sliding := make([]letta.SlidingMsg, len(state.Messages))
+					for i, m := range state.Messages {
+						if m == nil {
+							continue
+						}
+						sliding[i] = letta.SlidingMsg{Role: string(m.Role), HasToolCalls: len(m.ToolCalls) > 0, Tokens: len([]rune(m.Content)) / 2}
+					}
+					if sIdx, eIdx := letta.SelectEvictionCutoff(sliding, th.KeepFraction, 6); eIdx > sIdx {
+						hooks.OnPreEvictionSave(ctx, state.Messages[sIdx:eIdx])
+					}
+				}
+				var summarizeFn func(context.Context, string) (string, error)
+				if hooks != nil {
+					summarizeFn = hooks.Summarize
+				}
+				mw.mu.Lock()
+				compacted, ok := summarizeOlderDialogue(ctx, state.Messages, &mw.summaryCache, summarizeFn)
+				mw.mu.Unlock()
+				if ok {
+					state.Messages = compacted
+					if mw.runner != nil {
+						mw.runner.emit(acctID, "context_tier2_summarize", fmt.Sprintf("messages=%d", len(compacted)))
+					}
+				}
+				if justWarned {
+					state.Messages = append(state.Messages, schema.UserMessage(letta.MemoryPressureWarning(currentTokens, th.ContextWindow)))
 				}
 			}
 		}
@@ -369,15 +396,18 @@ func (mw *loopMiddleware) AfterModelRewriteState(
 	startedAt := mw.modelStartAt
 	mw.mu.Unlock()
 	if last != nil && last.Role == schema.Assistant {
-		if reasoning, cleaned := extractInnerThoughts(last); reasoning != "" {
-			if cleaned != last.Content {
+		if reasoning, cleaned := extractInnerThoughts(last); reasoning != "" || cleaned != last.Content || last.ReasoningContent != "" {
+			if cleaned != last.Content || last.ReasoningContent != "" {
 				cp := *last
 				cp.Content = cleaned
+				cp.ReasoningContent = ""
 				state.Messages[len(state.Messages)-1] = &cp
 				last = &cp
 			}
-			if hooks := runHooksFromContext(ctx); hooks != nil && hooks.OnReasoning != nil {
-				hooks.OnReasoning(ctx, iter, reasoning)
+			if reasoning != "" {
+				if hooks := runHooksFromContext(ctx); hooks != nil && hooks.OnReasoning != nil {
+					hooks.OnReasoning(ctx, iter, reasoning)
+				}
 			}
 		}
 	}

@@ -34,7 +34,11 @@ func telegramSpecs() []Spec {
 				if err != nil {
 					return "", err
 				}
-				id, err := b.SendText(ctx, argInt(args, "chat_id"), argStr(args, "text"), int(argInt(args, "reply_to")))
+				clean := core.SanitizeOutgoingText(argStr(args, "text"))
+				if clean == "" {
+					return "", fmt.Errorf("text is empty after sanitizing")
+				}
+				id, err := b.SendText(ctx, argInt(args, "chat_id"), clean, int(argInt(args, "reply_to")))
 				return fmt.Sprintf("sent msg_id=%d", id), err
 			}},
 		{Name: "tg_edit_message", Category: CatTelegram, Desc: "Edit a sent Telegram message",
@@ -44,7 +48,11 @@ func telegramSpecs() []Spec {
 				if err != nil {
 					return "", err
 				}
-				return "edited", b.EditText(ctx, argInt(args, "chat_id"), int(argInt(args, "msg_id")), argStr(args, "text"))
+				clean := core.SanitizeOutgoingText(argStr(args, "text"))
+				if clean == "" {
+					return "", fmt.Errorf("text is empty after sanitizing")
+				}
+				return "edited", b.EditText(ctx, argInt(args, "chat_id"), int(argInt(args, "msg_id")), clean)
 			}},
 		{Name: "tg_delete_message", Category: CatTelegram, Desc: "Delete Telegram message(s)",
 			Schema: objSchema(`"chat_id":`+intProp("chat id")+`,"msg_id":`+intProp("message id"), "chat_id", "msg_id"),
@@ -384,16 +392,13 @@ func webSpecs() []Spec {
 func memorySpecs() []Spec {
 	return []Spec{
 		{Name: "memory_propose", Category: CatChat, Desc: "Save a long-term memory immediately (active right away; operator can review/delete afterward in Admin).",
-			Schema: objSchema(`"content":`+strProp("fact to remember")+`,"scope":`+strProp("global|private|group")+
+			Schema: objSchema(`"content":`+strProp("fact to remember")+`,"scope":`+strProp("private|group|global (default: current chat scope; use global only when explicitly requested by operator or clearly global)")+
 				`,"replaces_id":`+strProp("optional id of an existing approved memory that this entry supersedes immediately")+`,"tags":{"type":"array","items":{"type":"string"},"description":"optional tags"}`, "content"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
 				if d.Memory == nil {
 					return "", fmt.Errorf("memory unavailable")
 				}
-				scope := argStr(args, "scope")
-				if scope == "" {
-					scope = "global"
-				}
+				scope := resolveMemoryScope(argStr(args, "scope"), tc)
 				source := fmt.Sprintf("%s:%d:%s", tc.Initiator, tc.SenderID, tc.SenderName)
 				replaces := strings.TrimSpace(argStr(args, "replaces_id"))
 				if replaces != "" {

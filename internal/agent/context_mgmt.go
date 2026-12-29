@@ -8,6 +8,7 @@ import (
 
 	"github.com/cloudwego/eino/schema"
 
+	"tgagent/internal/core"
 	"tgagent/internal/letta"
 )
 
@@ -21,7 +22,6 @@ const (
 
 var (
 	resultIDRe  = regexp.MustCompile("result_id[=:\\s\"']+([A-Za-z0-9_-]+)")
-	thinkTagRe  = regexp.MustCompile(`(?is)<think>(.*?)</think>`)
 )
 
 // estimateMessagesTokens approximates token count as runes/2 (used only as
@@ -71,20 +71,7 @@ func extractInnerThoughts(msg *schema.Message) (reasoning string, cleanedContent
 	if msg == nil {
 		return "", ""
 	}
-	var parts []string
-	if r := strings.TrimSpace(msg.ReasoningContent); r != "" {
-		parts = append(parts, r)
-	}
-	content := msg.Content
-	if matches := thinkTagRe.FindAllStringSubmatch(content, -1); len(matches) > 0 {
-		for _, m := range matches {
-			if len(m) >= 2 && strings.TrimSpace(m[1]) != "" {
-				parts = append(parts, strings.TrimSpace(m[1]))
-			}
-		}
-		content = strings.TrimSpace(thinkTagRe.ReplaceAllString(content, ""))
-	}
-	return strings.Join(parts, "\n\n"), content
+	return core.ExtractInnerThoughts(msg.Content, msg.ReasoningContent)
 }
 
 // evictOlderToolResults (Tier 1) shrinks older tool-result messages (keeping

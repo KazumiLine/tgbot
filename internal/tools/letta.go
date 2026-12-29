@@ -12,6 +12,29 @@ import (
 
 // scopesForToolContext returns the ordered list of Letta memory block scopes
 // visible to this tool invocation (chat > subagent > account > global).
+func defaultChatScope(chatType string, chatID int64) string {
+	if chatType == "private" || (chatType == "" && chatID > 0) {
+		return "private"
+	}
+	return "group"
+}
+
+func resolveMemoryScope(requested string, tc core.ToolContext) string {
+	s := strings.ToLower(strings.TrimSpace(requested))
+	def := defaultChatScope(tc.ChatType, tc.ChatID)
+	switch s {
+	case "private", "group":
+		return s
+	case "global":
+		if tc.ChatID == 0 || tc.FullAccess || tc.Initiator == "operator" {
+			return "global"
+		}
+		return def
+	default:
+		return def
+	}
+}
+
 func scopesForToolContext(tc core.ToolContext) []letta.ScopeRef {
 	var scopes []letta.ScopeRef
 	if tc.AccountID != "" && tc.ChatID != 0 {
@@ -180,7 +203,7 @@ func lettaSpecs() []Spec {
 				return fmt.Sprintf("rewrote block %q (%d/%d chars)", b.Label, len([]rune(b.Value)), b.Limit), nil
 			}},
 		{Name: "archival_memory_insert", Category: CatChat, Desc: "Save a durable fact or piece of knowledge directly into long-term archival memory with optional tags (takes effect immediately, no approval needed).",
-			Schema: objSchema(`"content":`+strProp("fact or knowledge to archive")+`,"scope":`+strProp("global|private|group (default global)")+`,"tags":{"type":"array","items":{"type":"string"},"description":"optional tags for filtering"}`, "content"),
+			Schema: objSchema(`"content":`+strProp("fact or knowledge to archive")+`,"scope":`+strProp("private|group|global (default: current chat scope; use global only when explicitly requested by operator or clearly global)")+`,"tags":{"type":"array","items":{"type":"string"},"description":"optional tags for filtering"}`, "content"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
 				if d.Memory == nil {
 					return "", fmt.Errorf("memory unavailable")
@@ -189,10 +212,7 @@ func lettaSpecs() []Spec {
 				if content == "" {
 					return "", fmt.Errorf("content is required")
 				}
-				scope := strings.TrimSpace(argStr(args, "scope"))
-				if scope == "" {
-					scope = "global"
-				}
+				scope := resolveMemoryScope(argStr(args, "scope"), tc)
 				tags := argStrSlice(args, "tags")
 				source := fmt.Sprintf("%s:%d:%s", tc.Initiator, tc.SenderID, tc.SenderName)
 				lt, err := d.Memory.AddApprovedWithTags(tc.AccountID, scope, tc.ChatID, content, source, tags)

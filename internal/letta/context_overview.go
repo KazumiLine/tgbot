@@ -45,7 +45,8 @@ func EstimateTokens(s string) int {
 	return (r + 1) / 2
 }
 
-// ComputeContextOverview builds a structured ContextWindowOverview snapshot.
+// ComputeContextOverview builds a structured ContextWindowOverview snapshot
+// using the model's default context limit.
 func ComputeContextOverview(
 	model string,
 	systemPrompt string,
@@ -56,7 +57,23 @@ func ComputeContextOverview(
 	archivalCount int,
 	folderFilesCount int,
 ) ContextWindowOverview {
-	th := ModelThresholdFor(model, 0)
+	return ComputeContextOverviewWithLimit(model, 0, systemPrompt, blocks, summary, historyTexts, toolDefsTokens, archivalCount, folderFilesCount)
+}
+
+// ComputeContextOverviewWithLimit builds a ContextWindowOverview snapshot using
+// the unified model threshold (respecting overrideLimit when > 0).
+func ComputeContextOverviewWithLimit(
+	model string,
+	overrideLimit int,
+	systemPrompt string,
+	blocks []Block,
+	summary string,
+	historyTexts []string,
+	toolDefsTokens int,
+	archivalCount int,
+	folderFilesCount int,
+) ContextWindowOverview {
+	th := ModelThresholdFor(model, overrideLimit)
 	ov := ContextWindowOverview{
 		Model:               model,
 		ContextLimit:        th.ContextWindow,

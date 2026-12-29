@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"tgagent/internal/core"
+	"tgagent/internal/letta"
 )
 
 // Operator commands (private chat):
@@ -49,7 +50,21 @@ func (s *Service) handleRemember(msg core.IncomingMessage) bool {
 	lt, err := s.Memory.AddApproved(msg.AccountID, scope, msg.ChatID, content, source)
 	if err == nil {
 		_ = s.Memory.SetPinned(lt.ID, true)
+		lt.Pinned = true
+		s.Memory.RecordMemoryVersion(lt, "operator_remember", "operator")
 		s.Memory.EmbedMemoryAsync(lt.ID)
+		s.ensureLetta()
+		if s.LettaBlocks != nil {
+			s.LettaBlocks.RecordEditLog(letta.EditLogEntry{
+				AccountID: msg.AccountID,
+				ChatID:    msg.ChatID,
+				BlockID:   lt.ID,
+				Label:     "archival",
+				Op:        "operator_remember",
+				Summary:   content,
+				EditedBy:  "operator",
+			})
+		}
 	}
 	if err != nil {
 		s.Store.AuditFinish(auditID, "", err.Error())

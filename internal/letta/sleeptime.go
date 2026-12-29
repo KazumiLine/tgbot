@@ -1,6 +1,7 @@
 package letta
 
 import (
+	"database/sql"
 	"encoding/json"
 	"strconv"
 	"strings"
@@ -33,6 +34,10 @@ type SleepTimeState struct {
 	TurnsSinceRun  int    `json:"turns_since_run"`
 	LastActivityAt string `json:"last_activity_at"`
 	LastRunAt      string `json:"last_run_at"`
+	LastStatus     string `json:"last_status"`
+	LastError      string `json:"last_error"`
+	LastEdits      int    `json:"last_edits"`
+	RunCount       int    `json:"run_count"`
 }
 
 const sleeptimeSchema = `
@@ -56,7 +61,38 @@ func NewSleepTimeStore(st *store.Store) (*SleepTimeStore, error) {
 	if _, err := st.DB().Exec(sleeptimeSchema); err != nil {
 		return nil, err
 	}
-	return &SleepTimeStore{st: st}, nil
+	ss := &SleepTimeStore{st: st}
+	ss.migrate()
+	return ss, nil
+}
+
+func (ss *SleepTimeStore) migrate() {
+	cols := map[string]bool{}
+	rows, err := ss.st.DB().Query(`PRAGMA table_info(letta_sleeptime_state)`)
+	if err != nil {
+		return
+	}
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, typ string
+		var dflt sql.NullString
+		if rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk) == nil {
+			cols[name] = true
+		}
+	}
+	rows.Close()
+	if !cols["last_status"] {
+		_, _ = ss.st.DB().Exec(`ALTER TABLE letta_sleeptime_state ADD COLUMN last_status TEXT NOT NULL DEFAULT ''`)
+	}
+	if !cols["last_error"] {
+		_, _ = ss.st.DB().Exec(`ALTER TABLE letta_sleeptime_state ADD COLUMN last_error TEXT NOT NULL DEFAULT ''`)
+	}
+	if !cols["last_edits"] {
+		_, _ = ss.st.DB().Exec(`ALTER TABLE letta_sleeptime_state ADD COLUMN last_edits INTEGER NOT NULL DEFAULT 0`)
+	}
+	if !cols["run_count"] {
+		_, _ = ss.st.DB().Exec(`ALTER TABLE letta_sleeptime_state ADD COLUMN run_count INTEGER NOT NULL DEFAULT 0`)
+	}
 }
 
 // Config reads the current SleepTimeConfig from settings (with sensible defaults).
@@ -132,23 +168,93 @@ func (ss *SleepTimeStore) GetState(accountID string, chatID int64) SleepTimeStat
 		return st
 	}
 	_ = ss.st.DB().QueryRow(
-		`SELECT last_msg_id,turns_since_run,last_activity_at,last_run_at FROM letta_sleeptime_state WHERE account_id=? AND chat_id=?`,
+		`SELECT last_msg_id,turns_since_run,last_activity_at,last_run_at,last_status,last_error,last_edits,run_count FROM letta_sleeptime_state WHERE account_id=? AND chat_id=?`,
 		accountID, chatID,
-	).Scan(&st.LastMsgID, &st.TurnsSinceRun, &st.LastActivityAt, &st.LastRunAt)
+	).Scan(&st.LastMsgID, &st.TurnsSinceRun, &st.LastActivityAt, &st.LastRunAt, &st.LastStatus, &st.LastError, &st.LastEdits, &st.RunCount)
 	return st
 }
 
 // MarkConsolidated resets turns_since_run and advances last_msg_id.
 func (ss *SleepTimeStore) MarkConsolidated(accountID string, chatID, lastMsgID int64) error {
+	return ss.RecordRunResult(accountID, chatID, lastMsgID, 0, nil, true)
+}
+
+// RecordRunResult records the outcome of a sleep-time consolidation run
+// (including no-op runs and errors) in letta_sleeptime_state.
+func (ss *SleepTimeStore) RecordRunResult(accountID string, chatID, lastMsgID int64, edits int, runErr error, advanceCursor bool) error {
+	if ss == nil || ss.st == nil {
+		return nil
+	}
 	now := store.Now()
+	status := "ok"
+	errText := ""
+	if runErr != nil {
+		status = "error"
+		errText = runErr.Error()
+		if len([]rune(errText)) > 500 {
+			errText = string([]rune(errText)[:500]) + "..."
+		}
+	} else if edits == 0 {
+		status = "noop"
+	}
+	if !advanceCursor {
+		_, err := ss.st.DB().Exec(`
+			INSERT INTO letta_sleeptime_state(account_id,chat_id,last_msg_id,turns_since_run,last_activity_at,last_run_at,last_status,last_error,last_edits,run_count)
+			VALUES(?,?,0,0,?,?,?,?,?,1)
+			ON CONFLICT(account_id,chat_id) DO UPDATE SET
+				last_run_at = excluded.last_run_at,
+				last_status = excluded.last_status,
+				last_error = excluded.last_error,
+				last_edits = excluded.last_edits,
+				run_count = run_count + 1`, accountID, chatID, now, now, status, errText, edits)
+		return err
+	}
 	_, err := ss.st.DB().Exec(`
-		INSERT INTO letta_sleeptime_state(account_id,chat_id,last_msg_id,turns_since_run,last_activity_at,last_run_at)
-		VALUES(?,?,?,0,?,?)
+		INSERT INTO letta_sleeptime_state(account_id,chat_id,last_msg_id,turns_since_run,last_activity_at,last_run_at,last_status,last_error,last_edits,run_count)
+		VALUES(?,?,?,0,?,?,?,?,?,1)
 		ON CONFLICT(account_id,chat_id) DO UPDATE SET
 			last_msg_id = CASE WHEN excluded.last_msg_id > last_msg_id THEN excluded.last_msg_id ELSE last_msg_id END,
 			turns_since_run = 0,
-			last_run_at = excluded.last_run_at`, accountID, chatID, lastMsgID, now, now)
+			last_run_at = excluded.last_run_at,
+			last_status = excluded.last_status,
+			last_error = excluded.last_error,
+			last_edits = excluded.last_edits,
+			run_count = run_count + 1`, accountID, chatID, lastMsgID, now, now, status, errText, edits)
 	return err
+}
+
+// ListStates returns per-chat sleep-time consolidation states for admin diagnostics.
+func (ss *SleepTimeStore) ListStates(accountID string, limit int) ([]SleepTimeState, error) {
+	if ss == nil || ss.st == nil {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	var rows *sql.Rows
+	var err error
+	if accountID != "" {
+		rows, err = ss.st.DB().Query(`
+			SELECT account_id,chat_id,last_msg_id,turns_since_run,last_activity_at,last_run_at,last_status,last_error,last_edits,run_count
+			FROM letta_sleeptime_state WHERE account_id=? ORDER BY last_run_at DESC, last_activity_at DESC LIMIT ?`, accountID, limit)
+	} else {
+		rows, err = ss.st.DB().Query(`
+			SELECT account_id,chat_id,last_msg_id,turns_since_run,last_activity_at,last_run_at,last_status,last_error,last_edits,run_count
+			FROM letta_sleeptime_state ORDER BY last_run_at DESC, last_activity_at DESC LIMIT ?`, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []SleepTimeState{}
+	for rows.Next() {
+		var st SleepTimeState
+		if err := rows.Scan(&st.AccountID, &st.ChatID, &st.LastMsgID, &st.TurnsSinceRun, &st.LastActivityAt, &st.LastRunAt, &st.LastStatus, &st.LastError, &st.LastEdits, &st.RunCount); err != nil {
+			return nil, err
+		}
+		out = append(out, st)
+	}
+	return out, rows.Err()
 }
 
 // DueIdleChats returns chats with unconsolidated turns that have been idle
@@ -227,6 +333,7 @@ const SleepTimeSystemPrompt = `你是背景記憶整理代理（Sleep-time Agent
 2. Core Memory Blocks 保持精簡（不要超過字數上限），可透過 append/replace/rethink 更新；不要修改標記 read_only 的區塊。
 3. 嚴禁儲存密碼、token、私鑰、一次性驗證碼。
 4. 人物更新只能寫公開筆記（public_notes）與公開屬性（properties），不可修改身分角色或信任等級。
-5. 只輸出合法 JSON，格式：
-{"block_edits":[{"label":"working_notes","op":"append|replace|rethink","content":"...","old_content":"...","new_content":"..."}],"archival_inserts":[{"content":"...","scope":"global|chat","tags":["tag1"],"supersedes":""}],"person_updates":[{"tg_user_id":123,"public_notes":"...","properties":{"key":"val"}}]}
+5. archival_inserts 的 scope 預設為 "chat"（私訊存為 private、群組存為 group）；只有在操作者明確要求設為全域，或內容明確屬於跨所有聊天室通用的規則／對照表時，才可使用 "global"。
+6. 只輸出合法 JSON，格式：
+{"block_edits":[{"label":"working_notes","op":"append|replace|rethink","content":"...","old_content":"...","new_content":"..."}],"archival_inserts":[{"content":"...","scope":"chat|private|group|global","tags":["tag1"],"supersedes":""}],"person_updates":[{"tg_user_id":123,"public_notes":"...","properties":{"key":"val"}}]}
 若沒有任何需要整理的新記憶，輸出 {"block_edits":[],"archival_inserts":[],"person_updates":[]}。`
