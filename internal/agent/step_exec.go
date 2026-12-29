@@ -45,6 +45,9 @@ type stepCallSlot struct {
 	waitFor  []chan struct{}
 	done     chan struct{}
 	closeOne sync.Once
+	// claimed is set when an unknown-tool call (which bypasses the
+	// middleware wrapper) takes ownership of this slot.
+	claimed bool
 }
 
 func (s *stepCallSlot) finish() {
@@ -61,9 +64,17 @@ func (s *stepCallSlot) finish() {
 type stepCoordinator struct {
 	slots      map[string]*stepCallSlot
 	bashFailed atomic.Bool
+	claimMu    sync.Mutex
 }
 
-func newStepCoordinator(calls []schema.ToolCall, readOnlyMap map[string]bool) *stepCoordinator {
+// newStepCoordinator builds the ordering slots for one model step. known
+// (when non-nil) lists the tool names that pass through the middleware
+// wrapper; calls to any other name are handled by Eino's
+// UnknownToolsHandler, which bypasses the wrapper. Such slots are
+// released immediately unless the name is a tool alias that the unknown
+// handler executes itself (those release their slot when done), so a
+// hallucinated tool name can never block later calls in the same step.
+func newStepCoordinator(calls []schema.ToolCall, readOnlyMap map[string]bool, known map[string]bool) *stepCoordinator {
 	sc := &stepCoordinator{
 		slots: make(map[string]*stepCallSlot, len(calls)),
 	}
@@ -85,15 +96,57 @@ func newStepCoordinator(calls []schema.ToolCall, readOnlyMap map[string]bool) *s
 			}
 			lastMutIdx = i
 		}
-		sc.slots[tc.ID] = &stepCallSlot{
+		slot := &stepCallSlot{
 			index:    i,
 			name:     tc.Function.Name,
 			readOnly: ro,
 			waitFor:  waits,
 			done:     dones[i],
 		}
+		sc.slots[tc.ID] = slot
+		if known != nil && !known[tc.Function.Name] && !aliasHandledByUnknownHandler(tc.Function.Name, known) {
+			slot.finish()
+		}
 	}
 	return sc
+}
+
+// claimUnknownSlot finds the slot of an unknown-tool call by tool name
+// (the unknown handler receives no call ID). Returns nil when the call has
+// no slot.
+func (sc *stepCoordinator) claimUnknownSlot(name string) *stepCallSlot {
+	if sc == nil {
+		return nil
+	}
+	sc.claimMu.Lock()
+	defer sc.claimMu.Unlock()
+	var best *stepCallSlot
+	for _, slot := range sc.slots {
+		if slot.name != name || slot.claimed {
+			continue
+		}
+		if best == nil || slot.index < best.index {
+			best = slot
+		}
+	}
+	if best != nil {
+		best.claimed = true
+	}
+	return best
+}
+
+// waitSlot waits until slot's turn in the step ordering.
+func (sc *stepCoordinator) waitSlot(ctx context.Context, slot *stepCallSlot) {
+	if slot == nil {
+		return
+	}
+	for _, ch := range slot.waitFor {
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 func (sc *stepCoordinator) waitTurn(ctx context.Context, callID string) *stepCallSlot {

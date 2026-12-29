@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api, asArray, errMsg } from '../api';
-import type { ApprovalGrant, AuditEntry, LogEntry, Memory, Routine, Settings, UsageRow } from '../types';
+import type { ApprovalGrant, AuditEntry, LogEntry, Memory, ModelProfile, Routine, Settings, UsageRow } from '../types';
 import type { ScopedProps } from './AccountScoped';
 import {
   Badge,
@@ -10,6 +10,7 @@ import {
   Loading,
   OkBox,
   PageHead,
+  Toggle,
   confirmDelete,
   fmtNum,
   fmtPct,
@@ -128,8 +129,8 @@ export function MemoriesPage({ account }: ScopedProps) {
         : Promise.resolve([] as Memory[]),
     [accountId],
   );
-  const [filter, setFilter] = useState<'all' | 'pending' | 'approved' | 'rejected'>('all');
-  const [editing, setEditing] = useState<number | null>(null);
+  const [filter, setFilter] = useState<'all' | 'pending' | 'approved' | 'rejected' | 'superseded'>('all');
+  const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
   const [actionErr, setActionErr] = useState('');
 
@@ -173,6 +174,9 @@ export function MemoriesPage({ account }: ScopedProps) {
         <button className={`tab${filter === 'rejected' ? ' active' : ''}`} onClick={() => setFilter('rejected')}>
           已拒絕
         </button>
+        <button className={`tab${filter === 'superseded' ? ' active' : ''}`} onClick={() => setFilter('superseded')}>
+          已被取代
+        </button>
       </div>
       {loading && !data ? (
         <Loading />
@@ -204,7 +208,18 @@ export function MemoriesPage({ account }: ScopedProps) {
                         style={{ width: '100%' }}
                       />
                     ) : (
-                      m.content
+                      <>
+                        {m.pinned ? <Badge tone="info">核心</Badge> : null}{' '}
+                        {m.content}
+                        {m.replaces_id ? (
+                          <div className="muted pre-wrap">
+                            取代舊記憶：{(data ?? []).find((o) => o.id === m.replaces_id)?.content ?? m.replaces_id}
+                          </div>
+                        ) : null}
+                        {m.status === 'superseded' && m.superseded_by ? (
+                          <div className="muted">已被 {m.superseded_by} 取代</div>
+                        ) : null}
+                      </>
                     )}
                   </td>
                   <td>
@@ -240,7 +255,15 @@ export function MemoriesPage({ account }: ScopedProps) {
                           >
                             編輯
                           </button>
-                          {m.status !== 'approved' && (
+                          {m.status === 'approved' && (
+                            <button
+                              className="btn btn-sm"
+                              onClick={() => void run(() => api.post(`/api/memories/${m.id}/${m.pinned ? 'unpin' : 'pin'}`))}
+                            >
+                              {m.pinned ? '取消核心' : '設為核心'}
+                            </button>
+                          )}
+                          {m.status !== 'approved' && m.status !== 'superseded' && (
                             <button
                               className="btn btn-sm"
                               onClick={() => void run(() => api.post(`/api/memories/${m.id}/approve`))}
@@ -647,6 +670,12 @@ export function SettingsPage() {
   const [cursorKey, setCursorKey] = useState('');
   const [helperToken, setHelperToken] = useState('');
   const [saving, setSaving] = useState(false);
+  const profiles = useLoad(() => api.get<ModelProfile[]>('/api/model-profiles').then(asArray));
+  const [mem, setMem] = useState<Record<string, string>>({});
+  const [memKey, setMemKey] = useState('');
+  const [geminiKey, setGeminiKey] = useState('');
+  const [cfToken, setCfToken] = useState('');
+  const mv = (k: keyof Settings, d = '') => mem[k] ?? ((data?.[k] as string | undefined) ?? d);
   const [actionError, setActionError] = useState('');
   const [ok, setOk] = useState('');
 
@@ -669,7 +698,11 @@ export function SettingsPage() {
       walletconnect_project_id: wcProjectId ?? data.walletconnect_project_id ?? '',
       public_base_url: publicBaseUrl ?? data.public_base_url ?? '',
       helper_bot_app_short_name: helperAppShortName ?? data.helper_bot_app_short_name ?? '',
+      ...mem,
     };
+    if (memKey.trim()) body.memory_embedding_api_key = memKey.trim();
+    if (geminiKey.trim()) body.gemini_api_key = geminiKey.trim();
+    if (cfToken.trim()) body.cloudflare_api_token = cfToken.trim();
     if (tronKey.trim()) body.tron_grid_api_key = tronKey.trim();
     if (cursorKey.trim()) body.cursor_api_key = cursorKey.trim();
     if (helperToken.trim()) body.helper_bot_token = helperToken.trim();
@@ -678,6 +711,10 @@ export function SettingsPage() {
       setTronKey('');
       setCursorKey('');
       setHelperToken('');
+      setMemKey('');
+      setGeminiKey('');
+      setCfToken('');
+      setMem({});
       setOk('設定已儲存。');
       await reload();
     } catch (e) {
@@ -850,6 +887,242 @@ export function SettingsPage() {
               placeholder="填入 Reown / WalletConnect Project ID"
             />
           </Field>
+          <h3 style={{ marginTop: 24 }}>長期記憶檢索</h3>
+          <Field
+            label="記憶模式"
+            hint="legacy：每一輪注入所有已核准記憶（原本行為）。retrieval：前綴只放核心記憶（已釘選），依本輪訊息檢索出的相關記憶放在提示詞最後的尾段，不影響 prompt cache。"
+          >
+            <select
+              value={mv('memory_retrieval_mode', 'legacy')}
+              onChange={(e) => setMem({ ...mem, memory_retrieval_mode: e.target.value })}
+            >
+              <option value="legacy">legacy（原本行為）</option>
+              <option value="retrieval">retrieval（核心記憶＋相關記憶檢索）</option>
+            </select>
+          </Field>
+          <div className="form-row">
+            <Field label="Embedding 服務" hint="auto：有填 Base URL 就用它，否則沿用帳號輔助／主模型（OpenAI 相容）的網址與金鑰。off：只用關鍵字比對。">
+              <select
+                value={mv('memory_embedding_provider') || 'auto'}
+                onChange={(e) => setMem({ ...mem, memory_embedding_provider: e.target.value })}
+              >
+                <option value="auto">auto（自動沿用）</option>
+                <option value="openai">OpenAI 相容（EastX）</option>
+                <option value="ollama">Ollama</option>
+                <option value="off">off（停用 embedding）</option>
+              </select>
+            </Field>
+            <Field label="沿用模型 Profile 的網址與金鑰" hint="選填；選了就用該 Profile 的 Base URL 與 API Key，不必另外貼金鑰。">
+              <select
+                value={mv('memory_embedding_profile_id')}
+                onChange={(e) => setMem({ ...mem, memory_embedding_profile_id: e.target.value })}
+              >
+                <option value="">（不指定）</option>
+                {(profiles.data ?? []).map((p) => (
+                  <option key={String(p.id)} value={String(p.id)}>
+                    {p.name}（{p.provider} / {p.model}）
+                  </option>
+                ))}
+              </select>
+            </Field>
+          </div>
+          <div className="form-row">
+            <Field label="Embedding Base URL" hint="選填；OpenAI 相容端點填到 /v1，Ollama 例如 http://host:11434。">
+              <input
+                type="text"
+                value={mv('memory_embedding_base_url')}
+                onChange={(e) => setMem({ ...mem, memory_embedding_base_url: e.target.value })}
+              />
+            </Field>
+            <Field label="Embedding 模型" hint="OpenAI 相容預設 qwen3.7-text-embedding；Ollama 必填。">
+              <input
+                type="text"
+                value={mv('memory_embedding_model')}
+                onChange={(e) => setMem({ ...mem, memory_embedding_model: e.target.value })}
+                placeholder="qwen3.7-text-embedding"
+              />
+            </Field>
+          </div>
+          <Field
+            label={`Embedding API Key ${data.memory_embedding_api_key_set ? '（已設定）' : '（未設定，沿用 Profile 金鑰）'}`}
+            hint="只寫不回顯；留空表示不變更。輸入 - 可清除。"
+          >
+            <input type="password" value={memKey} onChange={(e) => setMemKey(e.target.value)} autoComplete="off" />
+          </Field>
+          {data.memory_embedding_resolved ? (
+            <p className="muted">
+              目前解析結果：{data.memory_embedding_resolved.source === 'off'
+                ? '未啟用 embedding（只用關鍵字比對）'
+                : `${data.memory_embedding_resolved.provider} / ${data.memory_embedding_resolved.model} @ ${data.memory_embedding_resolved.base_url}（來源 ${data.memory_embedding_resolved.source}，金鑰${data.memory_embedding_resolved.has_key ? '已有' : '無'}）`}
+            </p>
+          ) : null}
+          <div className="form-row">
+            <Field label="每輪檢索記憶數 Top-K" hint="預設 6。">
+              <input
+                type="number"
+                value={mv('memory_retrieval_top_k')}
+                onChange={(e) => setMem({ ...mem, memory_retrieval_top_k: e.target.value })}
+                placeholder="6"
+              />
+            </Field>
+            <Field label="核心記憶上限（條數）" hint="預設 20。">
+              <input
+                type="number"
+                value={mv('memory_core_max_items')}
+                onChange={(e) => setMem({ ...mem, memory_core_max_items: e.target.value })}
+                placeholder="20"
+              />
+            </Field>
+            <Field label="核心記憶上限（字數）" hint="預設 1500 字。">
+              <input
+                type="number"
+                value={mv('memory_core_max_runes')}
+                onChange={(e) => setMem({ ...mem, memory_core_max_runes: e.target.value })}
+                placeholder="1500"
+              />
+            </Field>
+          </div>
+          <Field label="學習判斷模型" hint="自動學習提案（含取代判斷）使用的模型；不指定時用輔助模型。">
+            <select
+              value={mv('memory_learning_profile_id')}
+              onChange={(e) => setMem({ ...mem, memory_learning_profile_id: e.target.value })}
+            >
+              <option value="">（輔助模型）</option>
+              {(profiles.data ?? []).map((p) => (
+                <option key={String(p.id)} value={String(p.id)}>
+                  {p.name}（{p.provider} / {p.model}）
+                </option>
+              ))}
+            </select>
+          </Field>
+          <h3 style={{ marginTop: 24 }}>決策模型（Gemini Decision 2 / Clef-2）</h3>
+          <Field
+            label="決策引擎供應商"
+            hint="用於快速機率判斷（選工具、群組選擇性回覆、記憶精排）。發生 429／逾時／錯誤時會自動熔斷 60 秒並無縫退回原本的輔助模型或關鍵字路徑。"
+          >
+            <select
+              value={mv('decision_provider', 'off')}
+              onChange={(e) => setMem({ ...mem, decision_provider: e.target.value })}
+            >
+              <option value="off">關閉（沿用現有模型）</option>
+              <option value="gemini">Gemini Decision 2（Google Decisions API）</option>
+              <option value="cloudflare">Cloudflare Clef-2（Workers AI）</option>
+            </select>
+          </Field>
+          <div className="form-row">
+            <Field
+              label={`Gemini API Key ${data.gemini_api_key_set ? '（已設定）' : '（未設定）'}`}
+              hint="只寫不回顯；留空不變更，輸入 - 可清除。"
+            >
+              <input
+                type="password"
+                value={geminiKey}
+                onChange={(e) => setGeminiKey(e.target.value)}
+                placeholder={data.gemini_api_key_set ? '••••••••（留空不變更）' : '填入 Google AI Studio API Key'}
+                autoComplete="off"
+              />
+            </Field>
+            <Field label="Gemini 決策模型" hint="預設 gemini-decision-2。">
+              <input
+                type="text"
+                value={mv('gemini_decision_model')}
+                onChange={(e) => setMem({ ...mem, gemini_decision_model: e.target.value })}
+                placeholder="gemini-decision-2"
+              />
+            </Field>
+          </div>
+          <div className="form-row">
+            <Field label="Cloudflare Account ID" hint="Workers AI 帳號 ID（使用 Clef-2 時必填）。">
+              <input
+                type="text"
+                value={mv('cloudflare_account_id')}
+                onChange={(e) => setMem({ ...mem, cloudflare_account_id: e.target.value })}
+                placeholder="32 碼 Cloudflare Account ID"
+              />
+            </Field>
+            <Field
+              label={`Cloudflare API Token ${data.cloudflare_api_token_set ? '（已設定）' : '（未設定）'}`}
+              hint="需具 Workers AI Read/Edit 權限；只寫不回顯，留空不變更，輸入 - 可清除。"
+            >
+              <input
+                type="password"
+                value={cfToken}
+                onChange={(e) => setCfToken(e.target.value)}
+                placeholder={data.cloudflare_api_token_set ? '••••••••（留空不變更）' : '填入 Cloudflare API Token'}
+                autoComplete="off"
+              />
+            </Field>
+          </div>
+          <Field label="Cloudflare Clef 模型" hint="預設 @cf/cloudflare/clef-2（也可填 @cf/cloudflare/clef-flash）。">
+            <input
+              type="text"
+              value={mv('clef_model')}
+              onChange={(e) => setMem({ ...mem, clef_model: e.target.value })}
+              placeholder="@cf/cloudflare/clef-2"
+            />
+          </Field>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 16, marginBottom: 14 }}>
+            <Toggle
+              checked={mv('decision_tool_selection', 'false') === 'true'}
+              onChange={(v) => setMem({ ...mem, decision_tool_selection: v ? 'true' : 'false' })}
+              label="選工具使用決策模型"
+            />
+            <Toggle
+              checked={mv('decision_selective_reply', 'false') === 'true'}
+              onChange={(v) => setMem({ ...mem, decision_selective_reply: v ? 'true' : 'false' })}
+              label="群組選擇性回覆使用決策模型"
+            />
+            <Toggle
+              checked={mv('decision_memory_rerank', 'false') === 'true'}
+              onChange={(v) => setMem({ ...mem, decision_memory_rerank: v ? 'true' : 'false' })}
+              label="記憶檢索精排使用決策模型"
+            />
+          </div>
+          <div className="form-row">
+            <Field label="選工具門檻 (0-1)" hint="預設 0.5。">
+              <input
+                type="number"
+                step="0.05"
+                min="0.05"
+                max="1"
+                value={mv('decision_tool_threshold')}
+                onChange={(e) => setMem({ ...mem, decision_tool_threshold: e.target.value })}
+                placeholder="0.5"
+              />
+            </Field>
+            <Field label="群組回覆門檻 (0-1)" hint="預設 0.7（同時須非指定特定人）。">
+              <input
+                type="number"
+                step="0.05"
+                min="0.05"
+                max="1"
+                value={mv('decision_reply_threshold')}
+                onChange={(e) => setMem({ ...mem, decision_reply_threshold: e.target.value })}
+                placeholder="0.7"
+              />
+            </Field>
+            <Field label="記憶精排門檻 (0-1)" hint="預設 0.5。">
+              <input
+                type="number"
+                step="0.05"
+                min="0.05"
+                max="1"
+                value={mv('decision_memory_threshold')}
+                onChange={(e) => setMem({ ...mem, decision_memory_threshold: e.target.value })}
+                placeholder="0.5"
+              />
+            </Field>
+            <Field label="記憶粗篩候選數" hint="預設 20。">
+              <input
+                type="number"
+                min="1"
+                max="500"
+                value={mv('decision_memory_candidates')}
+                onChange={(e) => setMem({ ...mem, decision_memory_candidates: e.target.value })}
+                placeholder="20"
+              />
+            </Field>
+          </div>
           <button className="btn btn-primary" disabled={saving} onClick={() => void save()}>
             {saving ? '儲存中…' : '儲存設定'}
           </button>

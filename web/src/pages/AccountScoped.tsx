@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, asArray, errMsg } from '../api';
-import type { Account, ChatPolicy, Dialog, McpServer, Skill, ToolPermission } from '../types';
+import type { Account, ChatPolicy, Dialog, McpServer, Settings, Skill, ToolPermission } from '../types';
+import { initialSampling, SamplingFields, samplingPayload, SamplingSummary } from './ChatSampling';
 import {
   Badge,
   Empty,
@@ -346,10 +347,19 @@ export function ChatsPage({ account }: ScopedProps) {
   const policies = useLoad(
     () =>
       accountId
-        ? api.get<ChatPolicy[]>(`/api/chat-policies?account_id=${accountId}`).then(asArray)
+        ? api.get<ChatPolicy[]>(`/api/chat-policies?account_id=${accountId}`).then(asArray).then((list) =>
+          list.map((p) => ({
+            ...p,
+            // SQLite returns these flags as 0/1; the API only accepts booleans.
+            accepted: Boolean(p.accepted),
+            full_access: Boolean(p.full_access),
+            selective: Boolean(p.selective),
+          })),
+        )
         : Promise.resolve([] as ChatPolicy[]),
     [accountId],
   );
+  const chatDefaults = useLoad(() => api.get<Settings>('/api/settings'));
   const [editing, setEditing] = useState<ChatPolicy | null>(null);
   const [creating, setCreating] = useState(false);
   const [showDialogs, setShowDialogs] = useState(false);
@@ -380,7 +390,20 @@ export function ChatsPage({ account }: ScopedProps) {
   const quickToggle = async (p: ChatPolicy, patch: Partial<ChatPolicy>) => {
     setActionError('');
     try {
-      await api.put(`/api/chat-policies/${p.id}`, { ...p, ...patch });
+      await api.put(`/api/chat-policies/${p.id}`, {
+        account_id: p.account_id,
+        chat_id: p.chat_id,
+        chat_type: p.chat_type,
+        title: p.title,
+        accepted: p.accepted,
+        full_access: p.full_access,
+        selective: p.selective,
+        rules: p.rules,
+        ...(p.selective_conditions !== undefined && p.selective_conditions !== null
+          ? { selective_conditions: p.selective_conditions }
+          : {}),
+        ...patch,
+      });
       await policies.reload();
     } catch (e) {
       setActionError(errMsg(e));
@@ -410,7 +433,7 @@ export function ChatsPage({ account }: ScopedProps) {
       ) : !policies.data || policies.data.length === 0 ? (
         <Empty text="尚無聊天政策。從對話清單一鍵加入，或手動填入 chat_id。" />
       ) : (
-        <div className="table-wrap">
+        <div className="table-wrap chat-table-wrap">
           <table>
             <thead>
               <tr>
@@ -419,8 +442,9 @@ export function ChatsPage({ account }: ScopedProps) {
                 <th>Accepted</th>
                 <th>Full Access</th>
                 <th>選擇性回覆</th>
-                <th>規則</th>
+                <th>回覆策略</th>
                 <th>選擇性回覆條件</th>
+                <th>採樣與上下文</th>
                 <th>操作</th>
               </tr>
             </thead>
@@ -430,6 +454,9 @@ export function ChatsPage({ account }: ScopedProps) {
                   <td>
                     <strong>{p.title || '（無標題）'}</strong>
                     <div className="mono muted">{p.chat_id}</div>
+                    <button className="btn btn-sm btn-primary chat-settings-mobile" onClick={() => setEditing(p)}>
+                      設定
+                    </button>
                   </td>
                   <td>{p.chat_type || '—'}</td>
                   <td>
@@ -444,9 +471,12 @@ export function ChatsPage({ account }: ScopedProps) {
                   <td className="truncate">{p.rules || '—'}</td>
                   <td className="truncate">{p.selective_conditions || '—'}</td>
                   <td>
+                    <SamplingSummary policy={p} settings={chatDefaults.data} />
+                  </td>
+                  <td>
                     <div className="row-actions">
-                      <button className="btn btn-sm" onClick={() => setEditing(p)}>
-                        編輯
+                      <button className="btn btn-sm btn-primary chat-settings-desktop" onClick={() => setEditing(p)}>
+                        設定
                       </button>
                       <button className="btn btn-sm btn-danger" onClick={() => void remove(p)}>
                         刪除
@@ -475,6 +505,8 @@ export function ChatsPage({ account }: ScopedProps) {
         <ChatPolicyForm
           policy={editing}
           accountId={account.id}
+          settings={chatDefaults.data}
+          settingsError={chatDefaults.error}
           onClose={() => {
             setCreating(false);
             setEditing(null);
@@ -482,7 +514,7 @@ export function ChatsPage({ account }: ScopedProps) {
           onSaved={async () => {
             setCreating(false);
             setEditing(null);
-            setOk('聊天政策已儲存。');
+            setOk('聊天室設定已儲存。');
             await policies.reload();
           }}
         />
@@ -605,11 +637,15 @@ function DialogsPicker({
 function ChatPolicyForm({
   policy,
   accountId,
+  settings,
+  settingsError,
   onClose,
   onSaved,
 }: {
   policy: ChatPolicy | null;
   accountId: number;
+  settings: Settings | null;
+  settingsError?: string;
   onClose: () => void;
   onSaved: () => Promise<void>;
 }) {
@@ -621,6 +657,7 @@ function ChatPolicyForm({
   const [selective, setSelective] = useState(policy?.selective ?? true);
   const [rules, setRules] = useState(policy?.rules ?? '');
   const [selectiveConditions, setSelectiveConditions] = useState(policy?.selective_conditions ?? '');
+  const [sampling, setSampling] = useState(() => initialSampling(policy));
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
 
@@ -628,6 +665,19 @@ function ChatPolicyForm({
     if (!chatId.trim() || Number.isNaN(Number(chatId))) {
       setError('請輸入有效的 chat_id（數字）。');
       return;
+    }
+    const checked = samplingPayload(sampling);
+    if (!checked.values) {
+      setError(checked.error);
+      return;
+    }
+    const samplingValues: Partial<typeof checked.values> = { ...checked.values };
+    if (policy) {
+      const original = samplingPayload(initialSampling(policy)).values;
+      for (const key of Object.keys(checked.values) as (keyof typeof checked.values)[]) {
+        // Preserve current stored values for fields the user did not edit.
+        if (original && original[key] === checked.values[key]) delete samplingValues[key];
+      }
     }
     setSaving(true);
     setError('');
@@ -641,6 +691,7 @@ function ChatPolicyForm({
       selective,
       rules,
       selective_conditions: selectiveConditions,
+      ...samplingValues,
     };
     try {
       if (policy) await api.put(`/api/chat-policies/${policy.id}`, body);
@@ -654,7 +705,7 @@ function ChatPolicyForm({
   };
 
   return (
-    <Modal title={policy ? `編輯聊天政策：${policy.title || policy.chat_id}` : '手動新增聊天政策'} onClose={onClose}>
+    <Modal title={policy ? `聊天室設定：${policy.title || policy.chat_id}` : '手動新增聊天政策'} onClose={onClose} wide>
       <ErrorBox message={error} />
       <div className="form-row">
         <Field label="chat_id">
@@ -672,8 +723,15 @@ function ChatPolicyForm({
       <Field label="標題（顯示用）">
         <input type="text" value={title} onChange={(e) => setTitle(e.target.value)} />
       </Field>
-      <Field label="此聊天專屬規則" hint="例如：只回答訂單問題、不要主動發言…">
-        <textarea value={rules} onChange={(e) => setRules(e.target.value)} />
+      <Field
+        label="回覆策略（此聊天室）"
+        hint="只套用到這個聊天室。例如：只回答訂單問題、不要主動發言…。留空表示使用「聊天室管理 → 預設值」中的通用回覆策略。"
+      >
+        <textarea
+          value={rules}
+          onChange={(e) => setRules(e.target.value)}
+          placeholder={settings?.chat_default_reply_strategy || '例如：只回答與這個聊天室有關的問題'}
+        />
       </Field>
       <Field
         label="選擇性回覆條件（沒有 @ 也沒有回覆助理時）"
@@ -685,6 +743,14 @@ function ChatPolicyForm({
           placeholder={'例如：\n有人詢問 COGC 系統的狀況或進度\n有人請「助理」幫忙'}
         />
       </Field>
+      <SamplingFields
+        policy={policy}
+        draft={sampling}
+        setDraft={setSampling}
+        selective={Boolean(selective)}
+        settings={settings}
+        settingsError={settingsError}
+      />
       <div className="check-row">
         <Toggle checked={accepted} onChange={setAccepted} label="Accepted（可指揮 Agent）" />
         <Toggle checked={fullAccess} onChange={setFullAccess} label="Full Access（完整本機）" />

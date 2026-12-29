@@ -36,6 +36,7 @@ func (a *account) SendText(ctx context.Context, chatID int64, text string, reply
 	if err := a.ready(); err != nil {
 		return 0, err
 	}
+	text = core.SanitizeOutgoingText(text)
 	if strings.TrimSpace(text) == "" {
 		return 0, errors.New("telegram: text is empty")
 	}
@@ -69,6 +70,7 @@ func (a *account) EditText(ctx context.Context, chatID int64, msgID int, text st
 	if err := a.ready(); err != nil {
 		return err
 	}
+	text = core.SanitizeOutgoingText(text)
 	if strings.TrimSpace(text) == "" {
 		return errors.New("telegram: text is empty")
 	}
@@ -329,7 +331,7 @@ func (a *account) History(ctx context.Context, chatID int64, limit int) ([]core.
 	if err != nil {
 		return nil, err
 	}
-	return messagesClassToHistory(res, a.peers), nil
+	return a.enrichHistoryCache(messagesClassToHistory(res, a.peers)), nil
 }
 
 // Search searches text messages inside one chat, newest first.
@@ -352,7 +354,7 @@ func (a *account) Search(ctx context.Context, chatID int64, query string, limit 
 	if err != nil {
 		return nil, err
 	}
-	return messagesClassToHistory(res, a.peers), nil
+	return a.enrichHistoryCache(messagesClassToHistory(res, a.peers)), nil
 }
 
 // GlobalSearch searches text messages across all chats, newest first.
@@ -371,7 +373,7 @@ func (a *account) GlobalSearch(ctx context.Context, query string, limit int) ([]
 	if err != nil {
 		return nil, err
 	}
-	return messagesClassToHistory(res, a.peers), nil
+	return a.enrichHistoryCache(messagesClassToHistory(res, a.peers)), nil
 }
 
 // parseJoinLink classifies a join target: invite hash, public username, or
@@ -612,4 +614,41 @@ func (a *account) learnFromUpdates(u tg.UpdatesClass) {
 	case *tg.UpdatesCombined:
 		a.peers.learnUsersChats(u.Users, u.Chats)
 	}
+}
+
+func (a *account) enrichHistoryCache(hs []core.HistoryMessage) []core.HistoryMessage {
+	if len(hs) == 0 || a.mgr == nil || strings.TrimSpace(a.mgr.DataDir) == "" {
+		return hs
+	}
+	hasMedia := false
+	for _, h := range hs {
+		if h.Media != nil {
+			hasMedia = true
+			break
+		}
+	}
+	if !hasMedia {
+		return hs
+	}
+	cached := findCachedMediaMap(filepath.Join(a.mgr.DataDir, "media", a.cfg.AccountID))
+	if len(cached) == 0 {
+		return hs
+	}
+	for i := range hs {
+		if hs[i].Media == nil || hs[i].ChatID == 0 || hs[i].MsgID == 0 {
+			continue
+		}
+		key := fmt.Sprintf("%d_%d", hs[i].ChatID, hs[i].MsgID)
+		if p, ok := cached[key]; ok {
+			oldTag := core.FormatAttachmentTag(hs[i].ChatID, hs[i].MsgID, hs[i].Media)
+			hs[i].Media.LocalPath = p
+			newTag := core.FormatAttachmentTag(hs[i].ChatID, hs[i].MsgID, hs[i].Media)
+			if oldTag != "" && strings.Contains(hs[i].Text, oldTag) {
+				hs[i].Text = strings.Replace(hs[i].Text, oldTag, newTag, 1)
+			} else {
+				hs[i].Text = core.AppendAttachmentTag(hs[i].Text, newTag)
+			}
+		}
+	}
+	return hs
 }

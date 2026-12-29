@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"tgagent/internal/secrets"
+	"tgagent/internal/decision"
 	"tgagent/internal/store"
 	"tgagent/internal/tools"
 	"tgagent/internal/wallet"
@@ -58,6 +60,9 @@ type accountIn struct {
 	OperatorUserID   int64      `json:"operator_user_id"`
 	ModelProfileID   flexString `json:"model_profile_id"`
 	UtilityProfileID flexString `json:"utility_profile_id"`
+	// Tool selector profiles (nil = field omitted: keep stored value).
+	ToolSelectorProfileID         *flexString `json:"tool_selector_profile_id"`
+	ToolSelectorFallbackProfileID *flexString `json:"tool_selector_fallback_profile_id"`
 	Enabled          *bool      `json:"enabled"`
 	// AutoBio: ensure the "AI 助理" bio marker on connect (default off;
 	// when off, a previously added marker is removed on connect).
@@ -69,6 +74,8 @@ type accountIn struct {
 func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) {
 	rows, err := queryMaps(s.Store.DB(), `SELECT id,name,phone,tg_user_id,api_id,status,persona,
 		operator_user_id,model_profile_id,utility_profile_id,enabled,
+		COALESCE(tool_selector_profile_id,'') AS tool_selector_profile_id,
+		COALESCE(tool_selector_fallback_profile_id,'') AS tool_selector_fallback_profile_id,
 		COALESCE(auto_bio,0) AS auto_bio,COALESCE(daily_token_budget,0) AS daily_token_budget,
 		(session_enc!='') AS has_session,created_at FROM accounts ORDER BY created_at`)
 	if err != nil {
@@ -97,13 +104,19 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) {
 	id := secrets.NewID()
 	now := store.Now()
 	_, err := s.Store.DB().Exec(`INSERT INTO accounts(id,name,phone,persona,operator_user_id,
-		model_profile_id,utility_profile_id,enabled,auto_bio,daily_token_budget,created_at,updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+		model_profile_id,utility_profile_id,enabled,auto_bio,daily_token_budget,
+		tool_selector_profile_id,tool_selector_fallback_profile_id,created_at,updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		id, in.Name, in.Phone, in.Persona, in.OperatorUserID, string(in.ModelProfileID), string(in.UtilityProfileID),
-		boolInt(in.Enabled, 1), boolInt(in.AutoBio, 0), int64Or(in.DailyTokenBudget, 0), now, now)
+		boolInt(in.Enabled, 1), boolInt(in.AutoBio, 0), int64Or(in.DailyTokenBudget, 0),
+		flexStr(in.ToolSelectorProfileID), flexStr(in.ToolSelectorFallbackProfileID), now, now)
 	if err != nil {
 		writeErr(w, err)
 		return
+	}
+	s.ensureLettaStores()
+	if s.LettaBlocks != nil {
+		_, _ = s.LettaBlocks.EnsurePersonaBlock(id, in.Persona)
 	}
 	writeJSON(w, 200, map[string]any{"id": id})
 }
@@ -123,15 +136,23 @@ func (s *Server) updateAccount(w http.ResponseWriter, r *http.Request) {
 		model_profile_id=?,utility_profile_id=?,enabled=?,
 		auto_bio=CASE WHEN ? IS NULL THEN auto_bio ELSE ? END,
 		daily_token_budget=CASE WHEN ? IS NULL THEN daily_token_budget ELSE ? END,
+		tool_selector_profile_id=CASE WHEN ? IS NULL THEN tool_selector_profile_id ELSE ? END,
+		tool_selector_fallback_profile_id=CASE WHEN ? IS NULL THEN tool_selector_fallback_profile_id ELSE ? END,
 		updated_at=? WHERE id=?`,
 		in.Name, in.Phone, in.Persona, in.OperatorUserID, string(in.ModelProfileID), string(in.UtilityProfileID),
 		boolInt(in.Enabled, 1),
 		boolPtrInt(in.AutoBio), boolPtrInt(in.AutoBio),
 		in.DailyTokenBudget, in.DailyTokenBudget,
+		flexPtrStr(in.ToolSelectorProfileID), flexPtrStr(in.ToolSelectorProfileID),
+		flexPtrStr(in.ToolSelectorFallbackProfileID), flexPtrStr(in.ToolSelectorFallbackProfileID),
 		store.Now(), r.PathValue("id"))
 	if err != nil {
 		writeErr(w, err)
 		return
+	}
+	s.ensureLettaStores()
+	if s.LettaBlocks != nil {
+		_ = s.LettaBlocks.SyncPersonaFromAccount(r.PathValue("id"), in.Persona, "admin")
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
@@ -358,11 +379,13 @@ type profileIn struct {
 	APIKey      string  `json:"api_key"`
 	Temperature float64 `json:"temperature"`
 	MaxTokens   int     `json:"max_tokens"`
+	// Thinking: nil = omitted (create: default on; update: unchanged).
+	Thinking *bool `json:"thinking"`
 }
 
 func (s *Server) listProfiles(w http.ResponseWriter, r *http.Request) {
 	rows, err := queryMaps(s.Store.DB(), `SELECT id,name,provider,base_url,model,
-		(api_key_enc!='') AS has_key,temperature,max_tokens,created_at FROM model_profiles ORDER BY created_at`)
+		(api_key_enc!='') AS has_key,temperature,max_tokens,COALESCE(thinking,1) AS thinking,created_at FROM model_profiles ORDER BY created_at`)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -377,8 +400,8 @@ func (s *Server) createProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	enc, _ := s.Secrets.EncryptString(in.APIKey)
 	id := secrets.NewID()
-	_, err := s.Store.DB().Exec(`INSERT INTO model_profiles(id,name,provider,base_url,model,api_key_enc,temperature,max_tokens,created_at)
-		VALUES(?,?,?,?,?,?,?,?,?)`, id, in.Name, in.Provider, in.BaseURL, in.Model, enc, in.Temperature, in.MaxTokens, store.Now())
+	_, err := s.Store.DB().Exec(`INSERT INTO model_profiles(id,name,provider,base_url,model,api_key_enc,temperature,max_tokens,thinking,created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?)`, id, in.Name, in.Provider, in.BaseURL, in.Model, enc, in.Temperature, in.MaxTokens, boolInt(in.Thinking, 1), store.Now())
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -394,15 +417,19 @@ func (s *Server) updateProfile(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if in.APIKey != "" {
 		enc, _ := s.Secrets.EncryptString(in.APIKey)
-		_, err := s.Store.DB().Exec(`UPDATE model_profiles SET name=?,provider=?,base_url=?,model=?,api_key_enc=?,temperature=?,max_tokens=? WHERE id=?`,
-			in.Name, in.Provider, in.BaseURL, in.Model, enc, in.Temperature, in.MaxTokens, id)
+		_, err := s.Store.DB().Exec(`UPDATE model_profiles SET name=?,provider=?,base_url=?,model=?,api_key_enc=?,temperature=?,max_tokens=?,
+				thinking=CASE WHEN ? IS NULL THEN thinking ELSE ? END WHERE id=?`,
+			in.Name, in.Provider, in.BaseURL, in.Model, enc, in.Temperature, in.MaxTokens,
+				boolPtrInt(in.Thinking), boolPtrInt(in.Thinking), id)
 		if err != nil {
 			writeErr(w, err)
 			return
 		}
 	} else {
-		_, err := s.Store.DB().Exec(`UPDATE model_profiles SET name=?,provider=?,base_url=?,model=?,temperature=?,max_tokens=? WHERE id=?`,
-			in.Name, in.Provider, in.BaseURL, in.Model, in.Temperature, in.MaxTokens, id)
+		_, err := s.Store.DB().Exec(`UPDATE model_profiles SET name=?,provider=?,base_url=?,model=?,temperature=?,max_tokens=?,
+				thinking=CASE WHEN ? IS NULL THEN thinking ELSE ? END WHERE id=?`,
+			in.Name, in.Provider, in.BaseURL, in.Model, in.Temperature, in.MaxTokens,
+				boolPtrInt(in.Thinking), boolPtrInt(in.Thinking), id)
 		if err != nil {
 			writeErr(w, err)
 			return
@@ -452,6 +479,23 @@ type skillIn struct {
 }
 
 // flexString accepts JSON string or number.
+// flexStr returns the string value of an optional flexString ("" if nil).
+func flexStr(f *flexString) string {
+	if f == nil {
+		return ""
+	}
+	return string(*f)
+}
+
+// flexPtrStr returns nil when the field was omitted, else its string value,
+// so omitted fields keep their stored value on update.
+func flexPtrStr(f *flexString) any {
+	if f == nil {
+		return nil
+	}
+	return string(*f)
+}
+
 type flexString string
 
 func (f *flexString) UnmarshalJSON(b []byte) error {
@@ -562,16 +606,51 @@ type policyIn struct {
 	// SelectiveConditions: natural-language conditions for replying in a
 	// selective group to messages that neither @mention nor reply to the
 	// assistant. Pointer so older clients that omit it keep the stored value.
-	SelectiveConditions *string `json:"selective_conditions"`
+	SelectiveConditions   *string `json:"selective_conditions"`
+	SamplingMode          *string `json:"sampling_mode"`
+	SamplingIntervalMin   *int    `json:"sampling_interval_min"`
+	DebounceSec           *int    `json:"debounce_sec"`
+	LookbackCount         *int    `json:"lookback_count"`
+	MaxConcurrentSessions *int    `json:"max_concurrent_sessions"`
+}
+
+func validatePolicySampling(in *policyIn) string {
+	if in.SamplingMode != nil {
+		m := strings.ToLower(strings.TrimSpace(*in.SamplingMode))
+		switch m {
+		case "", "realtime", "interval", "mention_only":
+			*in.SamplingMode = m
+		default:
+			return "sampling_mode must be '', realtime, interval, or mention_only"
+		}
+	}
+	if in.SamplingIntervalMin != nil && (*in.SamplingIntervalMin < 0 || *in.SamplingIntervalMin > 1440) {
+		return "sampling_interval_min must be between 0 and 1440"
+	}
+	if in.DebounceSec != nil && (*in.DebounceSec < 0 || *in.DebounceSec > 60) {
+		return "debounce_sec must be between 0 and 60"
+	}
+	if in.LookbackCount != nil && (*in.LookbackCount < 0 || *in.LookbackCount > 200) {
+		return "lookback_count must be between 0 and 200"
+	}
+	if in.MaxConcurrentSessions != nil && (*in.MaxConcurrentSessions < 0 || *in.MaxConcurrentSessions > 10) {
+		return "max_concurrent_sessions must be between 0 and 10"
+	}
+	return ""
 }
 
 func (s *Server) listPolicies(w http.ResponseWriter, r *http.Request) {
 	s.listByAccount(w, r, "chat_policies",
-		"id,account_id,chat_id,chat_type,title,accepted,full_access,selective,rules,selective_conditions,created_at")
+		"id,account_id,chat_id,chat_type,title,accepted,full_access,selective,rules,selective_conditions,"+
+			"sampling_mode,sampling_interval_min,debounce_sec,lookback_count,max_concurrent_sessions,last_processed_msg_id,created_at")
 }
 func (s *Server) createPolicy(w http.ResponseWriter, r *http.Request) {
 	var in policyIn
 	if !readJSON(w, r, &in) {
+		return
+	}
+	if msg := validatePolicySampling(&in); msg != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": msg})
 		return
 	}
 	id := secrets.NewID()
@@ -579,16 +658,50 @@ func (s *Server) createPolicy(w http.ResponseWriter, r *http.Request) {
 	if in.SelectiveConditions != nil {
 		conds = *in.SelectiveConditions
 	}
-	q := `INSERT INTO chat_policies(id,account_id,chat_id,chat_type,title,accepted,full_access,selective,rules,selective_conditions,created_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(account_id,chat_id) DO UPDATE SET
+	sm := ""
+	if in.SamplingMode != nil {
+		sm = *in.SamplingMode
+	}
+	intMin, debSec, lbCnt, maxSess := 0, 0, 0, 0
+	if in.SamplingIntervalMin != nil {
+		intMin = *in.SamplingIntervalMin
+	}
+	if in.DebounceSec != nil {
+		debSec = *in.DebounceSec
+	}
+	if in.LookbackCount != nil {
+		lbCnt = *in.LookbackCount
+	}
+	if in.MaxConcurrentSessions != nil {
+		maxSess = *in.MaxConcurrentSessions
+	}
+	q := `INSERT INTO chat_policies(id,account_id,chat_id,chat_type,title,accepted,full_access,selective,rules,selective_conditions,
+		sampling_mode,sampling_interval_min,debounce_sec,lookback_count,max_concurrent_sessions,created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(account_id,chat_id) DO UPDATE SET
 		chat_type=excluded.chat_type,title=excluded.title,accepted=excluded.accepted,
 		full_access=excluded.full_access,selective=excluded.selective,rules=excluded.rules`
 	if in.SelectiveConditions != nil {
 		q += `,selective_conditions=excluded.selective_conditions`
 	}
+	if in.SamplingMode != nil {
+		q += `,sampling_mode=excluded.sampling_mode`
+	}
+	if in.SamplingIntervalMin != nil {
+		q += `,sampling_interval_min=excluded.sampling_interval_min`
+	}
+	if in.DebounceSec != nil {
+		q += `,debounce_sec=excluded.debounce_sec`
+	}
+	if in.LookbackCount != nil {
+		q += `,lookback_count=excluded.lookback_count`
+	}
+	if in.MaxConcurrentSessions != nil {
+		q += `,max_concurrent_sessions=excluded.max_concurrent_sessions`
+	}
 	_, err := s.Store.DB().Exec(q,
 		id, in.AccountID, in.ChatID, in.ChatType, in.Title, boolInt(in.Accepted, 1),
-		boolInt(in.FullAccess, 0), boolInt(in.Selective, 1), in.Rules, conds, store.Now())
+		boolInt(in.FullAccess, 0), boolInt(in.Selective, 1), in.Rules, conds,
+		sm, intMin, debSec, lbCnt, maxSess, store.Now())
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -600,16 +713,38 @@ func (s *Server) updatePolicy(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
-	var err error
-	if in.SelectiveConditions != nil {
-		_, err = s.Store.DB().Exec(`UPDATE chat_policies SET chat_type=?,title=?,accepted=?,full_access=?,selective=?,rules=?,selective_conditions=? WHERE id=?`,
-			in.ChatType, in.Title, boolInt(in.Accepted, 1), boolInt(in.FullAccess, 0),
-			boolInt(in.Selective, 1), in.Rules, *in.SelectiveConditions, r.PathValue("id"))
-	} else {
-		_, err = s.Store.DB().Exec(`UPDATE chat_policies SET chat_type=?,title=?,accepted=?,full_access=?,selective=?,rules=? WHERE id=?`,
-			in.ChatType, in.Title, boolInt(in.Accepted, 1), boolInt(in.FullAccess, 0),
-			boolInt(in.Selective, 1), in.Rules, r.PathValue("id"))
+	if msg := validatePolicySampling(&in); msg != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": msg})
+		return
 	}
+	sets := []string{"chat_type=?", "title=?", "accepted=?", "full_access=?", "selective=?", "rules=?"}
+	args := []any{in.ChatType, in.Title, boolInt(in.Accepted, 1), boolInt(in.FullAccess, 0), boolInt(in.Selective, 1), in.Rules}
+	if in.SelectiveConditions != nil {
+		sets = append(sets, "selective_conditions=?")
+		args = append(args, *in.SelectiveConditions)
+	}
+	if in.SamplingMode != nil {
+		sets = append(sets, "sampling_mode=?")
+		args = append(args, *in.SamplingMode)
+	}
+	if in.SamplingIntervalMin != nil {
+		sets = append(sets, "sampling_interval_min=?")
+		args = append(args, *in.SamplingIntervalMin)
+	}
+	if in.DebounceSec != nil {
+		sets = append(sets, "debounce_sec=?")
+		args = append(args, *in.DebounceSec)
+	}
+	if in.LookbackCount != nil {
+		sets = append(sets, "lookback_count=?")
+		args = append(args, *in.LookbackCount)
+	}
+	if in.MaxConcurrentSessions != nil {
+		sets = append(sets, "max_concurrent_sessions=?")
+		args = append(args, *in.MaxConcurrentSessions)
+	}
+	args = append(args, r.PathValue("id"))
+	_, err := s.Store.DB().Exec("UPDATE chat_policies SET "+strings.Join(sets, ",")+" WHERE id=?", args...)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -894,7 +1029,7 @@ func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, rows)
 }
 func (s *Server) listMemories(w http.ResponseWriter, r *http.Request) {
-	ms, err := s.Memory.List(r.URL.Query().Get("account_id"))
+	ms, err := s.Memory.ListFull(r.URL.Query().Get("account_id"))
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -1001,8 +1136,58 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 		"helper_bot_username":         s.helperBotUsername(),
 		"public_base_url":             s.Store.GetSetting("public_base_url"),
 		"helper_bot_app_short_name":   s.Store.GetSetting("helper_bot_app_short_name"),
+		"helper_bot_browser_app_short_name": s.Store.GetSetting("helper_bot_browser_app_short_name"),
 		"helper_bot_main_app_enabled": s.Store.GetSetting("helper_bot_main_app_enabled"),
+
+		"memory_retrieval_mode":         memoryModeOrLegacy(s.Store.GetSetting("memory_retrieval_mode")),
+		"memory_embedding_provider":     s.Store.GetSetting("memory_embedding_provider"),
+		"memory_embedding_profile_id":   s.Store.GetSetting("memory_embedding_profile_id"),
+		"memory_embedding_base_url":     s.Store.GetSetting("memory_embedding_base_url"),
+		"memory_embedding_model":        s.Store.GetSetting("memory_embedding_model"),
+		"memory_embedding_api_key_set":  s.Store.GetSetting("memory_embedding_api_key_enc") != "",
+		"memory_retrieval_top_k":        s.Store.GetSetting("memory_retrieval_top_k"),
+		"memory_core_max_items":         s.Store.GetSetting("memory_core_max_items"),
+		"memory_core_max_runes":         s.Store.GetSetting("memory_core_max_runes"),
+		"memory_learning_profile_id":    s.Store.GetSetting("memory_learning_profile_id"),
+		"memory_embedding_resolved":     s.Memory.EmbeddingStatus(),
+
+		"decision_provider":          decision.NormalizeProvider(s.Store.GetSetting("decision_provider")),
+		"gemini_api_key_set":         s.Store.GetSetting("gemini_api_key_enc") != "",
+		"gemini_decision_model":      s.Store.GetSetting("gemini_decision_model"),
+		"cloudflare_account_id":      s.Store.GetSetting("cloudflare_account_id"),
+		"cloudflare_api_token_set":   s.Store.GetSetting("cloudflare_api_token_enc") != "",
+		"clef_model":                 s.Store.GetSetting("clef_model"),
+		"decision_tool_selection":    boolSettingStr(s.Store.GetSetting("decision_tool_selection")),
+		"decision_selective_reply":   boolSettingStr(s.Store.GetSetting("decision_selective_reply")),
+		"decision_memory_rerank":     boolSettingStr(s.Store.GetSetting("decision_memory_rerank")),
+		"decision_tool_threshold":    s.Store.GetSetting("decision_tool_threshold"),
+		"decision_reply_threshold":   s.Store.GetSetting("decision_reply_threshold"),
+		"decision_memory_threshold":  s.Store.GetSetting("decision_memory_threshold"),
+		"decision_memory_candidates": s.Store.GetSetting("decision_memory_candidates"),
+
+		"chat_default_sampling_mode":           s.Store.GetSetting("chat_default_sampling_mode"),
+		"chat_default_sampling_interval_min":   s.Store.GetSetting("chat_default_sampling_interval_min"),
+		"chat_default_debounce_sec":            s.Store.GetSetting("chat_default_debounce_sec"),
+		"chat_default_lookback_count":          s.Store.GetSetting("chat_default_lookback_count"),
+		"chat_default_max_concurrent_sessions": s.Store.GetSetting("chat_default_max_concurrent_sessions"),
+		"chat_default_reply_strategy":          s.Store.GetSetting("chat_default_reply_strategy"),
 	})
+}
+
+func boolSettingStr(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return "true"
+	default:
+		return "false"
+	}
+}
+
+func memoryModeOrLegacy(v string) string {
+	if strings.EqualFold(strings.TrimSpace(v), "retrieval") {
+		return "retrieval"
+	}
+	return "legacy"
 }
 
 func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
@@ -1010,9 +1195,169 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
-	for _, k := range []string{"global_instructions", "web_search_url", "energy_provider", "eth_rpc_url", "walletconnect_project_id", "public_base_url", "helper_bot_app_short_name", "helper_bot_main_app_enabled"} {
+	for _, k := range []string{"global_instructions", "web_search_url", "energy_provider", "eth_rpc_url", "walletconnect_project_id", "public_base_url", "helper_bot_app_short_name", "helper_bot_browser_app_short_name", "helper_bot_main_app_enabled"} {
 		if v, ok := in[k]; ok {
 			_ = s.Store.SetSetting(k, strings.TrimSpace(v))
+		}
+	}
+	if v, ok := in["memory_retrieval_mode"]; ok {
+		v = strings.ToLower(strings.TrimSpace(v))
+		if v != "legacy" && v != "retrieval" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "memory_retrieval_mode must be legacy or retrieval"})
+			return
+		}
+		_ = s.Store.SetSetting("memory_retrieval_mode", v)
+	}
+	if v, ok := in["memory_embedding_provider"]; ok {
+		v = strings.ToLower(strings.TrimSpace(v))
+		switch v {
+		case "", "auto", "openai", "ollama", "off":
+			if v == "auto" {
+				v = ""
+			}
+			_ = s.Store.SetSetting("memory_embedding_provider", v)
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "memory_embedding_provider must be auto, openai, ollama or off"})
+			return
+		}
+	}
+	for _, k := range []string{"memory_embedding_profile_id", "memory_embedding_base_url", "memory_embedding_model", "memory_learning_profile_id"} {
+		if v, ok := in[k]; ok {
+			_ = s.Store.SetSetting(k, strings.TrimSpace(v))
+		}
+	}
+	for _, k := range []string{"memory_retrieval_top_k", "memory_core_max_items", "memory_core_max_runes"} {
+		if v, ok := in[k]; ok {
+			v = strings.TrimSpace(v)
+			if v != "" {
+				if n, err := strconv.Atoi(v); err != nil || n <= 0 || n > 100000 {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": k + " must be a positive integer"})
+					return
+				}
+			}
+			_ = s.Store.SetSetting(k, v)
+		}
+	}
+	if v, ok := in["decision_provider"]; ok {
+		v = strings.ToLower(strings.TrimSpace(v))
+		switch v {
+		case "", "off", "gemini", "cloudflare":
+			if v == "" {
+				v = "off"
+			}
+			_ = s.Store.SetSetting("decision_provider", v)
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "decision_provider must be off, gemini or cloudflare"})
+			return
+		}
+	}
+	for _, k := range []string{"gemini_decision_model", "cloudflare_account_id", "clef_model"} {
+		if v, ok := in[k]; ok {
+			_ = s.Store.SetSetting(k, strings.TrimSpace(v))
+		}
+	}
+	for _, k := range []string{"decision_tool_selection", "decision_selective_reply", "decision_memory_rerank"} {
+		if v, ok := in[k]; ok {
+			v = strings.ToLower(strings.TrimSpace(v))
+			switch v {
+			case "", "0", "false", "no", "off":
+				_ = s.Store.SetSetting(k, "false")
+			case "1", "true", "yes", "on":
+				_ = s.Store.SetSetting(k, "true")
+			default:
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": k + " must be true or false"})
+				return
+			}
+		}
+	}
+	for _, k := range []string{"decision_tool_threshold", "decision_reply_threshold", "decision_memory_threshold"} {
+		if v, ok := in[k]; ok {
+			v = strings.TrimSpace(v)
+			if v != "" {
+				f, err := strconv.ParseFloat(v, 64)
+				if err != nil || f <= 0 || f > 1 {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": k + " must be a number in (0, 1]"})
+					return
+				}
+			}
+			_ = s.Store.SetSetting(k, v)
+		}
+	}
+	if v, ok := in["decision_memory_candidates"]; ok {
+		v = strings.TrimSpace(v)
+		if v != "" {
+			if n, err := strconv.Atoi(v); err != nil || n <= 0 || n > 500 {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "decision_memory_candidates must be between 1 and 500"})
+				return
+			}
+		}
+		_ = s.Store.SetSetting("decision_memory_candidates", v)
+	}
+	if v, ok := in["chat_default_sampling_mode"]; ok {
+		v = strings.ToLower(strings.TrimSpace(v))
+		switch v {
+		case "", "realtime", "interval", "mention_only":
+			_ = s.Store.SetSetting("chat_default_sampling_mode", v)
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "chat_default_sampling_mode must be '', realtime, interval, or mention_only"})
+			return
+		}
+	}
+	for _, spec := range []struct {
+		key      string
+		min, max int
+	}{
+		{"chat_default_sampling_interval_min", 1, 1440},
+		{"chat_default_debounce_sec", 1, 60},
+		{"chat_default_lookback_count", 1, 200},
+		{"chat_default_max_concurrent_sessions", 1, 10},
+	} {
+		if v, ok := in[spec.key]; ok {
+			v = strings.TrimSpace(v)
+			if v != "" {
+				n, err := strconv.Atoi(v)
+				if err != nil || n < spec.min || n > spec.max {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("%s must be between %d and %d", spec.key, spec.min, spec.max)})
+					return
+				}
+			}
+			_ = s.Store.SetSetting(spec.key, v)
+		}
+	}
+	if v, ok := in["chat_default_reply_strategy"]; ok {
+		_ = s.Store.SetSetting("chat_default_reply_strategy", strings.TrimSpace(v))
+	}
+	for _, pair := range [][2]string{
+		{"gemini_api_key", "gemini_api_key_enc"},
+		{"cloudflare_api_token", "cloudflare_api_token_enc"},
+	} {
+		if v, ok := in[pair[0]]; ok {
+			switch v = strings.TrimSpace(v); v {
+			case "":
+			case "-", "clear":
+				_ = s.Store.SetSetting(pair[1], "")
+			default:
+				enc, err := s.Secrets.EncryptString(v)
+				if err != nil {
+					writeErr(w, err)
+					return
+				}
+				_ = s.Store.SetSetting(pair[1], enc)
+			}
+		}
+	}
+	if v, ok := in["memory_embedding_api_key"]; ok {
+		switch v = strings.TrimSpace(v); v {
+		case "":
+		case "-", "clear":
+			_ = s.Store.SetSetting("memory_embedding_api_key_enc", "")
+		default:
+			enc, err := s.Secrets.EncryptString(v)
+			if err != nil {
+				writeErr(w, err)
+				return
+			}
+			_ = s.Store.SetSetting("memory_embedding_api_key_enc", enc)
 		}
 	}
 	for _, k := range []string{"tron_grid_api_key", "cursor_api_key", "tronsave_api_key", "catfee_api_key", "catfee_secret"} {

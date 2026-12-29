@@ -47,12 +47,14 @@ type Dialog struct {
 
 // HistoryMessage is one message from Telegram history/search.
 type HistoryMessage struct {
-	MsgID      int       `json:"msg_id"`
-	SenderID   int64     `json:"sender_id"`
-	SenderName string    `json:"sender_name"`
-	Text       string    `json:"text"`
-	At         time.Time `json:"at"`
-	Outgoing   bool      `json:"outgoing"`
+	ChatID     int64            `json:"chat_id,omitempty"`
+	MsgID      int              `json:"msg_id"`
+	SenderID   int64            `json:"sender_id"`
+	SenderName string           `json:"sender_name"`
+	Text       string           `json:"text"`
+	At         time.Time        `json:"at"`
+	Outgoing   bool             `json:"outgoing"`
+	Media      *MediaAttachment `json:"media,omitempty"`
 }
 
 // Bridge is the Telegram transport for one Agent account.
@@ -71,6 +73,7 @@ type Bridge interface {
 	History(ctx context.Context, chatID int64, limit int) ([]HistoryMessage, error)
 	Search(ctx context.Context, chatID int64, query string, limit int) ([]HistoryMessage, error)
 	GlobalSearch(ctx context.Context, query string, limit int) ([]HistoryMessage, error)
+	DownloadMedia(ctx context.Context, chatID int64, msgID int) (*DownloadedMedia, error)
 	JoinChat(ctx context.Context, link string) error
 	LeaveChat(ctx context.Context, chatID int64) error
 	KickUser(ctx context.Context, chatID, userID int64, ban bool) error
@@ -105,8 +108,8 @@ type ToolContext struct {
 	// Execute rejects the rest, regardless of FullAccess.
 	ReadOnly bool
 	// UserText is the verbatim text the person sent for this turn (a
-	// debounced batch joined by newlines). cursor_task hands it to Cursor
-	// as-is instead of a prompt rewritten by the chat model.
+	// debounced batch joined by newlines). cursor_task starts the Cursor
+	// prompt with it, then appends supplementary notes and safety constraints.
 	UserText string
 	// RunID identifies one agent run; loop detection and handoff
 	// quotas are scoped to it. Empty shares one bucket per Deps.

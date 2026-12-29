@@ -18,7 +18,9 @@ import (
 
 	"tgagent/internal/agent"
 	"tgagent/internal/core"
+	"tgagent/internal/decision"
 	"tgagent/internal/jobs"
+	"tgagent/internal/letta"
 	"tgagent/internal/memory"
 	"tgagent/internal/scheduler"
 	"tgagent/internal/secrets"
@@ -33,7 +35,13 @@ type Account struct {
 	OperatorUserID   int64
 	ModelProfileID   string
 	UtilityProfileID string
-	Enabled          bool
+	// ToolSelectorProfileID / ToolSelectorFallbackProfileID: model
+	// profiles used for tool selection (primary, then fallback). Empty =
+	// not set; when both are empty tool selection uses the utility model
+	// exactly as before.
+	ToolSelectorProfileID         string
+	ToolSelectorFallbackProfileID string
+	Enabled                       bool
 	// DailyTokenBudget caps prompt+completion tokens per UTC day
 	// (accounts.daily_token_budget); 0 = unlimited.
 	DailyTokenBudget int64
@@ -48,12 +56,21 @@ type RunnerIface interface {
 }
 
 type Service struct {
-	Store     *store.Store
-	Secrets   *secrets.Box
-	Memory    *memory.Service
-	Runner    RunnerIface
-	Scheduler *scheduler.Service
-	Jobs      *jobs.Hub
+	Store          *store.Store
+	Secrets        *secrets.Box
+	Memory         *memory.Service
+	Runner         RunnerIface
+	Scheduler      *scheduler.Service
+	Jobs           *jobs.Hub
+	Decision       *decision.Service
+	LettaBlocks    *letta.BlockStore
+	LettaSources   *letta.SourceStore
+	LettaToolRules *letta.ToolRuleStore
+	LettaSleepTime *letta.SleepTimeStore
+	lettaOnce      sync.Once
+
+	holdOnce sync.Once
+	hold     *watermarkHold
 
 	BridgeFor func(accountID string) (core.Bridge, bool)
 	// Wallet/payment approval callbacks (wired in main).
@@ -88,6 +105,12 @@ type Service struct {
 	// MaxSubagentsPerAccount caps concurrent background subagents per account (default 5).
 	MaxSubagentsPerAccount int
 	subagents              *subagentManager
+
+	// Interval sampler state & test knobs.
+	samplerMu           sync.Mutex
+	lastSampled         map[string]time.Time
+	SamplerTickInterval time.Duration
+	UsePolicyDebounce   bool
 }
 
 type activeRun struct {
@@ -99,6 +122,21 @@ type activeRun struct {
 type grantExecRec struct {
 	output string
 	at     time.Time
+}
+
+// decisionService returns the configured decision service, lazily creating one
+// bound to Store/Secrets when tests or callers omit explicit wiring.
+func (s *Service) decisionService() *decision.Service {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.Decision != nil {
+		return s.Decision
+	}
+	if s.Store == nil {
+		return nil
+	}
+	s.Decision = &decision.Service{Store: s.Store, Secrets: s.Secrets}
+	return s.Decision
 }
 
 // ActiveChat returns the chat of the account's in-flight run (0 if none).
@@ -138,6 +176,9 @@ type chatQueue struct {
 	// activeSender is the sender the running turn is answering (the
 	// turn target's sender), used to filter mid-turn steering.
 	activeSender int64
+	// activePrompt is the joined text of the running turn's batch, used
+	// by the semantic steering gate to tell follow-ups from new topics.
+	activePrompt string
 	// activeBatch is the batch of the running turn; activeReplied is set
 	// once that turn has sent anything to the chat. activeStale is set
 	// when a message of the running turn was edited before the reply, so
@@ -145,15 +186,26 @@ type chatQueue struct {
 	activeBatch   []core.IncomingMessage
 	activeReplied bool
 	activeStale   bool
+	// Multi-session tracking for concurrent sessions up to MaxConcurrentSessions.
+	sessions    []*activeSession
+	queuedTurns [][]core.IncomingMessage
+	// queuedIndependent parallels queuedTurns: true when the queued turn
+	// was routed as an independent new request while sessions ran.
+	queuedIndependent []bool
+	// deferredRoute holds batches whose routing failed; they are
+	// re-evaluated after the running sessions end.
+	deferredRoute []core.IncomingMessage
 }
 
 func (s *Service) LoadAccount(id string) (*Account, error) {
 	var a Account
 	var en int
 	var budget *int64
-	err := s.Store.DB().QueryRow(`SELECT id,name,persona,operator_user_id,model_profile_id,utility_profile_id,enabled,daily_token_budget
+	err := s.Store.DB().QueryRow(`SELECT id,name,persona,operator_user_id,model_profile_id,utility_profile_id,enabled,daily_token_budget,
+		COALESCE(tool_selector_profile_id,''),COALESCE(tool_selector_fallback_profile_id,'')
 		FROM accounts WHERE id=?`, id).Scan(&a.ID, &a.Name, &a.Persona, &a.OperatorUserID,
-		&a.ModelProfileID, &a.UtilityProfileID, &en, &budget)
+		&a.ModelProfileID, &a.UtilityProfileID, &en, &budget,
+		&a.ToolSelectorProfileID, &a.ToolSelectorFallbackProfileID)
 	if err != nil {
 		return nil, err
 	}
@@ -168,9 +220,11 @@ func (s *Service) LoadProfile(id string) (*agent.Profile, error) {
 	var p agent.Profile
 	var keyEnc string
 	var temp float64
-	err := s.Store.DB().QueryRow(`SELECT id,name,provider,base_url,model,api_key_enc,temperature,max_tokens
+	thinking := 1
+	err := s.Store.DB().QueryRow(`SELECT id,name,provider,base_url,model,api_key_enc,temperature,max_tokens,COALESCE(thinking,1)
 		FROM model_profiles WHERE id=?`, id).Scan(&p.ID, &p.Name, &p.Provider, &p.BaseURL, &p.Model,
-		&keyEnc, &temp, &p.MaxTokens)
+		&keyEnc, &temp, &p.MaxTokens, &thinking)
+	p.DisableThinking = thinking == 0
 	if err != nil {
 		return nil, err
 	}
@@ -189,18 +243,30 @@ type chatPolicy struct {
 	// conditions under which a selective group answers messages that
 	// neither @mention the assistant nor reply to it. Empty = never.
 	SelectiveConditions string
+	// Sampling & session config (resolved with global default fallback).
+	SamplingMode          string
+	SamplingIntervalMin   int
+	DebounceSec           int
+	LookbackCount         int
+	MaxConcurrentSessions int
+	LastProcessedMsgID    int
 }
 
 func (s *Service) policy(accountID string, chatID int64) chatPolicy {
 	var p chatPolicy
 	var acc, full, sel int
-	err := s.Store.DB().QueryRow(`SELECT accepted,full_access,selective,rules,selective_conditions FROM chat_policies
-		WHERE account_id=? AND chat_id=?`, accountID, chatID).Scan(&acc, &full, &sel, &p.Rules, &p.SelectiveConditions)
+	err := s.Store.DB().QueryRow(`SELECT accepted,full_access,selective,rules,selective_conditions,
+		COALESCE(sampling_mode,''),COALESCE(sampling_interval_min,0),COALESCE(debounce_sec,0),
+		COALESCE(lookback_count,0),COALESCE(max_concurrent_sessions,0),COALESCE(last_processed_msg_id,0)
+		FROM chat_policies WHERE account_id=? AND chat_id=?`,
+		accountID, chatID).Scan(&acc, &full, &sel, &p.Rules, &p.SelectiveConditions,
+		&p.SamplingMode, &p.SamplingIntervalMin, &p.DebounceSec,
+		&p.LookbackCount, &p.MaxConcurrentSessions, &p.LastProcessedMsgID)
 	if err != nil {
-		return p
+		return s.resolvePolicyDefaults(p)
 	}
 	p.Found, p.Accepted, p.FullAccess, p.Selective = true, acc == 1, full == 1, sel == 1
-	return p
+	return s.resolvePolicyDefaults(p)
 }
 
 // OnMessage is the telegram handler entry point.
@@ -231,12 +297,14 @@ func (s *Service) OnMessage(msg core.IncomingMessage) {
 	// Operator explicitly saying 「記住 X」: approved memory, no review.
 	if msg.IsOperator && s.handleRemember(msg) {
 		s.markConsumed(msg)
+		s.advanceWatermark(msg.AccountID, msg.ChatID, msg.MsgID)
 		return
 	}
 	// Operator approval commands in private chat.
 	if msg.IsOperator && msg.ChatType == "private" {
 		if handled := s.handleOperatorCommand(msg); handled {
 			s.markConsumed(msg)
+			s.advanceWatermark(msg.AccountID, msg.ChatID, msg.MsgID)
 			return
 		}
 	}
@@ -244,6 +312,7 @@ func (s *Service) OnMessage(msg core.IncomingMessage) {
 	// away (no debounce) and consume the message so no duplicate turn runs.
 	if s.matchAskReply(msg) {
 		s.markConsumed(msg)
+		s.advanceWatermark(msg.AccountID, msg.ChatID, msg.MsgID)
 		return
 	}
 	// Event-triggered routines observe every accepted message.
@@ -252,67 +321,175 @@ func (s *Service) OnMessage(msg core.IncomingMessage) {
 }
 
 func (s *Service) enqueue(msg core.IncomingMessage, pol chatPolicy) {
-	key := fmt.Sprintf("%s:%d", msg.AccountID, msg.ChatID)
-	s.mu.Lock()
-	if s.queues == nil {
-		s.queues = map[string]*chatQueue{}
-	}
-	q, ok := s.queues[key]
-	if !ok {
-		q = &chatQueue{}
-		s.queues[key] = q
-	}
-	s.mu.Unlock()
+	key := chatKey(msg.AccountID, msg.ChatID)
+	q := s.queueFor(msg.AccountID, msg.ChatID)
+	addressed := s.addressesBot(msg)
 
 	q.mu.Lock()
-	if q.running && q.steerable && strings.TrimSpace(msg.Text) != "" && msg.MediaPath == "" &&
-		s.steeringAllowed(q, pol, msg) {
-		// Mid-turn steering: buffer plain-text message so the active turn picks
-		// it up right after tool results and before the next model call.
-		// Raw text was already recorded cleanly in OnMessage.
-		q.steering = append(q.steering, msg)
+	if len(q.sessions) > 0 {
+		// A session is running: collect the message in the normal debounce
+		// window (so the sender can finish sending or editing). When the
+		// window closes, flush routes the whole batch through the router
+		// model. Nothing is judged or consumed before that.
+		s.enqueuePendingLocked(key, q, pol, msg)
 		q.mu.Unlock()
 		return
 	}
-	// Debounce: wait a random 10-20s of quiet (private and group alike)
-	// so multi-part / multi-person bursts are handled as one batch.
-	// Each new message resets the window, except that messages addressing
-	// the bot fast-track (~2s) and unrelated chatter cannot reset that,
-	// and a max-wait cap bounds the total wait.
+
+	// No active session (or media message): apply per-chat sampling mode.
+	// Mentions / replies to the assistant ALWAYS trigger immediately regardless of mode.
+	if !addressed {
+		switch pol.SamplingMode {
+		case SamplingModeMentionOnly:
+			q.mu.Unlock()
+			s.markTurn(msg.AccountID, msg.ChatID, []int{msg.MsgID}, "silent")
+			s.advanceWatermark(msg.AccountID, msg.ChatID, msg.MsgID)
+			return
+		case SamplingModeInterval:
+			// Recorded in DB as pending; the periodic interval sampler will batch-judge it.
+			q.mu.Unlock()
+			return
+		}
+	}
+
+	// Realtime mode (or direct mention/reply override): debounce to merge bursts.
 	s.enqueuePendingLocked(key, q, pol, msg)
 	q.mu.Unlock()
 }
 
+func (s *Service) maxSessionsFor(pol chatPolicy) int {
+	if pol.MaxConcurrentSessions > 0 {
+		return pol.MaxConcurrentSessions
+	}
+	return DefaultMaxConcurrentSessions
+}
+
 func (s *Service) flush(key string, q *chatQueue, pol chatPolicy) {
 	q.mu.Lock()
-	if q.running {
-		q.timer = time.AfterFunc(500*time.Millisecond, func() { s.flush(key, q, pol) })
-		q.mu.Unlock()
-		return
-	}
 	msgs := q.pending
 	q.pending = nil
 	q.firstAt = time.Time{}
 	q.fast = false
+	if len(msgs) == 0 {
+		q.mu.Unlock()
+		return
+	}
+	if len(q.sessions) > 0 {
+		snaps := snapshotSessions(q.sessions)
+		q.mu.Unlock()
+		s.routeBatchWhileRunning(key, q, msgs, pol, snaps)
+		return
+	}
+	capSessions := s.maxSessionsFor(pol)
+	if len(q.sessions) >= capSessions {
+		q.queuedTurns = append(q.queuedTurns, msgs)
+		q.queuedIndependent = append(q.queuedIndependent, false)
+		q.mu.Unlock()
+		s.noticeQueued(msgs)
+		return
+	}
+	sess := s.registerSessionLocked(q, msgs)
+	q.mu.Unlock()
+
+	s.runSession(key, q, sess, msgs, pol)
+}
+
+// dispatchTurnBatch starts a new session immediately if under the chat's
+// concurrent session cap, otherwise queues it behind active sessions.
+func (s *Service) dispatchTurnBatch(msgs []core.IncomingMessage, pol chatPolicy) {
+	if len(msgs) == 0 {
+		return
+	}
+	last := msgs[len(msgs)-1]
+	key := chatKey(last.AccountID, last.ChatID)
+	q := s.queueFor(last.AccountID, last.ChatID)
+	capSessions := s.maxSessionsFor(pol)
+
+	q.mu.Lock()
+	if len(q.sessions) >= capSessions {
+		q.queuedTurns = append(q.queuedTurns, msgs)
+		q.queuedIndependent = append(q.queuedIndependent, false)
+		q.mu.Unlock()
+		s.noticeQueued(msgs)
+		return
+	}
+	sess := s.registerSessionLocked(q, msgs)
+	q.mu.Unlock()
+
+	go s.runSession(key, q, sess, msgs, pol)
+}
+
+func (s *Service) registerSessionLocked(q *chatQueue, msgs []core.IncomingMessage) *activeSession {
+	target := s.pickTurnTarget(msgs)
+	sess := &activeSession{
+		id:           secrets.NewID(),
+		accountID:    target.AccountID,
+		chatID:       target.ChatID,
+		senderID:     target.SenderID,
+		targetMsgID:  target.MsgID,
+		activePrompt: batchPromptText(msgs),
+		batch:        msgs,
+		startedAt:    time.Now(),
+	}
+	q.sessions = append(q.sessions, sess)
 	q.running = true
+	q.steerable = true
+	q.activeSender = target.SenderID
+	q.activePrompt = sess.activePrompt
 	q.activeBatch = msgs
 	q.activeReplied = false
 	q.activeStale = false
-	q.steerable = true
-	if len(msgs) > 0 {
-		q.activeSender = s.pickTurnTarget(msgs).SenderID
-	}
-	q.mu.Unlock()
+	s.trackSession(sess)
+	return sess
+}
+
+func (s *Service) runSession(key string, q *chatQueue, sess *activeSession, msgs []core.IncomingMessage, pol chatPolicy) {
 	defer func() {
+		remSteering := sess.takeRemainingSteering()
+		var nextTurn []core.IncomingMessage
+
+		s.untrackSession(sess)
+		nextIndependent := false
+
 		q.mu.Lock()
-		q.running = false
-		q.steerable = false
-		q.activeSender = 0
-		q.activeBatch = nil
-		q.activeStale = false
-		if len(q.pending) > 0 && len(q.steering) == 0 {
-			// Messages buffered (not steered) while the turn ran get
-			// their own next turn.
+		for i, cur := range q.sessions {
+			if cur == sess {
+				q.sessions = append(q.sessions[:i], q.sessions[i+1:]...)
+				break
+			}
+		}
+		if len(q.sessions) == 0 {
+			q.running = false
+			q.steerable = false
+			q.activeSender = 0
+			q.activePrompt = ""
+			q.activeBatch = nil
+			q.activeStale = false
+		}
+		if len(remSteering) > 0 {
+			// Unread steering messages left when the session finishes must never be dropped.
+			q.pending = append(remSteering, q.pending...)
+			if q.timer != nil {
+				q.timer.Stop()
+			}
+			q.timer = time.AfterFunc(s.policyDebounceDelay(pol), func() { s.flush(key, q, pol) })
+		} else if len(q.queuedTurns) > 0 && len(q.sessions) < s.maxSessionsFor(pol) {
+			nextTurn = q.queuedTurns[0]
+			q.queuedTurns = q.queuedTurns[1:]
+			if len(q.queuedIndependent) > 0 {
+				nextIndependent = q.queuedIndependent[0]
+				q.queuedIndependent = q.queuedIndependent[1:]
+			}
+		} else if len(q.deferredRoute) > 0 && len(q.sessions) == 0 {
+			// Routing failed earlier: re-evaluate through the normal
+			// debounce + judgment path now that no session is running.
+			q.pending = append(q.deferredRoute, q.pending...)
+			q.deferredRoute = nil
+			if q.firstAt.IsZero() {
+				q.firstAt = time.Now()
+			}
+			s.schedulePendingLocked(key, q, pol, s.policyDebounceDelay(pol))
+		} else if len(q.pending) > 0 && len(q.sessions) < s.maxSessionsFor(pol) {
 			for _, m := range q.pending {
 				if s.addressesBot(m) {
 					q.fast = true
@@ -321,54 +498,45 @@ func (s *Service) flush(key string, q *chatQueue, pol chatPolicy) {
 			if q.firstAt.IsZero() {
 				q.firstAt = time.Now()
 			}
-			delay := s.debounceDelay()
+			delay := s.policyDebounceDelay(pol)
 			if q.fast {
 				delay = s.fastTrackDelay()
 			}
 			s.schedulePendingLocked(key, q, pol, delay)
 		}
-		if len(q.steering) > 0 {
-			// Unread steering messages left when the turn finishes must never
-			// be dropped: prepend them to pending and schedule the next turn.
-			q.pending = append(q.steering, q.pending...)
-			q.steering = nil
-			if q.timer != nil {
-				q.timer.Stop()
-			}
-			q.timer = time.AfterFunc(s.debounceDelay(), func() { s.flush(key, q, pol) })
+		var nextSess *activeSession
+		if len(nextTurn) > 0 {
+			nextSess = s.registerSessionLocked(q, nextTurn)
+			nextSess.independent = nextIndependent
 		}
 		q.mu.Unlock()
+
+		if nextSess != nil {
+			go s.runSession(key, q, nextSess, nextTurn, pol)
+		}
 	}()
-	if len(msgs) == 0 {
-		return
-	}
-	drainSteering := func() []agent.SteeringMessage {
-		q.mu.Lock()
-		defer q.mu.Unlock()
-		if len(q.steering) == 0 {
-			return nil
-		}
-		out := make([]agent.SteeringMessage, 0, len(q.steering))
-		for _, m := range q.steering {
-			out = append(out, agent.SteeringMessage{Sender: m.SenderName, Text: m.Text})
-		}
-		q.steering = nil
-		return out
-	}
-	s.processWithSteering(msgs, pol, drainSteering)
+
+	s.processSession(msgs, pol, sess, sess.drainSteering)
 }
 
 func (s *Service) process(msgs []core.IncomingMessage, pol chatPolicy) {
-	s.processWithSteering(msgs, pol, nil)
+	s.processSession(msgs, pol, nil, nil)
 }
 
 func (s *Service) processWithSteering(msgs []core.IncomingMessage, pol chatPolicy, drainSteering func() []agent.SteeringMessage) {
+	s.processSession(msgs, pol, nil, drainSteering)
+}
+
+func (s *Service) processSession(msgs []core.IncomingMessage, pol chatPolicy, sess *activeSession, drainSteering func() []agent.SteeringMessage) {
 	last := msgs[len(msgs)-1]
-	// In groups answer (and reply to) the message that addressed the bot
-	// rather than whoever happened to speak last.
 	target := s.pickTurnTarget(msgs)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	budget := newJobBudget(10 * time.Minute)
+	ctx := tools.WithDeadlineExtender(budget, budget)
+	cancel := budget.Cancel
 	defer cancel()
+	if sess != nil {
+		sess.setCancel(cancel)
+	}
 	acct, err := s.LoadAccount(last.AccountID)
 	if err != nil {
 		return
@@ -378,63 +546,109 @@ func (s *Service) processWithSteering(msgs []core.IncomingMessage, pol chatPolic
 		s.Store.LogChat("error", acct.ID, last.ChatID, "no model profile configured for account "+acct.ID+": "+err.Error()+" (not sent to chat)")
 		return
 	}
-	// Selective reply judgment: in selective chats everyone (the operator
-	// included) is judged, unless the batch @mentions us or directly
-	// replies to one of our own messages.
-	//
-	// Selective groups: a batch that does not address the assistant is
-	// NOT answered by default; it is answered only when admin-configured
-	// natural-language conditions exist and the decision model explicitly
-	// says the batch clearly satisfies one of them.
+
 	anyOperator := batchHasOperator(msgs)
 	batchIDs := msgIDsOf(msgs)
-	if pol.Selective && !s.isDirectlyAddressed(acct.ID, last.ChatID, msgs) {
-		if isGroupChat(last.ChatType) {
+	maxID := maxMsgID(msgs)
+	s.releaseHandled(last.AccountID, last.ChatID, batchIDs)
+	s.advanceWatermark(last.AccountID, last.ChatID, maxID)
+
+	directlyAddressed := s.isDirectlyAddressed(acct.ID, last.ChatID, msgs)
+	// A reply after a browser handoff continues the original task: always handle it.
+	if !directlyAddressed && tools.HasBrowserHandoffPending(s.Store, acct.ID, last.ChatID, browserHandoffContinuationTTL) {
+		directlyAddressed = true
+	}
+	var sel *ContextSelectionResult
+	var candidates []memory.Entry
+
+	// Determine whether to run the unified single-call context selection & relevance decision.
+	needSelectiveJudge := pol.Selective && !directlyAddressed
+	if needSelectiveJudge && isGroupChat(last.ChatType) &&
+		strings.TrimSpace(pol.SelectiveConditions) == "" &&
+		strings.TrimSpace(pol.Rules) == "" &&
+		pol.SamplingMode != SamplingModeInterval {
+		// Selective group with no configured conditions or rules stays quiet when not addressed.
+		s.logSelective(acct.ID, last.ChatID, batchIDs, "ignore", "no selective reply conditions configured")
+		s.markTurn(last.AccountID, last.ChatID, batchIDs, "silent")
+		return
+	}
+
+	isButtonBatch := false
+	for _, m := range msgs {
+		if m.IsButtonCallback || strings.HasPrefix(strings.TrimSpace(m.Text), "[按鈕選擇]") {
+			isButtonBatch = true
+			break
+		}
+	}
+	runContextSelect := !isButtonBatch && (needSelectiveJudge || pol.SamplingMode == SamplingModeInterval || pol.LookbackCount > 0)
+	if runContextSelect {
+		// If a selective group has configured selective_conditions and decision.Service is active
+		// with SelectiveReply enabled, honor the existing calibrated gate first when not addressed.
+		if needSelectiveJudge && isGroupChat(last.ChatType) && strings.TrimSpace(pol.SelectiveConditions) != "" &&
+			s.decisionService() != nil && (s.decisionService().Override != nil || (s.decisionService().Config().Provider != decision.ProviderOff && s.decisionService().Config().SelectiveReply)) {
 			if !s.judgeSelectiveConditions(ctx, acct, msgs, pol) {
 				s.markTurn(last.AccountID, last.ChatID, batchIDs, "silent")
 				return
 			}
+			// Passed calibrated gate: if LookbackCount > 0, still select context & mode.
+			if pol.LookbackCount > 0 {
+				sel, candidates = s.selectContextAndDecide(ctx, acct, pol, msgs, true)
+			}
 		} else {
-			decision := s.judgeReply(ctx, acct, msgs)
-			s.logSelective(acct.ID, last.ChatID, batchIDs, decision, "selective non-group chat: legacy judge")
-			if decision == "ignore" {
+			sel, candidates = s.selectContextAndDecide(ctx, acct, pol, msgs, directlyAddressed)
+			if !sel.ShouldHandle {
+				s.logSelective(acct.ID, last.ChatID, batchIDs, "ignore", "context_select: "+sel.Reason)
 				s.markTurn(last.AccountID, last.ChatID, batchIDs, "silent")
 				return
 			}
-			if strings.HasPrefix(decision, "react:") {
-				if b, ok := s.BridgeFor(last.AccountID); ok {
-					_ = b.React(ctx, last.ChatID, last.MsgID, strings.TrimPrefix(decision, "react:"))
-				}
-				s.markTurn(last.AccountID, last.ChatID, batchIDs, "silent")
-				return
+			if pol.Selective {
+				s.logSelective(acct.ID, last.ChatID, batchIDs, "reply", "context_select: "+sel.Reason)
 			}
 		}
 	} else if pol.Selective {
 		s.logSelective(acct.ID, last.ChatID, batchIDs, "reply", "directly addressed (@mention, reply to assistant, or button)")
 	}
-	// Initiator: pipeline passes the actual source; the tool gateway
-	// normalizes member/operator to "person" for permission purposes.
+
+	sessionMode := ""
+	taskSummary := ""
+	ackText := ""
+	contextHint := ""
+	if sel != nil {
+		if !sel.Fallback {
+			sessionMode = sel.Mode
+			taskSummary = sel.TaskSummary
+			ackText = sel.AckText
+			contextHint = s.formatSelectedContextHint(acct, sel, candidates)
+		} else {
+			sessionMode = SessionModeReact
+		}
+	}
+	if sess != nil {
+		sess.mode = sessionMode
+		sess.taskSummary = taskSummary
+	}
+
 	initiator := "member"
 	if anyOperator {
 		initiator = "operator"
 	}
-	// Human-like presence: short reading pause, then mark as read.
-	maxID := 0
-	for _, m := range msgs {
-		if m.MsgID > maxID {
-			maxID = m.MsgID
-		}
-	}
 	s.humanPresence(ctx, last.AccountID, last.ChatID, maxID)
+	sessionID := ""
+	if sess != nil {
+		sessionID = sess.id
+	}
 	_, _ = s.runAgent(ctx, acct, profile, target, pol, runOptions{
-		initiator:     initiator,
-		fullAccess:    pol.FullAccess || anyOperator,
-		batch:         msgs,
-		drainSteering: drainSteering,
+		initiator:           initiator,
+		fullAccess:          pol.FullAccess || anyOperator,
+		batch:               msgs,
+		drainSteering:       drainSteering,
+		sessionID:           sessionID,
+		independentSession:  sess != nil && sess.independent,
+		sessionMode:         sessionMode,
+		taskSummary:         taskSummary,
+		ackText:             ackText,
+		selectedContextHint: contextHint,
 	})
-	// Whatever the outcome (reply, error, withheld), a turn that sent
-	// nothing leaves its messages "silent"; replied ones are marked at
-	// send time.
 	s.markTurn(last.AccountID, last.ChatID, batchIDs, "silent")
 }
 
@@ -593,9 +807,16 @@ type runOptions struct {
 	// batch holds every message flushed together for this turn (nil for
 	// single-message / unattended runs) so all speakers' identity cards
 	// can be injected.
-	batch         []core.IncomingMessage
-	drainSteering func() []agent.SteeringMessage
-	triggerSource string
+	batch               []core.IncomingMessage
+	drainSteering       func() []agent.SteeringMessage
+	triggerSource       string
+	sessionID           string
+	independentSession  bool
+	subagentRunID       string
+	sessionMode         string // "react" | "plan_execute" | ""
+	taskSummary         string
+	ackText             string
+	selectedContextHint string
 }
 
 // toolRegistry adapts tools.BuildToolsForQuery to agent.ToolRegistry.
@@ -621,103 +842,31 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 			initiator = "operator"
 		}
 	}
-	// Budget gate before any model spend.
-	if err := s.checkBudget(ctx, acct); err != nil {
-		// Budget pause is an internal condition: logged for the admin
-		// Logs page, never posted into the chat.
-		s.Store.LogChat("error", acct.ID, msg.ChatID, "run paused: "+err.Error()+" (not sent to chat)")
-		return "", err
+	runID := opts.sessionID
+	if runID == "" {
+		runID = secrets.NewID()
 	}
-	instruction := s.buildInstruction(acct, msg, pol)
-	// Compress before building history so a chat that already reached the
-	// threshold (e.g. one summarized under the old rules) starts this turn
-	// from the compressed, stable prefix.
-	if opts.historyOverride == nil {
-		s.maybeCompact(ctx, acct, msg.ChatID)
-	}
-	buildHist := func() []*agent.Message {
-		var history []*agent.Message
-		if opts.historyOverride != nil {
-			history = append(history, opts.historyOverride...)
-		} else {
-			history = s.buildHistoryBatch(ctx, acct, msg, opts.batch)
-			if opts.overridePrompt != "" {
-				history = append(history, agent.UserMessage(opts.overridePrompt))
-			}
-		}
-		return history
-	}
-	history := buildHist()
-	// Compaction thrash guard: if estimated context (chars/2 approx)
-	// exceeds the limit, compact once and re-check; still over means
-	// stop and report — never silently truncate.
-	limit := s.contextTokenLimit()
-	if est := estimateContext(instruction, history); est > limit {
-		s.compact(ctx, acct, msg.ChatID, 10, 10)
-		history = buildHist()
-		if est2 := estimateContext(instruction, history); est2 > limit {
-			reason := fmt.Sprintf(
-				"context compaction thrash: estimated %d tokens > limit %d after compaction (estimate=runes/2); run stopped",
-				est2, limit)
-			s.Store.LogChat("error", acct.ID, msg.ChatID, "run stopped: "+reason+" (not sent to chat)")
-			s.Store.Audit(acct.ID, initiator, "compaction_thrash", "", "", reason)
-			return "", fmt.Errorf("%s", reason)
+	// Show "typing…" from the start of an interactive chat turn (thinking,
+	// tools, Cursor) until the reply is delivered. Same condition as paced
+	// replies: an incoming chat message, attended, and sent to the chat.
+	if msg.MsgID > 0 && !isUnattended(initiator) && !opts.suppressSend {
+		if tr := s.startTypingRefresher(ctx, acct.ID, msg.ChatID); tr != nil {
+			defer tr.stop()
+			ctx = withTypingRefresher(ctx, tr)
 		}
 	}
-
-	var deps *tools.Deps
-	if s.ToolsDeps != nil {
-		deps = s.ToolsDeps(acct.ID)
-	}
-	if deps == nil {
-		deps = &tools.Deps{Store: s.Store, Memory: s.Memory}
-	}
-	if s.BridgeFor != nil {
-		if b, ok := s.BridgeFor(acct.ID); ok {
-			deps.Bridge = b
-		}
-	}
-	runID := secrets.NewID()
-	tc := core.ToolContext{AccountID: acct.ID, ChatID: msg.ChatID, ChatType: msg.ChatType,
-		Initiator: initiator, SenderID: msg.SenderID, SenderName: msg.SenderName,
-		FullAccess: opts.fullAccess || msg.IsOperator,
-		ReadOnly:   opts.readOnly, RunID: runID,
-		UserText: s.cursorUserText(msg, opts)}
-	// Handoff execution + tool narrowing selector injection.
-	depth := opts.handoffDepth
-	deps.HandoffDepth = depth
-	deps.Handoff = func(hctx context.Context, htc core.ToolContext, to, task, bounds, expected string) (string, error) {
-		return s.handoff(hctx, htc, to, task, bounds, expected, depth)
-	}
-	deps.SpawnSubagent = func(sctx context.Context, stc core.ToolContext, task, expected string, readOnly bool) (string, error) {
-		return s.spawnSubagent(sctx, stc, task, expected, readOnly, depth)
-	}
-	deps.ToolSelector = s.makeToolSelector(ctx, acct)
-	if deps.RequestApproval == nil {
-		deps.RequestApproval = s.RequestApproval
-	}
-	if deps.NotifyOperator == nil {
-		deps.NotifyOperator = s.NotifyOperator
-		if deps.NotifyOperatorMessage == nil {
-			deps.NotifyOperatorMessage = s.NotifyOperatorMessage
-		}
-		if deps.SendOperatorQuestion == nil {
-			deps.SendOperatorQuestion = s.SendOperatorQuestion
-		}
-	}
-
+	// Live Job & per-loop tracking (Muse-style observability + admin cancel).
+	// The job row is created here, at the very start of the turn, before
+	// the budget check, history compaction and tool selection (which may
+	// each call a model), so the admin job list shows the turn while it
+	// is still waiting on those pre-run steps. The deferred FinishJob
+	// below closes it on every later return path.
+	parentCtx := ctx
+	var currentIter atomic.Int32
 	query := msg.Text
 	if opts.overridePrompt != "" {
 		query = opts.overridePrompt
 	}
-	toolList := toolRegistry{deps: deps, tc: tc}.ToolsForQuery(query)
-
-	s.setActive(acct.ID, activeRun{ChatID: msg.ChatID, Initiator: initiator, RunID: runID})
-	defer s.clearActive(acct.ID, runID)
-
-	// Live Job & per-loop tracking (Muse-style observability + admin cancel).
-	parentCtx := ctx
-	var currentIter atomic.Int32
 	jobFinalized := false
 	jobStatus := "done"
 	jobReply := ""
@@ -746,6 +895,7 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		if chatTitle == "" {
 			chatTitle = strings.TrimSpace(msg.SenderName)
 		}
+		trigger = s.resumedTriggerSource(acct.ID, msg.ChatID, msg.MsgID, trigger)
 		ctx, _ = s.Jobs.StartJob(ctx, store.AgentJob{
 			ID:            runID,
 			AccountID:     acct.ID,
@@ -759,6 +909,176 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 				s.Jobs.FinishJob(runID, jobStatus, jobReply, jobErrText)
 			}
 		}()
+	}
+	// Budget gate before any model spend.
+	if err := s.checkBudget(ctx, acct); err != nil {
+		// Budget pause is an internal condition: logged for the admin
+		// Logs page, never posted into the chat.
+		s.Store.LogChat("error", acct.ID, msg.ChatID, "run paused: "+err.Error()+" (not sent to chat)")
+		jobStatus = "failed"
+		jobErrText = "run paused: " + err.Error()
+		return "", err
+	}
+	subagentScopeID := opts.subagentRunID
+	if subagentScopeID == "" && initiator == "subagent" {
+		subagentScopeID = runID
+	}
+	instruction := s.buildInstruction(acct, msg, pol, cursorHandoffAvailable(core.ToolContext{
+		Initiator: initiator, FullAccess: opts.fullAccess || msg.IsOperator, ReadOnly: opts.readOnly}), subagentScopeID)
+	// Compress before building history so a chat that already reached the
+	// threshold (e.g. one summarized under the old rules) starts this turn
+	// from the compressed, stable prefix.
+	if opts.historyOverride == nil {
+		s.maybeCompact(ctx, acct, msg.ChatID)
+	}
+	buildHist := func() []*agent.Message {
+		var history []*agent.Message
+		if opts.historyOverride != nil {
+			history = append(history, opts.historyOverride...)
+		} else {
+			history = s.buildHistoryBatch(ctx, acct, msg, opts.batch, subagentScopeID)
+			if opts.overridePrompt != "" {
+				history = append(history, agent.UserMessage(opts.overridePrompt))
+			}
+			if opts.selectedContextHint != "" {
+				history = append(history, agent.UserMessage(opts.selectedContextHint))
+			}
+			if hint := s.browserHandoffContinuationHint(acct.ID, msg, initiator, opts); hint != "" {
+				history = append(history, agent.UserMessage(hint))
+			}
+		}
+		return history
+	}
+	history := buildHist()
+	// Carry the previous job's investigation (final reply, file paths,
+	// tool digest) into this follow-up turn in the same chat.
+	prevJobReply := ""
+	if opts.historyOverride == nil && initiator != "subagent" && !opts.independentSession {
+		if _, pr, _, ok := s.previousChatJob(acct.ID, msg.ChatID, runID); ok {
+			prevJobReply = pr
+		}
+		if f := s.previousJobFindings(acct.ID, msg.ChatID, runID); f != "" {
+			history = append(history, agent.UserMessage(f))
+		}
+	}
+	delegateImmediate, delegateCandidate := false, false
+	if opts.overridePrompt == "" && opts.historyOverride == nil {
+		delegateImmediate, delegateCandidate = delegationIntent(turnUserText(msg, opts), prevJobReply)
+	}
+	// Compaction thrash guard: unified model context threshold (single source of truth).
+	// If estimated context exceeds the limit, run Letta self-summarizer compaction
+	// (with pre-eviction memory save) once and re-check; still over means stop and report.
+	th := s.contextThreshold(acct)
+	limit := th.ContextWindow
+	if est := estimateContext(instruction, history); est > limit {
+		s.compactWithSelfSummarizer(ctx, acct, msg.ChatID, msg.ChatType, historyKeepVerbatim, historyKeepVerbatim)
+		history = buildHist()
+		if est2 := estimateContext(instruction, history); est2 > limit {
+			reason := fmt.Sprintf(
+				"context compaction thrash: estimated %d tokens > limit %d after compaction (estimate=runes/2); run stopped",
+				est2, limit)
+			s.Store.LogChat("error", acct.ID, msg.ChatID, "run stopped: "+reason+" (not sent to chat)")
+			s.Store.Audit(acct.ID, initiator, "compaction_thrash", "", "", reason)
+			jobStatus = "failed"
+			jobErrText = reason
+			if s.Jobs != nil {
+				s.Jobs.RecordStep(runID, 0, "error", "", reason, 0, true)
+			}
+			return "", fmt.Errorf("%s", reason)
+		}
+	}
+
+	var deps *tools.Deps
+	if s.ToolsDeps != nil {
+		deps = s.ToolsDeps(acct.ID)
+	}
+	if deps == nil {
+		deps = &tools.Deps{Store: s.Store, Memory: s.Memory}
+	}
+	if s.BridgeFor != nil {
+		if b, ok := s.BridgeFor(acct.ID); ok {
+			deps.Bridge = b
+		}
+	}
+	tc := core.ToolContext{AccountID: acct.ID, ChatID: msg.ChatID, ChatType: msg.ChatType,
+		Initiator: initiator, SenderID: msg.SenderID, SenderName: msg.SenderName,
+		FullAccess: opts.fullAccess || msg.IsOperator,
+		ReadOnly:   opts.readOnly, RunID: runID,
+		UserText: s.cursorUserText(msg, opts)}
+	// Handoff execution + tool narrowing selector injection.
+	depth := opts.handoffDepth
+	deps.HandoffDepth = depth
+	s.ensureLetta()
+	if deps.LettaBlocks == nil {
+		deps.LettaBlocks = s.LettaBlocks
+	}
+	if deps.LettaSources == nil {
+		deps.LettaSources = s.LettaSources
+	}
+	if deps.LettaToolRules == nil {
+		deps.LettaToolRules = s.LettaToolRules
+	}
+	deps.Handoff = func(hctx context.Context, htc core.ToolContext, to, task, bounds, expected string) (string, error) {
+		return s.handoff(hctx, htc, to, task, bounds, expected, depth)
+	}
+	deps.SpawnSubagent = func(sctx context.Context, stc core.ToolContext, task, expected string, readOnly bool) (string, error) {
+		return s.spawnSubagent(sctx, stc, task, expected, readOnly, depth)
+	}
+	deps.ToolSelector = s.makeToolSelector(ctx, acct)
+	if deps.RequestApproval == nil {
+		deps.RequestApproval = s.RequestApproval
+	}
+	if deps.NotifyOperator == nil {
+		deps.NotifyOperator = s.NotifyOperator
+		if deps.NotifyOperatorMessage == nil {
+			deps.NotifyOperatorMessage = s.NotifyOperatorMessage
+		}
+		if deps.SendOperatorQuestion == nil {
+			deps.SendOperatorQuestion = s.SendOperatorQuestion
+		}
+	}
+	if deps.NotifyMemoryReview == nil {
+		deps.NotifyMemoryReview = s.NotifyMemoryReview
+	}
+
+	// Tool selection sees the whole debounced batch, not only the turn
+	// target's single message (a multi-part request may only make sense
+	// when all parts are read together).
+	toolQuery := query
+	if opts.overridePrompt == "" {
+		if bt := strings.TrimSpace(turnUserText(msg, opts)); bt != "" {
+			toolQuery = bt
+		}
+	}
+	toolList := toolRegistry{deps: deps, tc: tc}.ToolsForQuery(toolQuery)
+
+	s.setActive(acct.ID, activeRun{ChatID: msg.ChatID, Initiator: initiator, RunID: runID})
+	defer s.clearActive(acct.ID, runID)
+
+	prevToolStart, prevToolEnd := deps.OnToolStart, deps.OnToolEnd
+	deps.OnToolStart = func(rID, toolName, argsJSON string) {
+		if rID == runID {
+			s.noteToolStart(runID, toolName)
+		}
+		if prevToolStart != nil {
+			prevToolStart(rID, toolName, argsJSON)
+		}
+	}
+	deps.OnToolEnd = func(rID, toolName, argsJSON, result string, toolErr error, durMS int64) {
+		if rID == runID {
+			s.noteToolEnd(runID, toolName)
+		}
+		if prevToolEnd != nil {
+			prevToolEnd(rID, toolName, argsJSON, result, toolErr, durMS)
+		}
+	}
+	defer s.noteToolEnd(runID, "")
+	if s.Jobs != nil {
+		deps.OnMemoryEdit = func(rID string) {
+			if rID == runID {
+				s.Jobs.RecordMemoryEdit(runID, 1)
+			}
+		}
 		deps.OnToolStart = func(rID, toolName, argsJSON string) {
 			if rID != runID {
 				return
@@ -790,25 +1110,43 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		}
 	}
 
-	// Interactive chats get short progress lines the model writes
-	// alongside tool calls; unattended / handoff runs never do.
+	// Interactive chats report progress according to session mode:
+	//   - Simple ReAct: put a 👀 reaction on the triggering message, send only final answer.
+	//   - Plan-Execute / long: send one start message, edit it in-place per stage, send final as NEW message.
 	var progress *progressForwarder
 	if !isUnattended(initiator) && !opts.suppressSend && msg.MsgID > 0 {
 		rt := 0
 		if msg.ChatType != "private" || msg.ReplyToID > 0 || msg.Mentioned {
 			rt = msg.MsgID
 		}
-		progress = &progressForwarder{s: s, acct: acct, msg: msg, replyTo: rt, now: time.Now}
+		progress = &progressForwarder{
+			s:           s,
+			acct:        acct,
+			msg:         msg,
+			replyTo:     rt,
+			sessionMode: opts.sessionMode,
+			now:         time.Now,
+		}
+		defer progress.close()
+		switch opts.sessionMode {
+		case SessionModeReact:
+			progress.startReaction(ctx)
+		case SessionModePlanExecute:
+			progress.startProgressMessage(ctx, opts.ackText, opts.taskSummary)
+		}
 	}
 	hooks := &agent.RunHooks{
-		DrainSteering:     opts.drainSteering,
-		Background:        isUnattended(initiator),
-		CheckLoopStop:     func() string { return deps.LoopStopReason(runID) },
+		DrainSteering: opts.drainSteering,
+		Background:    isUnattended(initiator),
+		CheckLoopStop: func() string { return deps.LoopStopReason(runID) },
+		Delegate: &agent.DelegateGuard{Available: cursorHandoffAvailable(tc) && toolListHas(toolList, "cursor_task"),
+			Immediate: delegateImmediate, Candidate: delegateCandidate},
 		ContextTokenLimit: limit,
 		Summarize: func(sctx context.Context, text string) (string, error) {
-			return s.generateUtility(sctx, acct,
-				"Summarize these earlier conversation turns concisely, preserving key facts, IDs, errors, and decisions.",
-				text)
+			return s.generateUtility(sctx, acct, letta.SelfSummarizerSystemPrompt, text)
+		},
+		OnPreEvictionSave: func(sctx context.Context, evicting []*agent.Message) {
+			s.preEvictionSaveMessages(sctx, acct, msg.ChatID, msg.ChatType, evicting)
 		},
 	}
 	if progress != nil {
@@ -818,18 +1156,24 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	if strings.TrimSpace(planQuery) == "" {
 		planQuery = query
 	}
-	hooks.PlanExec = &agent.PlanExecConfig{
-		Enabled:          true,
-		UserQuery:        planQuery,
-		HasCursorOutcome: func() bool { return deps.HasCursorOutcome(runID) },
-		OnPlanEvent: func(_ context.Context, kind, detail string) {
-			if s.Jobs != nil {
-				s.Jobs.RecordStep(runID, int(currentIter.Load()), kind, "", detail, 0, false)
-			}
-			if kind == "plan_created" || kind == "plan_replan" || kind == "plan_early_finish" {
-				s.Store.LogChat("info", acct.ID, msg.ChatID, kind+": "+detail)
-			}
-		},
+	planEnabled := opts.sessionMode != SessionModeReact
+	if planEnabled {
+		hooks.PlanExec = &agent.PlanExecConfig{
+			Enabled:          true,
+			UserQuery:        planQuery,
+			HasCursorOutcome: func() bool { return deps.HasCursorOutcome(runID) },
+			OnPlanEvent: func(pctx context.Context, kind, detail string) {
+				if s.Jobs != nil {
+					s.Jobs.RecordStep(runID, int(currentIter.Load()), kind, "", detail, 0, false)
+				}
+				if kind == "plan_created" || kind == "plan_replan" || kind == "plan_early_finish" {
+					s.Store.LogChat("info", acct.ID, msg.ChatID, kind+": "+detail)
+				}
+				if progress != nil {
+					progress.onPlanEvent(pctx, kind, detail)
+				}
+			},
+		}
 	}
 	if s.Jobs != nil {
 		hooks.OnModelStart = func(_ context.Context, iter int, msgCount int) {
@@ -847,10 +1191,16 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 			if pt > 0 || ct > 0 {
 				parts = append(parts, fmt.Sprintf("tokens=%d/%d", pt, ct))
 			}
+			if pt > 0 {
+				s.Jobs.RecordContextTokens(runID, pt)
+			}
 			s.Jobs.RecordStep(runID, iter, "model_end", "", strings.Join(parts, " · "), durMS, false)
 			if strings.TrimSpace(content) != "" && len(toolCalls) > 0 {
 				s.Jobs.RecordStep(runID, iter, "assistant_text", "", content, 0, false)
 			}
+		}
+		hooks.OnReasoning = func(_ context.Context, iter int, reasoning string) {
+			s.Jobs.RecordStepWithReasoning(runID, iter, "thought", "", "內心獨白", reasoning, 0, false)
 		}
 	}
 	if cursorOutcomeTestHook != nil {
@@ -876,8 +1226,21 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		// A cursor_task that was running when the run died (timeout,
 		// kill) must not vanish silently: tell the chat what Cursor
 		// produced, or that it failed.
+		cursorNotified := false
 		if co, ok := deps.TakeCursorOutcome(runID); ok && !opts.suppressSend && msg.MsgID > 0 {
-			s.sendCursorOutcomeAfterFailure(acct, msg, co, progress)
+			s.sendCursorOutcomeAfterFailure(ctx, acct, msg, co, progress)
+			cursorNotified = true
+		}
+		// Never leave an interactive chat completely silent on a hard timeout.
+		isCanceled := (ctx.Err() == context.Canceled && parentCtx.Err() == nil) || errors.Is(err, context.Canceled)
+		isTimeout := errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)
+		if !cursorNotified && !isCanceled && isTimeout && !opts.suppressSend && msg.MsgID > 0 && !isUnattended(initiator) {
+			s.sendTimeoutFallback(ctx, acct, msg, progress, runID)
+		}
+		// Other terminal failures (e.g. repeated empty choices or a
+		// provider error) must not leave an interactive chat silent.
+		if !cursorNotified && !isCanceled && !isTimeout && !opts.suppressSend && msg.MsgID > 0 && !isUnattended(initiator) {
+			s.sendFailureFallback(acct, msg, progress)
 		}
 		return "", err
 	}
@@ -886,14 +1249,34 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 			fmt.Sprintf("agent run wrapped up early (stop_reason=%s, tool_calls=%d)", res.StopReason, res.ToolCalls))
 	}
 	text := strings.TrimSpace(res.Text)
+	cursorRan := false
+	promiseUnfulfilled := false
 	// Cursor handoff: when this turn dispatched cursor_task, the chat gets
 	// a short summary of Cursor's result instead of Cursor's long report
 	// or the chat model's own text.
 	if co, ok := deps.TakeCursorOutcome(runID); ok {
+		cursorRan = true
 		if ct := s.summarizeCursorOutcome(ctx, acct, co); ct != "" {
 			text = ct
 		}
 	}
+
+	// Promise check: a reply that says the work will be / was handed to
+	// Cursor while cursor_task never ran is either delegated for real or
+	// rewritten to say it has not been handed off yet.
+	if !cursorRan && text != "" && text != "HEARTBEAT_OK" {
+		var forced bool
+		text, promiseUnfulfilled, forced = s.promiseCheck(ctx, acct, deps, tc, runID, text, delegateCandidate || delegateImmediate, cursorRan)
+		if forced {
+			cursorRan = true
+			if co, ok := deps.TakeCursorOutcome(runID); ok {
+				if ct := s.summarizeCursorOutcome(ctx, acct, co); ct != "" {
+					text = ct
+				}
+			}
+		}
+	}
+	cutoff := res.StopReason != ""
 
 	// Stop-check: unattended runs that hand work back to a human
 	// without using tools get pushed back at most twice (nudge is not
@@ -923,8 +1306,42 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		}
 	}
 
+	// Safety net: a browser run that stopped on a captcha / human-only step
+	// without calling browser_handoff gets the remote browser button sent
+	// into this chat automatically, so the user can take over directly.
+	if !isUnattended(initiator) && !opts.suppressSend && msg.MsgID > 0 && deps != nil {
+		used, captcha, retryStopped, called := deps.BrowserHandoffState(runID)
+		if used && !called && (captcha != "" || retryStopped) {
+			reason := "captcha"
+			if captcha == "" {
+				reason = "verification"
+			}
+			hctx, hcancel := context.WithTimeout(context.Background(), 20*time.Second)
+			out, herr := tools.SendBrowserHandoff(hctx, deps, tc, reason, "")
+			hcancel()
+			if herr != nil || strings.Contains(out, "unavailable") || strings.Contains(out, "尚未能") {
+				s.Store.LogChat("warn", acct.ID, msg.ChatID, fmt.Sprintf("auto browser_handoff not delivered: err=%v out=%s", herr, truncateRunes(out, 200)))
+			} else {
+				s.Store.LogChat("info", acct.ID, msg.ChatID, "auto browser_handoff sent after human-only browser step (captcha="+captcha+")")
+				if !strings.Contains(text, "按鈕") {
+					text = strings.TrimSpace(text) + "\n\n這邊有一步我自己過不了，你點上面那個開啟機器人瀏覽器的按鈕接手一下，弄好跟我說，我再接著處理。"
+				}
+			}
+		}
+	}
+
 	jobStatus = "done"
 	jobReply = text
+	if promiseUnfulfilled {
+		jobStatus = "incomplete"
+		jobErrText = "回覆提到交給 Cursor，但 cursor_task 沒有執行"
+	} else if cutoff && !cursorRan {
+		jobStatus = "incomplete"
+		jobErrText = "reached limit, wrapped up early (stop_reason=" + res.StopReason + ")"
+	}
+	if progress != nil && (cutoff || promiseUnfulfilled) {
+		progress.markNotDone()
+	}
 	if text == "" || text == "HEARTBEAT_OK" {
 		return text, nil
 	}
@@ -956,13 +1373,9 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		}
 	}
 	s.maybeCompact(ctx, acct, msg.ChatID)
-	// Auto-learning: operator conversations only, async after reply.
-	if !opts.skipLearning && msg.IsOperator {
-		go func() {
-			lctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-			defer cancel()
-			s.learnFromRun(lctx, acct, msg, text)
-		}()
+	// Q5 B: Sleep-time background consolidation replaces per-turn learnFromRun.
+	if !opts.skipLearning {
+		s.recordSleepTimeTurn(acct, msg.ChatID, msg.ChatType)
 	}
 	return text, nil
 }
@@ -1066,13 +1479,13 @@ func (s *Service) buildHistoryCtx(ctx context.Context, acct *Account, msg core.I
 	return s.buildHistoryBatch(ctx, acct, msg, nil)
 }
 
-func (s *Service) buildHistoryBatch(ctx context.Context, acct *Account, msg core.IncomingMessage, batch []core.IncomingMessage) []*agent.Message {
+func (s *Service) buildHistoryBatch(ctx context.Context, acct *Account, msg core.IncomingMessage, batch []core.IncomingMessage, subagentRunID ...string) []*agent.Message {
 	var out []*agent.Message
 	sum, upTo := s.Memory.GetSummary(acct.ID, msg.ChatID)
 	if sum != "" {
 		out = append(out, agent.UserMessage("[先前對話摘要，僅供參考]\n"+sum))
 	}
-	if mems := s.Memory.ApprovedFor(acct.ID, msg.ChatID, msg.ChatType); len(mems) > 0 {
+	if mems := s.prefixMemories(acct, msg.ChatID, msg.ChatType); len(mems) > 0 {
 		out = append(out, agent.UserMessage(memoryContextMessage(mems)))
 	}
 	// Every message after the summary point, not a sliding "latest 40":
@@ -1131,7 +1544,17 @@ func (s *Service) buildHistoryBatch(ctx context.Context, acct *Account, msg core
 	// so the prefix [system, summary, memories, history incl. the
 	// previous turns] stays byte-identical across turns and providers'
 	// automatic prefix caches keep hitting.
-	if tail := s.turnTailContext(acct, msg, batch); tail != "" {
+	tail := s.turnTailContext(acct, msg, batch, subagentRunID...)
+	// Retrieval mode: Top-K relevant memories go into the volatile tail,
+	// AFTER all history (and after an override prompt such as a routine
+	// task, see runAgent), so the stable prefix is unchanged by retrieval.
+	if rb := s.retrievedMemoryBlock(ctx, acct, msg.ChatID, msg.ChatType, turnQueryText(msg, batch)); rb != "" {
+		if tail != "" {
+			tail += "\n"
+		}
+		tail += rb
+	}
+	if tail != "" {
 		out = append(out, agent.UserMessage(tail))
 	}
 	return out
@@ -1139,7 +1562,7 @@ func (s *Service) buildHistoryBatch(ctx context.Context, acct *Account, msg core
 
 // turnTailContext renders the per-turn volatile context: mention markers
 // for the current batch followed by the speaker identity block.
-func (s *Service) turnTailContext(acct *Account, msg core.IncomingMessage, batch []core.IncomingMessage) string {
+func (s *Service) turnTailContext(acct *Account, msg core.IncomingMessage, batch []core.IncomingMessage, subagentRunID ...string) string {
 	var parts []string
 	cur := batch
 	if len(cur) == 0 {
@@ -1159,6 +1582,13 @@ func (s *Service) turnTailContext(acct *Account, msg core.IncomingMessage, batch
 	if pc := s.personContextBatch(acct, msg, batch); pc != "" {
 		parts = append(parts, pc)
 	}
+	// Mutable Letta core memory blocks (including persona, working_notes, shared blocks)
+	// live in the volatile tail so edits never invalidate the cached prompt prefix.
+	if _, mutable := s.lettaBlocksSplit(acct, msg.ChatID, subagentRunID...); len(mutable) > 0 {
+		if xml := letta.CompileBlocks(mutable, true); xml != "" {
+			parts = append(parts, xml)
+		}
+	}
 	// Focus block goes last so the tail still starts with the identity
 	// block (prompt-cache tests and layout rely on that marker).
 	if focus := s.groupTurnFocus(msg, batch); focus != "" {
@@ -1177,17 +1607,52 @@ const (
 	historyKeepVerbatim = 10
 )
 
-// maybeCompact folds older messages into the chat summary once the
-// messages after the summary point reach historyCompressAt.
+// maybeCompact implements Letta sliding-window compaction + self-summarizer (Q4 B).
+// It evicts older messages once either message count or estimated token usage
+// crosses the model threshold, rolling them into the persisted chat summary.
 func (s *Service) maybeCompact(ctx context.Context, acct *Account, chatID int64) {
-	s.compact(ctx, acct, chatID, historyKeepVerbatim, historyCompressAt)
+	prev, upTo := s.Memory.GetSummary(acct.ID, chatID)
+	old, err := s.Memory.After(acct.ID, chatID, upTo)
+	if err != nil || len(old) <= historyKeepVerbatim {
+		return
+	}
+	th := s.contextThreshold(acct)
+	estTokens := letta.EstimateTokens(prev)
+	sliding := make([]letta.SlidingMsg, len(old))
+	for i, e := range old {
+		tok := letta.EstimateTokens(e.Content) + 4
+		estTokens += tok
+		sliding[i] = letta.SlidingMsg{Role: e.Role, Tokens: tok}
+	}
+	// Trigger when either unified token budget reaches compaction threshold or raw message count >= historyCompressAt.
+	if estTokens < th.CompactionTokens() && len(old) < historyCompressAt {
+		return
+	}
+	start, end := letta.SelectEvictionCutoff(sliding, th.KeepFraction, historyKeepVerbatim)
+	if end <= start || end > len(old) {
+		return
+	}
+	toSummarize := old[start:end]
+	chatType := defaultChatScope("", chatID)
+	// Pre-eviction memory-pressure save pass: give sleep-time consolidation a
+	// chance to persist important facts before these messages are evicted.
+	s.preEvictionMemorySave(ctx, acct, chatID, chatType, toSummarize)
+
+	var transcript strings.Builder
+	for _, e := range toSummarize {
+		fmt.Fprintf(&transcript, "%s: %s\n", e.Sender, e.Content)
+	}
+	payload := letta.FormatSelfSummaryInput(prev, transcript.String())
+	out, err := s.generateUtility(ctx, acct, letta.SelfSummarizerSystemPrompt, payload)
+	if err != nil || strings.TrimSpace(out) == "" {
+		return
+	}
+	_ = s.Memory.SetSummary(acct.ID, chatID, toSummarize[len(toSummarize)-1].ID, strings.TrimSpace(out))
 }
 
-// compact summarizes all but the last keepRecent messages after the
-// summary point (when at least minOld such messages exist) into the
-// chat summary. A batch that jumps past the threshold is handled the
-// same way: everything except the newest keepRecent is summarized.
-func (s *Service) compact(ctx context.Context, acct *Account, chatID int64, keepRecent, minOld int) {
+// compactWithSelfSummarizer replaces the legacy emergency compact() path using
+// Letta's self-summarizer prompt plus a pre-eviction memory-save pass.
+func (s *Service) compactWithSelfSummarizer(ctx context.Context, acct *Account, chatID int64, chatType string, keepRecent, minOld int) {
 	prev, upTo := s.Memory.GetSummary(acct.ID, chatID)
 	old, err := s.Memory.After(acct.ID, chatID, upTo)
 	if err != nil {
@@ -1196,28 +1661,19 @@ func (s *Service) compact(ctx context.Context, acct *Account, chatID int64, keep
 	if len(old) < minOld || len(old) <= keepRecent {
 		return
 	}
-	var sb strings.Builder
-	if prev != "" {
-		sb.WriteString("既有摘要（請完整併入新摘要，不要遺漏其中的事實、決定與待辦）:\n" + prev + "\n\n")
-	}
 	toSummarize := old[:len(old)-keepRecent]
-	sb.WriteString("要併入摘要的較舊對話（依時間順序）:\n")
+	s.preEvictionMemorySave(ctx, acct, chatID, chatType, toSummarize)
+	var transcript strings.Builder
 	for _, e := range toSummarize {
-		fmt.Fprintf(&sb, "%s: %s\n", e.Sender, e.Content)
+		fmt.Fprintf(&transcript, "%s: %s\n", e.Sender, e.Content)
 	}
-	out, err := s.generateUtility(ctx, acct, historySummaryPrompt, sb.String())
+	payload := letta.FormatSelfSummaryInput(prev, transcript.String())
+	out, err := s.generateUtility(ctx, acct, letta.SelfSummarizerSystemPrompt, payload)
 	if err != nil || strings.TrimSpace(out) == "" {
 		return
 	}
 	_ = s.Memory.SetSummary(acct.ID, chatID, toSummarize[len(toSummarize)-1].ID, strings.TrimSpace(out))
 }
-
-// historySummaryPrompt is the utility-model instruction for folding old
-// messages (and the previous summary) into the stored chat summary.
-const historySummaryPrompt = "把「既有摘要」和「較舊對話」合併壓縮成一份簡潔的對話摘要。" +
-	"保留事實、已做出的決定、待辦事項、未解決的問題，以及人名、數字、路徑、分支等具體資訊。" +
-	"既有摘要裡仍然有效的內容要保留；若較新的對話與較舊內容或既有摘要衝突，以較新的內容為準。" +
-	"只輸出摘要本身，不要加前言。"
 
 // sendBubbles splits text into natural consecutive short messages and
 // returns the Telegram message ID of the first sent bubble (0 on error).
@@ -1235,6 +1691,7 @@ func (s *Service) sendBubblesPaced(ctx context.Context, accountID string, chatID
 		return 0
 	}
 	b, ok := s.BridgeFor(accountID)
+	text = core.SanitizeOutgoingText(text)
 	if !ok || text == "" {
 		return 0
 	}
@@ -1253,7 +1710,13 @@ func (s *Service) sendBubblesPaced(ctx context.Context, accountID string, chatID
 		sendTyping := func() { _ = b.SendTyping(ctx, chatID) }
 		switch {
 		case i == 0 && paced:
-			if !typingFor(ctx, sendTyping, typingDuration(p, len([]rune(text)))) {
+			// The refresher already showed typing while thinking: stop it
+			// right before sending and skip the extra pre-send typing wait.
+			if stopTypingBeforeDelivery(ctx) {
+				if ctx.Err() != nil {
+					return firstID
+				}
+			} else if !typingFor(ctx, sendTyping, typingDuration(p, len([]rune(text)))) {
 				return firstID
 			}
 		case i > 0:
@@ -1345,4 +1808,104 @@ func (s *Service) RequestApproval(ctx context.Context, accountID, kind, payload 
 	s.SetApprovalMeta(id, accountID, chatID, "")
 	_ = s.NotifyOperator(ctx, accountID, confirmationCard(kind, id, payload))
 	return id, nil
+}
+
+const timeoutFallbackNotice = "這題處理太久逾時了，我先停下來。你可以稍後再問一次，或把問題拆小一點、補充關鍵線索讓我重查。"
+
+const failureFallbackNotice = "這次處理失敗了，模型服務暫時沒有正常回應。請稍後再問我一次。"
+
+// partialFindingsFromJob collects the latest useful intermediate findings
+// (completed plan step results or assistant progress text) recorded for a
+// job, so a timeout notice can include what was already found.
+func (s *Service) partialFindingsFromJob(runID string) string {
+	if s.Jobs == nil || runID == "" {
+		return ""
+	}
+	_, steps, err := s.Jobs.GetJob(runID)
+	if err != nil {
+		return ""
+	}
+	var planResults []string
+	lastAssistant := ""
+	for _, st := range steps {
+		switch st.Kind {
+		case "plan_step_end":
+			if i := strings.Index(st.Summary, "\nresult:\n"); i >= 0 {
+				if r := strings.TrimSpace(st.Summary[i+len("\nresult:\n"):]); r != "" {
+					planResults = append(planResults, r)
+				}
+			}
+		case "assistant_text":
+			if t := strings.TrimSpace(st.Summary); t != "" {
+				lastAssistant = t
+			}
+		}
+	}
+	var out string
+	if len(planResults) > 0 {
+		if len(planResults) > 3 {
+			planResults = planResults[len(planResults)-3:]
+		}
+		out = strings.Join(planResults, "\n\n")
+	} else {
+		out = lastAssistant
+	}
+	out = strings.TrimSpace(out)
+	if r := []rune(out); len(r) > 1200 {
+		out = string(r[:1200]) + "…"
+	}
+	return out
+}
+
+// sendTimeoutFallback sends a short, polite notice when an interactive turn
+// hits the hard timeout before producing a final reply, so the chat is not
+// left completely silent. When intermediate findings were recorded they are
+// included. Uses a fresh context because turnCtx has expired.
+func (s *Service) sendTimeoutFallback(turnCtx context.Context, acct *Account, msg core.IncomingMessage, progress *progressForwarder, runID string) {
+	stopTypingBeforeDelivery(turnCtx)
+	notice := timeoutFallbackNotice
+	if found := s.partialFindingsFromJob(runID); found != "" {
+		notice = "這題處理太久逾時了，我先停下來。目前已經查到的部分：\n" + found + "\n\n要我接著查的話，再跟我說一聲就可以。"
+	}
+	fctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	var sentID int
+	if progress != nil && progress.hasMessage() {
+		sentID = progress.deliverFailure(fctx, notice, true)
+	} else {
+		replyTo := 0
+		if msg.MsgID > 0 && (msg.ChatType != "private" || msg.ReplyToID > 0 || msg.Mentioned) {
+			replyTo = msg.MsgID
+		}
+		sentID = s.sendBubblesPaced(fctx, acct.ID, msg.ChatID, notice, replyTo, false)
+	}
+	if s.Memory != nil {
+		_ = s.Memory.Record(acct.ID, msg.ChatID, msg.ChatType, 0, acct.Name, "assistant", notice, sentID)
+	}
+	if sentID != 0 {
+		s.noteTurnReplied(acct.ID, msg.ChatID)
+	}
+}
+
+// sendFailureFallback tells an interactive chat that a turn failed with a
+// non-timeout error, instead of staying silent.
+func (s *Service) sendFailureFallback(acct *Account, msg core.IncomingMessage, progress *progressForwarder) {
+	fctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	var sentID int
+	if progress != nil && progress.hasMessage() {
+		sentID = progress.deliverFailure(fctx, failureFallbackNotice, false)
+	} else {
+		replyTo := 0
+		if msg.MsgID > 0 && (msg.ChatType != "private" || msg.ReplyToID > 0 || msg.Mentioned) {
+			replyTo = msg.MsgID
+		}
+		sentID = s.sendBubblesPaced(fctx, acct.ID, msg.ChatID, failureFallbackNotice, replyTo, false)
+	}
+	if s.Memory != nil {
+		_ = s.Memory.Record(acct.ID, msg.ChatID, msg.ChatType, 0, acct.Name, "assistant", failureFallbackNotice, sentID)
+	}
+	if sentID != 0 {
+		s.noteTurnReplied(acct.ID, msg.ChatID)
+	}
 }

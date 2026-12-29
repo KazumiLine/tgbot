@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"tgagent/internal/core"
 	"tgagent/internal/secrets"
@@ -88,11 +90,85 @@ func searchToolsSpec() Spec {
 				}
 				out = append(out, e)
 			}
+			if loadedHint := loadedToolHint(query, catalog, loaded); loadedHint != "" && len(out) > 0 {
+				body, _ := jsonOut(out)
+				return loadedHint + "\nOther unloaded tools matching this query:\n" + body, nil
+			}
 			if len(out) == 0 {
-				return "no unloaded tools match; loaded tools are already available directly", nil
+				// Say explicitly whether the query names a tool that is
+				// already loaded, or no such tool is available at all, so the
+				// model does not keep searching or invent calls.
+				var loadedSpecs []Spec
+				for _, spec := range catalog {
+					if loaded[spec.Name] {
+						loadedSpecs = append(loadedSpecs, spec)
+					}
+				}
+				// Only an explicit tool name counts as "already loaded";
+				// loose keyword hits (e.g. "task") would be misleading.
+				seen := map[string]bool{}
+				var names []string
+				for _, tok := range queryTokens(query) {
+					for _, spec := range loadedSpecs {
+						if tok == strings.ToLower(spec.Name) && !seen[spec.Name] {
+							seen[spec.Name] = true
+							names = append(names, spec.Name)
+						}
+					}
+				}
+				if len(names) == 0 {
+					if hint := loadedToolHint(query, catalog, loaded); hint != "" {
+						return "no unloaded tools match this query. " + hint, nil
+					}
+				}
+				if len(names) > 0 {
+					return "no unloaded tools match this query. Already loaded and directly callable in this run: " +
+						strings.Join(names, ", ") + ". Call them directly; do not search again for them.", nil
+				}
+				return "no matching tool exists among the unloaded tools of this run. A tool that is not in your current tool list and is not found by search_tools is NOT available in this run (restricted by permissions, or it does not exist). Do not keep searching for it, do not look it up with web_search or memory_search, and do not call it via call_tool.", nil
 			}
 			return jsonOut(out)
 		}}
+}
+
+// loadedToolHint returns a hint when the query names (exactly, or via a
+// common alias such as "read" for file_read) a tool that is already loaded,
+// telling the model to call it directly instead of searching again.
+func loadedToolHint(query string, catalog []Spec, loaded map[string]bool) string {
+	aliases := map[string]string{
+		"read": "file_read", "cat": "file_read", "open": "file_read", "read_file": "file_read",
+		"ls": "file_list", "list_dir": "file_list", "write": "file_write", "write_file": "file_write",
+		"view": "view_image", "image_view": "view_image",
+	}
+	seen := map[string]bool{}
+	var names []string
+	check := func(tok string) {
+		for _, spec := range catalog {
+			if !loaded[spec.Name] {
+				continue
+			}
+			if tok == strings.ToLower(spec.Name) && !seen[spec.Name] {
+				seen[spec.Name] = true
+				names = append(names, spec.Name)
+			}
+		}
+		if target, ok := aliases[tok]; ok && loaded[target] && !seen[target] {
+			seen[target] = true
+			names = append(names, target)
+		}
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q != "" {
+		check(q)
+	}
+	for _, tok := range queryTokens(query) {
+		check(tok)
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	return "Already loaded and directly callable in this run: " + strings.Join(names, ", ") +
+		". Call " + strings.Join(names, " / ") + " directly now; do not search again for it."
 }
 
 func callToolSpec() Spec {
@@ -240,10 +316,124 @@ func askPersonSpec() Spec {
 		}}
 }
 
+const (
+	toolResultDefaultLimit   = 4000
+	toolResultMaxLimit       = 16000
+	toolResultGrepMaxMatches = 100
+)
+
+// sliceRunes slices s by [offset, offset+limit) in UTF-8 runes and returns
+// the slice, end rune offset, and total rune count.
+func sliceRunes(s string, offset, limit int) (string, int, int) {
+	if offset < 0 {
+		offset = 0
+	}
+	if limit < 0 {
+		limit = 0
+	}
+	startByte := -1
+	endByte := len(s)
+	idx := 0
+	for i := range s {
+		if idx == offset {
+			startByte = i
+		}
+		if idx == offset+limit {
+			endByte = i
+		}
+		idx++
+	}
+	total := idx
+	if offset >= total {
+		return "", total, total
+	}
+	if startByte < 0 {
+		startByte = 0
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	return s[startByte:endByte], end, total
+}
+
+func grepToolResult(result, pattern string, limit int) string {
+	re, err := regexp.Compile("(?i)" + pattern)
+	if err != nil {
+		re = regexp.MustCompile("(?i)" + regexp.QuoteMeta(pattern))
+	}
+	lines := strings.Split(result, "\n")
+	var matchIdx []int
+	totalMatches := 0
+	for i, line := range lines {
+		if re.MatchString(line) {
+			totalMatches++
+			if len(matchIdx) < toolResultGrepMaxMatches {
+				matchIdx = append(matchIdx, i)
+			}
+		}
+	}
+	if totalMatches == 0 {
+		return fmt.Sprintf("pattern %q matched 0 lines (total %d lines / %d runes)",
+			pattern, len(lines), utf8.RuneCountInString(result))
+	}
+	matchSet := make(map[int]bool, len(matchIdx))
+	for _, m := range matchIdx {
+		matchSet[m] = true
+	}
+	type hunk struct{ start, end int }
+	var hunks []hunk
+	for _, m := range matchIdx {
+		s := m - 1
+		if s < 0 {
+			s = 0
+		}
+		e := m + 1
+		if e >= len(lines) {
+			e = len(lines) - 1
+		}
+		if len(hunks) > 0 && s <= hunks[len(hunks)-1].end+1 {
+			if e > hunks[len(hunks)-1].end {
+				hunks[len(hunks)-1].end = e
+			}
+		} else {
+			hunks = append(hunks, hunk{s, e})
+		}
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "[grep pattern=%q: %d matches in %d lines", pattern, totalMatches, len(lines))
+	if totalMatches > len(matchIdx) {
+		fmt.Fprintf(&sb, ", showing first %d", len(matchIdx))
+	}
+	sb.WriteString("]\n")
+	for hi, h := range hunks {
+		if hi > 0 {
+			sb.WriteString("--\n")
+		}
+		for i := h.start; i <= h.end; i++ {
+			sep := "-"
+			if matchSet[i] {
+				sep = ":"
+			}
+			fmt.Fprintf(&sb, "%d%s %s\n", i+1, sep, lines[i])
+		}
+	}
+	out := strings.TrimSuffix(sb.String(), "\n")
+	if utf8.RuneCountInString(out) > limit {
+		out = truncateRunes(out, limit) + fmt.Sprintf("\n...[grep 結果超過 %d 字元已截斷，請縮小 pattern 或調整 limit]", limit)
+	}
+	return out
+}
+
 func toolResultReadSpec() Spec {
 	return Spec{Name: "tool_result_read", Category: CatChat, ReadOnly: true,
-		Desc:   "Read back the full text of a truncated tool result by its result_id",
-		Schema: objSchema(`"result_id":`+intProp("result_id from the truncation note"), "result_id"),
+		Desc: "Search (grep) or slice a truncated tool result by result_id. Prefer passing pattern or offset/limit instead of dumping the whole output.",
+		Schema: objSchema(
+			`"result_id":`+intProp("result_id from the truncation note")+
+				`,"pattern":`+strProp("optional case-insensitive regex or substring to grep matching lines with 1-based line numbers and context")+
+				`,"offset":`+intProp("optional 0-based rune offset for slicing (default 0)")+
+				`,"limit":`+intProp("optional max runes to return (default 4000, max 16000)"),
+			"result_id"),
 		Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
 			if d.Store == nil {
 				return "", fmt.Errorf("tool_result_read unavailable (no store)")
@@ -258,7 +448,33 @@ func toolResultReadSpec() Spec {
 			if err != nil {
 				return "", err
 			}
-			return result, nil
+			limit := int(argInt(args, "limit"))
+			if limit <= 0 {
+				limit = toolResultDefaultLimit
+			}
+			if limit > toolResultMaxLimit {
+				limit = toolResultMaxLimit
+			}
+			pattern := strings.TrimSpace(argStr(args, "pattern"))
+			if pattern != "" {
+				return grepToolResult(result, pattern, limit), nil
+			}
+			offset := int(argInt(args, "offset"))
+			if offset < 0 {
+				offset = 0
+			}
+			chunk, end, total := sliceRunes(result, offset, limit)
+			if offset == 0 && total <= limit {
+				return result, nil
+			}
+			if offset >= total {
+				return fmt.Sprintf("[offset=%d 超出結果長度（共 %d 字元）]", offset, total), nil
+			}
+			if end < total {
+				return fmt.Sprintf("%s\n...[顯示第 %d-%d 字元（共 %d 字元）；如需續讀請傳 offset=%d, limit=%d，或改用 pattern 搜尋]",
+					chunk, offset, end, total, end, limit), nil
+			}
+			return fmt.Sprintf("%s\n...[已達結尾：第 %d-%d 字元（共 %d 字元）]", chunk, offset, end, total), nil
 		}}
 }
 

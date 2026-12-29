@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"tgagent/internal/core"
+	"tgagent/internal/memory"
 )
 
 func needBridge(d *Deps) (core.Bridge, error) {
@@ -33,7 +34,11 @@ func telegramSpecs() []Spec {
 				if err != nil {
 					return "", err
 				}
-				id, err := b.SendText(ctx, argInt(args, "chat_id"), argStr(args, "text"), int(argInt(args, "reply_to")))
+				clean := core.SanitizeOutgoingText(argStr(args, "text"))
+				if clean == "" {
+					return "", fmt.Errorf("text is empty after sanitizing")
+				}
+				id, err := b.SendText(ctx, argInt(args, "chat_id"), clean, int(argInt(args, "reply_to")))
 				return fmt.Sprintf("sent msg_id=%d", id), err
 			}},
 		{Name: "tg_edit_message", Category: CatTelegram, Desc: "Edit a sent Telegram message",
@@ -43,7 +48,11 @@ func telegramSpecs() []Spec {
 				if err != nil {
 					return "", err
 				}
-				return "edited", b.EditText(ctx, argInt(args, "chat_id"), int(argInt(args, "msg_id")), argStr(args, "text"))
+				clean := core.SanitizeOutgoingText(argStr(args, "text"))
+				if clean == "" {
+					return "", fmt.Errorf("text is empty after sanitizing")
+				}
+				return "edited", b.EditText(ctx, argInt(args, "chat_id"), int(argInt(args, "msg_id")), clean)
 			}},
 		{Name: "tg_delete_message", Category: CatTelegram, Desc: "Delete Telegram message(s)",
 			Schema: objSchema(`"chat_id":`+intProp("chat id")+`,"msg_id":`+intProp("message id"), "chat_id", "msg_id"),
@@ -118,6 +127,41 @@ func telegramSpecs() []Spec {
 					return "", err
 				}
 				return jsonOut(hs)
+			}},
+		{Name: "tg_download_media", Category: CatTelegram, ConcurrentSafe: true,
+			Desc:   "Download a Telegram file or image attachment on demand by chat_id and msg_id. Returns local path and metadata for file_read or view_image.",
+			Schema: objSchema(`"chat_id":`+intProp("chat id")+`,"msg_id":`+intProp("message id")+`,"account_id":`+strProp("optional account id (defaults to current account)"), "chat_id", "msg_id"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				acctID := strings.TrimSpace(argStr(args, "account_id"))
+				var (
+					b   core.Bridge
+					err error
+				)
+				if acctID != "" && acctID != tc.AccountID {
+					if d.BridgeFor == nil {
+						return "", fmt.Errorf("telegram account %q is not available", acctID)
+					}
+					var ok bool
+					b, ok = d.BridgeFor(acctID)
+					if !ok || b == nil {
+						return "", fmt.Errorf("telegram account %q is not connected", acctID)
+					}
+				} else {
+					b, err = needBridge(d)
+					if err != nil {
+						return "", err
+					}
+				}
+				chatID := argInt(args, "chat_id")
+				msgID := int(argInt(args, "msg_id"))
+				if chatID == 0 || msgID <= 0 {
+					return "", fmt.Errorf("chat_id and positive msg_id are required")
+				}
+				dm, err := b.DownloadMedia(ctx, chatID, msgID)
+				if err != nil {
+					return "", err
+				}
+				return jsonOut(dm)
 			}},
 		{Name: "tg_send_photo", Category: CatTelegram, Desc: "Send a photo file to a chat",
 			Schema: objSchema(`"chat_id":`+intProp("chat id")+`,"path":`+strProp("local file path")+`,"caption":`+strProp("caption"), "chat_id", "path"),
@@ -205,7 +249,7 @@ func telegramSpecs() []Spec {
 
 func hostSpecs() []Spec {
 	return []Spec{
-		{Name: "bash", Category: CatHost, Desc: "Run a bash command on the host (destructive commands are blocked, sudo needs operator confirmation)",
+		{Name: "bash", Category: CatHost, Desc: "Run a bash command on the host to inspect or query the system: read the database (SQL SELECT), logs, services, files and source code; check system capabilities, accounts, roles and permissions, e.g. whether an account/admin can be added (destructive commands are blocked, sudo needs operator confirmation)",
 			Schema: objSchema(`"command":`+strProp("bash command")+`,"timeout_seconds":`+intProp("timeout, default 120"), "command"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
 				cmd := argStr(args, "command")
@@ -232,9 +276,13 @@ func hostSpecs() []Spec {
 				if timeout <= 0 {
 					timeout = 120 * time.Second
 				}
+				if timeout > bashToolExecTimeout {
+					timeout = bashToolExecTimeout
+				}
 				cctx, cancel := context.WithTimeout(ctx, timeout)
 				defer cancel()
 				c := exec.CommandContext(cctx, "bash", "-lc", cmd)
+				killProcessGroupOnCancel(c)
 				if d.Workspace != "" {
 					c.Dir = d.Workspace
 				}
@@ -248,21 +296,15 @@ func hostSpecs() []Spec {
 				}
 				return text, nil
 			}},
-		{Name: "file_read", Category: CatHost, ConcurrentSafe: true, Desc: "Read a local file",
+		{Name: "file_read", Category: CatHost, ConcurrentSafe: true,
+			Desc:   "Read a local file (supports text/code/JSON/CSV/MD/YAML/XML/HTML, Office .docx/.xlsx/.pptx, .pdf, .zip listing, image hints, and binary summaries)",
 			Schema: objSchema(`"path":`+strProp("file path"), "path"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
-				path, err := d.checkPath(argStr(args, "path"))
+				path, err := d.checkReadablePath(argStr(args, "path"))
 				if err != nil {
 					return "", err
 				}
-				b, err := os.ReadFile(path)
-				if err != nil {
-					return "", err
-				}
-				if len(b) > 30000 {
-					b = b[:30000]
-				}
-				return string(b), nil
+				return readFileSmart(ctx, path)
 			}},
 		{Name: "file_write", Category: CatHost, Desc: "Write a local file (creates parent dirs)",
 			Schema: objSchema(`"path":`+strProp("file path")+`,"content":`+strProp("content"), "path", "content"),
@@ -349,38 +391,57 @@ func webSpecs() []Spec {
 
 func memorySpecs() []Spec {
 	return []Spec{
-		{Name: "memory_propose", Category: CatChat, Desc: "Propose a long-term memory (needs operator approval before it takes effect)",
-			Schema: objSchema(`"content":`+strProp("fact to remember")+`,"scope":`+strProp("global|private|group"), "content"),
+		{Name: "memory_propose", Category: CatChat, Desc: "Save a long-term memory immediately (active right away; operator can review/delete afterward in Admin).",
+			Schema: objSchema(`"content":`+strProp("fact to remember")+`,"scope":`+strProp("private|group|global (default: current chat scope; use global only when explicitly requested by operator or clearly global)")+
+				`,"replaces_id":`+strProp("optional id of an existing approved memory that this entry supersedes immediately")+`,"tags":{"type":"array","items":{"type":"string"},"description":"optional tags"}`, "content"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
 				if d.Memory == nil {
 					return "", fmt.Errorf("memory unavailable")
 				}
-				scope := argStr(args, "scope")
-				if scope == "" {
-					scope = "global"
-				}
+				scope := resolveMemoryScope(argStr(args, "scope"), tc)
 				source := fmt.Sprintf("%s:%d:%s", tc.Initiator, tc.SenderID, tc.SenderName)
-				lt, err := d.Memory.Propose(tc.AccountID, scope, tc.ChatID, argStr(args, "content"), source)
-				if err != nil {
-					return "", err
+				replaces := strings.TrimSpace(argStr(args, "replaces_id"))
+				if replaces != "" {
+					if _, ok := d.Memory.ValidReplaceTarget(tc.AccountID, replaces, tc.ChatID, tc.ChatType); !ok {
+						replaces = ""
+					}
 				}
-				if d.MemoryGrant != nil && d.MemoryGrant(tc.AccountID, tc.ChatID, scope) {
-					_ = d.Memory.SetStatus(lt.ID, "approved")
-					return "approved by grant id=" + lt.ID, nil
+				var lt *memory.LongTerm
+				var err error
+				if replaces != "" {
+					lt, err = d.Memory.ProposeReplacing(tc.AccountID, scope, tc.ChatID, argStr(args, "content"), source, replaces)
+					if err != nil {
+						return "", err
+					}
+					_, _ = d.Memory.ApproveMemory(lt.ID)
+				} else {
+					lt, err = d.Memory.AddApprovedWithTags(tc.AccountID, scope, tc.ChatID, argStr(args, "content"), source, argStrSlice(args, "tags"))
+					if err != nil {
+						return "", err
+					}
 				}
-				if d.NotifyOperator != nil {
-					_ = d.NotifyOperator(ctx, tc.AccountID,
-						fmt.Sprintf("記憶待審 id=%s scope=%s\n%s\n回覆 approve %s [once|chat|always] 或 deny %s", lt.ID, scope, lt.Content, lt.ID, lt.ID))
-				}
-				return "proposed id=" + lt.ID, nil
+				d.Memory.EmbedMemoryAsync(lt.ID)
+				notifyMemoryEdited(d, tc, lt.ID, "archival", "memory_propose", lt.Content)
+				return "saved id=" + lt.ID, nil
 			}},
-		{Name: "memory_search", Category: CatChat, ReadOnly: true, Desc: "Search recorded conversation messages (full-text)",
-			Schema: objSchema(`"query":`+strProp("keywords"), "query"),
+		{Name: "memory_search", Category: CatChat, ReadOnly: true, Desc: "Full-text search of past conversation history/transcripts (chat messages) with optional roles, date range, and chat_id filters. Use archival_memory_search to search long-term memories.",
+			Schema: objSchema(`"query":`+strProp("keywords")+`,"roles":{"type":"array","items":{"type":"string"},"description":"optional role filter: user, assistant"}`+`,"start_date":`+strProp("optional YYYY-MM-DD or RFC3339 start")+`,"end_date":`+strProp("optional YYYY-MM-DD or RFC3339 end")+`,"chat_id":`+intProp("optional chat_id filter, 0=all chats")+`,"limit":`+intProp("max results, default 30")),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
 				if d.Memory == nil {
 					return "", fmt.Errorf("memory unavailable")
 				}
-				entries, err := d.Memory.SearchFTS(tc.AccountID, argStr(args, "query"), 30)
+				limit := int(argInt(args, "limit"))
+				if limit <= 0 {
+					limit = 30
+				}
+				opts := memory.SearchFTSOptions{
+					Roles:     argStrSlice(args, "roles"),
+					StartDate: argStr(args, "start_date"),
+					EndDate:   argStr(args, "end_date"),
+					ChatID:    argInt(args, "chat_id"),
+					Limit:     limit,
+				}
+				entries, err := d.Memory.SearchFTSFiltered(tc.AccountID, argStr(args, "query"), opts)
 				if err != nil {
 					return "", err
 				}
@@ -391,7 +452,7 @@ func memorySpecs() []Spec {
 
 func scheduleSpecs() []Spec {
 	return []Spec{
-		{Name: "schedule_create", Category: CatHost, Desc: "Create a scheduled task/reminder (recurring interval >=15m, 5-field cron_expr in Asia/Taipei e.g. '0 9 * * *', one-shot run_at e.g. '2026-12-22 09:00' or '+30m', event-triggered, or webhook). Delivers results to chat_id (0 = operator private chat).",
+		{Name: "schedule_create", Category: CatHost, Desc: "Create a scheduled task/reminder for periodic checks, reminders, or work at a set time. Choose one trigger: recurring interval_minutes (>=15), 5-field cron_expr (default timezone Asia/Taipei, e.g. '0 9 * * *'), one-shot run_at (e.g. '2026-12-22 09:00' or '+30m'), event trigger, or webhook. Delivers results to chat_id (0 = operator private chat). Manage existing schedules with schedule_list, schedule_update, schedule_toggle, schedule_trigger, schedule_delete.",
 			Schema: objSchema(
 				`"name":`+strProp("short task name")+
 					`,"kind":`+strProp("routine|proactive|heartbeat|goal (default routine)")+
@@ -501,7 +562,7 @@ func walletSpecs() []Spec {
 				}
 				return d.Wallet.BalancesJSON(ctx, argStr(args, "wallet_id"))
 			}},
-		{Name: "payment_propose", Category: CatWallet, Desc: "Propose a payment from a local hot wallet; operator must approve in private chat before anything is sent",
+		{Name: "payment_propose", Category: CatWallet, Desc: "Propose a payment from a local hot wallet; operator must approve in private chat before anything is sent. Use only when the operator explicitly asks to pay from the local hot wallet; by default payment requests use wallet_connect_request_payment",
 			Schema: objSchema(`"wallet_id":`+strProp("wallet id")+`,"asset":`+strProp("TRX|USDT|ETH|USDC")+`,"to_address":`+strProp("recipient")+`,"amount":`+strProp("decimal amount"), "wallet_id", "asset", "to_address", "amount"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
 				if d.Wallet == nil {
@@ -510,7 +571,7 @@ func walletSpecs() []Spec {
 				return d.Wallet.ProposeJSON(ctx, argStr(args, "wallet_id"), argStr(args, "asset"),
 					argStr(args, "to_address"), argStr(args, "amount"), tc.Initiator)
 			}},
-		{Name: "wallet_connect_request_payment", Category: CatWallet, Desc: "Request a crypto payment via WalletConnect v2 (no server private key needed). Sends QR code + MetaMask/Trust/OKX/TokenPocket deep links directly to Telegram so the user can connect and sign in their own wallet.",
+		{Name: "wallet_connect_request_payment", Category: CatWallet, Desc: "Preferred way to request a crypto payment or transfer: WalletConnect v2 (no server private key needed). Sends a QR code + MetaMask/Trust/OKX/TokenPocket deep links directly to Telegram so the user connects and signs in their own wallet. Track or cancel with wallet_connect_status, wallet_connect_list, wallet_connect_cancel. Never sign or spend from a hot wallet without confirmation.",
 			Schema: objSchema(
 				`"chain":`+strProp("eth|bsc|polygon|arbitrum|base|optimism|sepolia|tron")+
 					`,"token":`+strProp("ETH|USDT|USDC|BNB|POL|TRX (defaults to chain native asset)")+
@@ -544,7 +605,7 @@ func walletSpecs() []Spec {
 				return wc.WCStatusJSON(argStr(args, "id"))
 			}},
 		{Name: "wallet_connect_list", Category: CatWallet, ReadOnly: true, Desc: "List recent WalletConnect payment requests",
-			Schema: objSchema(`"limit":`+intProp("max items (default 20)")),
+			Schema: objSchema(`"limit":` + intProp("max items (default 20)")),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
 				if d.Wallet == nil {
 					return "", fmt.Errorf("wallet unavailable")

@@ -19,8 +19,9 @@ type personIn struct {
 	Username     *string         `json:"username"`
 	Role         *string         `json:"role"`
 	TrustLevel   *string         `json:"trust_level"`
-	PublicNotes  *string         `json:"public_notes"`
-	PrivateNotes *string         `json:"private_notes"`
+	PublicNotes  *string           `json:"public_notes"`
+	PrivateNotes *string           `json:"private_notes"`
+	Properties   map[string]string `json:"properties"`
 }
 
 func parseID(raw json.RawMessage) int64 {
@@ -31,7 +32,7 @@ func parseID(raw json.RawMessage) int64 {
 
 func (in personIn) patch() memory.PersonPatch {
 	return memory.PersonPatch{DisplayName: in.DisplayName, Username: in.Username, Role: in.Role,
-		TrustLevel: in.TrustLevel, PublicNotes: in.PublicNotes, PrivateNotes: in.PrivateNotes}
+		TrustLevel: in.TrustLevel, PublicNotes: in.PublicNotes, PrivateNotes: in.PrivateNotes, Properties: in.Properties}
 }
 
 func (s *Server) listPeople(w http.ResponseWriter, r *http.Request) {

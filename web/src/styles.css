@@ -292,6 +292,10 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
   background: var(--surface-2); border: 1px solid var(--border);
   padding: 1px 6px; border-radius: 6px; font-size: 12px; color: var(--text);
 }
+.plan-panel { margin-bottom: 12px; }
+.plan-list { margin: 0; padding-left: 22px; }
+.plan-list li { margin: 2px 0; }
+.step-row.is-dropped { opacity: 0.6; }
 .step-summary {
   margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--border);
   color: var(--text); max-height: 180px; overflow-y: auto;
@@ -300,4 +304,36 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 @media (max-width: 960px) {
   .jobs-split { grid-template-columns: 1fr; }
   .jobs-list { max-height: 360px; }
+}
+
+/* ---------- combined page tabs ---------- */
+.section-tabs {
+  max-width: 100%;
+  padding-bottom: 12px;
+  margin-bottom: 20px;
+  border-bottom: 1px solid var(--border);
+}
+.section-tabs .tab {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.section-tabs .tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.section-panel { min-width: 0; max-width: 100%; }
+
+@media (max-width: 860px) {
+  .topbar-grouped { flex-wrap: wrap; gap: 6px 8px; }
+  .topbar-grouped > strong { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; }
+  .topbar-grouped .topbar-spacer { display: none; }
+  .topbar-grouped .account-picker { min-width: 0; }
+  .topbar-grouped .account-picker select { max-width: 120px; }
+  .section-tabs { margin-bottom: 16px; }
+  .section-tabs .tab { padding: 7px 10px; }
+}
+
+.chat-settings-mobile { display: none; }
+@media (max-width: 860px) {
+  .chat-settings-mobile { display: block; margin-top: 8px; }
+  .chat-settings-desktop { display: none; }
+  .chat-table-wrap td:first-child { min-width: 100px; }
 }

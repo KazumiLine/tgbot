@@ -1,0 +1,1452 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>機器人遠端瀏覽器</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root {
+    --fg: var(--tg-theme-text-color, #f2f2f7);
+    --hint: var(--tg-theme-hint-color, #98989f);
+    --accent: var(--tg-theme-link-color, #0a84ff);
+    --glass: rgba(30, 30, 32, 0.72);
+    --glass-solid: #1c1c1e;
+    --pill: rgba(118, 118, 128, 0.28);
+    --pill-focus: rgba(118, 118, 128, 0.40);
+    --hairline: rgba(255, 255, 255, 0.10);
+    --stage-bg: #000;
+    --chrome-h: 104px;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --fg: var(--tg-theme-text-color, #1c1c1e);
+      --hint: var(--tg-theme-hint-color, #8e8e93);
+      --accent: var(--tg-theme-link-color, #007aff);
+      --glass: rgba(249, 249, 249, 0.74);
+      --glass-solid: #f2f2f7;
+      --pill: rgba(118, 118, 128, 0.12);
+      --pill-focus: rgba(255, 255, 255, 0.95);
+      --hairline: rgba(0, 0, 0, 0.08);
+      --stage-bg: #f2f2f7;
+    }
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: var(--stage-bg); color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "PingFang TC", "Noto Sans TC", sans-serif;
+    overflow: hidden; overscroll-behavior: none;
+    -webkit-font-smoothing: antialiased;
+  }
+  button { font-family: inherit; color: inherit; }
+
+  /* Full-bleed stage: the remote page fills the screen edge to edge. */
+  .stage {
+    position: fixed; inset: 0;
+    display: flex; align-items: flex-start; justify-content: center;
+    background: var(--stage-bg); overflow: hidden; touch-action: none;
+    padding-bottom: var(--chrome-h);
+  }
+  /* The remote screen always spans the full stage width. Its height follows the
+     image aspect ratio, so a keyboard-shrunk stage never narrows the picture;
+     the stage scrolls vertically instead (programmatically, to keep the focused
+     field above the keyboard). */
+  .stage.kb-open { overflow-y: auto; }
+  .stage.letterbox { align-items: center; }
+  #screen {
+    display: block; width: 100%; max-width: 100%; height: auto; max-height: none;
+    flex: 0 0 auto; touch-action: none; user-select: none;
+    -webkit-user-select: none; -webkit-user-drag: none; -webkit-touch-callout: none;
+    background: #fff;
+    transition: opacity 0.15s ease;
+  }
+  #screen.empty { opacity: 0; }
+
+  .tap-ripple {
+    position: fixed; width: 34px; height: 34px; margin-left: -17px; margin-top: -17px;
+    border-radius: 50%; background: rgba(120, 120, 128, 0.32);
+    pointer-events: none; animation: ripple 0.32s ease-out forwards; z-index: 30;
+  }
+  @keyframes ripple {
+    from { transform: scale(0.35); opacity: 0.9; }
+    to { transform: scale(1.25); opacity: 0; }
+  }
+
+  /* Tiny translucent status pill, only while connecting / reconnecting. */
+  .status-pill {
+    position: fixed; top: calc(env(safe-area-inset-top, 0px) + 10px); left: 50%;
+    transform: translateX(-50%);
+    display: flex; align-items: center; gap: 7px;
+    padding: 6px 12px; border-radius: 999px;
+    background: var(--glass); color: var(--fg);
+    -webkit-backdrop-filter: blur(20px) saturate(180%); backdrop-filter: blur(20px) saturate(180%);
+    border: 0.5px solid var(--hairline);
+    font-size: 12px; z-index: 25;
+    transition: opacity 0.25s ease, transform 0.25s ease;
+    max-width: 90vw;
+  }
+  .status-pill.hidden { opacity: 0; pointer-events: none; transform: translate(-50%, -8px); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: #ff9f0a; flex-shrink: 0; animation: pulse 1.2s ease-in-out infinite; }
+  .dot.err { background: #ff453a; animation: none; }
+  @keyframes pulse { 50% { opacity: 0.35; } }
+  .status-pill button {
+    border: none; background: var(--pill); color: var(--accent);
+    border-radius: 999px; font-size: 12px; padding: 3px 9px; cursor: pointer; display: none;
+  }
+
+  .overlay {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; text-align: center;
+    padding: 24px; background: var(--stage-bg); color: var(--fg); z-index: 20;
+  }
+  .overlay.hidden { display: none; }
+  .overlay h2 { margin: 0 0 8px; font-size: 17px; font-weight: 600; }
+  .overlay p { margin: 0 0 16px; font-size: 13px; color: var(--hint); line-height: 1.5; max-width: 320px; }
+  .overlay button {
+    display: none; border: none; border-radius: 12px; padding: 9px 18px;
+    background: var(--accent); color: #fff; font-size: 15px; font-weight: 600; cursor: pointer;
+  }
+
+  /* Bottom Safari-style chrome */
+  .chrome {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 15;
+    padding: 6px 10px calc(4px + env(safe-area-inset-bottom, 0px));
+    background: var(--glass);
+    -webkit-backdrop-filter: blur(20px) saturate(180%); backdrop-filter: blur(20px) saturate(180%);
+    border-top: 0.5px solid var(--hairline);
+    display: flex; flex-direction: column; gap: 2px;
+    transition: transform 0.2s ease;
+  }
+  @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+    .chrome, .status-pill { background: var(--glass-solid); }
+  }
+
+  /* Keyboard / text input drawer (collapsed by default) */
+  /* Live typing bar: a real native input so tapping a remote field raises the phone keyboard. */
+  .live-kb {
+    display: none; align-items: center; gap: 6px;
+    margin-bottom: 6px; padding-top: 2px;
+  }
+  .live-kb.show { display: flex; }
+  .live-input {
+    flex: 1; min-width: 0; height: 38px; padding: 0 12px;
+    border-radius: 10px; border: 1px solid transparent; background: var(--pill); color: var(--fg);
+    font-size: 16px; outline: none;
+  }
+  .live-kb.needs-tap .live-input { border-color: var(--accent); background: var(--pill-focus); }
+  .live-input:focus { border-color: var(--accent); }
+  .live-input::placeholder { color: var(--hint); }
+  .live-kb.needs-tap .live-input::placeholder { color: var(--accent); }
+  .live-done {
+    height: 38px; padding: 0 12px; border: none; border-radius: 10px;
+    background: var(--pill); color: var(--accent); font-size: 15px; font-weight: 600; cursor: pointer; flex-shrink: 0;
+  }
+
+  .drawer {
+    overflow: hidden; max-height: 0; opacity: 0;
+    transition: max-height 0.25s ease, opacity 0.2s ease, margin 0.25s ease;
+    margin-bottom: 0;
+  }
+  .drawer.open { max-height: 120px; opacity: 1; margin-bottom: 6px; }
+  .type-row { display: flex; gap: 6px; padding-top: 4px; }
+  .type-input {
+    flex: 1; min-width: 0; height: 38px; padding: 0 12px;
+    border-radius: 10px; border: none; background: var(--pill); color: var(--fg);
+    font-size: 16px; outline: none;
+  }
+  .type-input::placeholder { color: var(--hint); }
+  .send-btn {
+    height: 38px; padding: 0 14px; border: none; border-radius: 10px;
+    background: var(--accent); color: #fff; font-size: 15px; font-weight: 600; cursor: pointer; flex-shrink: 0;
+  }
+  .send-btn:active { opacity: 0.75; }
+  .keys-row { display: flex; gap: 6px; margin-top: 6px; }
+  .key-btn {
+    flex: 1; min-width: 0; height: 32px; border-radius: 8px; border: none;
+    background: var(--pill); color: var(--fg); font-size: 14px; cursor: pointer; padding: 0 4px;
+    box-shadow: 0 0.5px 0 rgba(0,0,0,0.25);
+  }
+  .key-btn:active { background: var(--accent); color: #fff; }
+
+  /* Row 1: floating pill URL bar */
+  .urlbar { display: flex; align-items: center; gap: 6px; height: 44px; }
+  .pill {
+    position: relative; flex: 1; min-width: 0; height: 40px;
+    border-radius: 12px; background: var(--pill);
+    display: flex; align-items: center; justify-content: center;
+    cursor: text; overflow: hidden;
+    transition: background 0.15s ease;
+  }
+  .pill-idle {
+    display: flex; align-items: center; justify-content: center; gap: 5px;
+    max-width: calc(100% - 84px); min-width: 0;
+    font-size: 15px; font-weight: 500; color: var(--fg);
+  }
+  .pill-idle .host { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pill-idle .lock { width: 12px; height: 12px; flex-shrink: 0; opacity: 0.85; }
+  .pill-idle .lock.insecure { display: none; }
+  .pill-reload {
+    position: absolute; right: 2px; top: 2px; width: 36px; height: 36px;
+    border: none; background: transparent; color: var(--fg); border-radius: 10px;
+    display: flex; align-items: center; justify-content: center; cursor: pointer; padding: 0;
+  }
+  .pill-reload:active { opacity: 0.5; }
+  .pill-reload.spin svg { animation: spin 0.8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .pill-edit { display: none; align-items: center; width: 100%; height: 100%; padding: 0 4px 0 12px; }
+  .pill.editing { background: var(--pill-focus); }
+  .pill.editing .pill-idle, .pill.editing .pill-reload { display: none; }
+  .pill.editing .pill-edit { display: flex; }
+  .url-input {
+    flex: 1; min-width: 0; height: 100%; border: none; background: transparent; color: var(--fg);
+    font-size: 16px; outline: none; padding: 0;
+  }
+  .url-input::placeholder { color: var(--hint); }
+  .url-cancel {
+    border: none; background: transparent; color: var(--accent); font-size: 15px; padding: 0 10px; height: 100%; cursor: pointer;
+  }
+  .url-cancel-out {
+    display: none; border: none; background: transparent; color: var(--accent); font-size: 16px; padding: 0 4px; cursor: pointer;
+  }
+  .urlbar.editing .url-cancel-out { display: block; }
+
+  /* Row 2: 5-icon toolbar */
+  .toolbar { display: flex; align-items: center; justify-content: space-around; height: 44px; }
+  @media (min-width: 700px) {
+    .toolbar { justify-content: center; gap: 36px; }
+    .toolbar .tb-btn { flex: 0 0 64px; }
+    .urlbar { max-width: 680px; width: 100%; margin: 0 auto; }
+  }
+  .tb-btn {
+    flex: 1; height: 44px; border: none; background: transparent; color: var(--accent);
+    display: flex; align-items: center; justify-content: center; cursor: pointer; padding: 0;
+    position: relative; border-radius: 10px;
+  }
+  .tb-btn:active { opacity: 0.45; }
+  .tb-btn.active { color: var(--fg); }
+  .tb-btn.active::after {
+    content: ""; position: absolute; inset: 6px 22%; border-radius: 8px; background: var(--pill); z-index: -1;
+  }
+  .tb-btn svg { width: 25px; height: 25px; display: block; }
+  #btnMode svg { margin-bottom: 7px; }
+  .tb-btn .chev { font-size: 34px; line-height: 1; font-weight: 300; margin-top: -4px; }
+  .mode-badge {
+    position: absolute; bottom: 3px; right: calc(50% - 22px);
+    font-size: 9px; font-weight: 600; color: var(--hint); letter-spacing: 0.2px;
+  }
+
+  .toast {
+    position: fixed; top: calc(env(safe-area-inset-top, 0px) + 48px); left: 50%; transform: translateX(-50%);
+    background: rgba(255, 69, 58, 0.92); color: #fff; padding: 7px 14px;
+    border-radius: 12px; font-size: 13px; z-index: 40; display: none; max-width: 90%;
+    -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
+  }
+  /* Transparent native input overlays: real <input>s sitting exactly over the
+     remote page's fields, so tapping a field raises the phone keyboard there. */
+  #inputLayer {
+    position: fixed; left: 0; top: 0; width: 0; height: 0;
+    pointer-events: none; z-index: 10; overflow: hidden;
+  }
+  #inputLayer.switching { display: none; }
+  .ov-input {
+    position: absolute; margin: 0; padding: 0 2px;
+    background: transparent !important; color: transparent !important;
+    -webkit-text-fill-color: transparent; caret-color: transparent;
+    border: none; outline: none; border-radius: 4px;
+    font-size: 16px; /* iOS zooms focused inputs smaller than 16px */
+    line-height: normal; pointer-events: auto;
+    -webkit-appearance: none; appearance: none;
+    box-shadow: none; resize: none; overflow: hidden;
+    touch-action: none;
+  }
+  .ov-input:focus { box-shadow: 0 0 0 2px rgba(10, 132, 255, 0.45); }
+  .ov-input::placeholder { color: transparent; }
+  .ov-input::selection { background: transparent; }
+  textarea.ov-input { white-space: pre; }
+
+  #screen.switching { opacity: 0.55; }
+  .tb-btn.switching { opacity: 0.5; }
+  .tb-btn.switching svg { animation: spin 0.9s linear infinite; }
+  .tb-btn:disabled { pointer-events: none; }
+</style>
+</head>
+<body>
+<div class="stage" id="stage">
+  <img id="screen" class="empty" alt="瀏覽器畫面" draggable="false">
+  <div id="inputLayer" aria-hidden="false"></div>
+  <div class="overlay" id="overlay">
+    <h2 id="overlayTitle">正在連接機器人瀏覽器…</h2>
+    <p id="overlayDesc">驗證 Telegram 身分並啟動即時畫面串流</p>
+    <button id="overlayRetry">重試連線</button>
+  </div>
+</div>
+
+<div class="status-pill" id="statusPill">
+  <span class="dot" id="statusDot"></span>
+  <span id="statusText">連線中…</span>
+  <button id="btnReconnect">重新連線</button>
+</div>
+
+<div class="chrome" id="chrome">
+  <div class="live-kb" id="liveKb">
+    <input class="live-input" id="liveInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="enter" placeholder="直接輸入…">
+    <button class="live-done" id="liveDone" type="button">完成</button>
+  </div>
+
+  <div class="drawer" id="drawer">
+    <form class="type-row" id="typeForm">
+      <input class="type-input" id="typeInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" placeholder="輸入文字或貼上帳密…">
+      <button class="send-btn" type="submit">送出</button>
+    </form>
+    <div class="keys-row">
+      <button class="key-btn" type="button" data-key="Enter">↵ Enter</button>
+      <button class="key-btn" type="button" data-key="Backspace">⌫</button>
+      <button class="key-btn" type="button" data-key="Tab">Tab</button>
+      <button class="key-btn" type="button" data-key="Escape">Esc</button>
+      <button class="key-btn" type="button" data-key="ArrowUp">↑</button>
+      <button class="key-btn" type="button" data-key="ArrowDown">↓</button>
+    </div>
+  </div>
+
+  <div class="urlbar" id="urlbar">
+    <form class="pill" id="urlForm" autocomplete="off">
+      <div class="pill-idle" id="pillIdle">
+        <svg class="lock" id="pillLock" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17 9h-1V7a4 4 0 0 0-8 0v2H7a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-8a2 2 0 0 0-2-2zm-7-2a2 2 0 0 1 4 0v2h-4V7z"/></svg>
+        <span class="host" id="pillHost">機器人瀏覽器</span>
+      </div>
+      <button class="pill-reload" id="pillReload" type="button" title="重新整理" aria-label="重新整理">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>
+      </button>
+      <div class="pill-edit">
+        <input class="url-input" id="urlInput" type="text" inputmode="url" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="搜尋或輸入網站名稱">
+      </div>
+    </form>
+    <button class="url-cancel-out" id="urlCancel" type="button">取消</button>
+  </div>
+
+  <div class="toolbar">
+    <button class="tb-btn" id="btnBack" type="button" title="上一頁" aria-label="上一頁"><span class="chev">‹</span></button>
+    <button class="tb-btn" id="btnForward" type="button" title="下一頁" aria-label="下一頁"><span class="chev">›</span></button>
+    <button class="tb-btn" id="btnKeyboard" type="button" title="鍵盤輸入" aria-label="鍵盤輸入">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="2.5" y="6" width="19" height="12" rx="2.5"/><path d="M6 9.5h.01M9.5 9.5h.01M13 9.5h.01M16.5 9.5h.01M6 12.5h.01M9.5 12.5h.01M13 12.5h.01M16.5 12.5h.01M8 15.2h8"/></svg>
+    </button>
+    <button class="tb-btn" id="btnMode" type="button" title="切換手機版／電腦版網站" aria-label="切換手機版／電腦版網站">
+      <svg id="modeIconMobile" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M11 18.5h2" stroke-linecap="round"/></svg>
+      <svg id="modeIconDesktop" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="display:none"><rect x="2.5" y="4" width="19" height="13" rx="2"/><path d="M8.5 20.5h7M12 17v3.5" stroke-linecap="round"/></svg>
+      <span class="mode-badge" id="modeBadge"></span>
+    </button>
+    <button class="tb-btn" id="btnReload" type="button" title="重新整理" aria-label="重新整理">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>
+    </button>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(function () {
+  const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+  if (tg) {
+    try { tg.ready(); tg.expand(); } catch (_) {}
+    try { if (typeof tg.disableVerticalSwipes === "function") tg.disableVerticalSwipes(); } catch (_) {}
+  }
+
+  const stage = document.getElementById("stage");
+  const screen = document.getElementById("screen");
+  const chrome = document.getElementById("chrome");
+  const urlbar = document.getElementById("urlbar");
+  const pill = document.getElementById("urlForm");
+  const pillHost = document.getElementById("pillHost");
+  const pillLock = document.getElementById("pillLock");
+  const pillReload = document.getElementById("pillReload");
+  const urlInput = document.getElementById("urlInput");
+  const urlCancel = document.getElementById("urlCancel");
+  const drawer = document.getElementById("drawer");
+  const typeInput = document.getElementById("typeInput");
+  const typeForm = document.getElementById("typeForm");
+  const statusPill = document.getElementById("statusPill");
+  const statusDot = document.getElementById("statusDot");
+  const statusText = document.getElementById("statusText");
+  const btnReconnect = document.getElementById("btnReconnect");
+  const overlay = document.getElementById("overlay");
+  const overlayTitle = document.getElementById("overlayTitle");
+  const overlayDesc = document.getElementById("overlayDesc");
+  const overlayRetry = document.getElementById("overlayRetry");
+  const btnKeyboard = document.getElementById("btnKeyboard");
+  const btnMode = document.getElementById("btnMode");
+  const modeIconMobile = document.getElementById("modeIconMobile");
+  const modeIconDesktop = document.getElementById("modeIconDesktop");
+  const modeBadge = document.getElementById("modeBadge");
+  const toast = document.getElementById("toast");
+
+  let ws = null;
+  let viewportW = 1280;
+  let viewportH = 800;
+  let currentMode = "";
+  let currentURL = "";
+  let pingTimer = null;
+  let reconnectTimer = null;
+  let fatalAuthError = false;
+  let toastTimer = null;
+  let modeSentForSocket = false;
+  let preferredMode = "";      // mode this client wants (device default or manual choice)
+  let manualMode = false;        // user explicitly toggled; reconnects keep it
+  let awaitingMode = "";         // mode we asked the server for and have not seen confirmed
+  let modeSwitching = false;     // manual toggle in flight
+  let modeSwitchTimer = null;
+  let lastGen = 0;
+  let frameSeq = 0;
+
+  function showToast(msg) {
+    toast.textContent = msg;
+    toast.style.display = "block";
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { toast.style.display = "none"; }, 3000);
+  }
+
+  function setStatus(state, text) {
+    statusDot.className = "dot" + (state === "err" ? " err" : "");
+    statusText.textContent = text;
+    btnReconnect.style.display = state === "err" && !fatalAuthError ? "inline-block" : "none";
+    // Connected: hide the pill entirely so the page is full-bleed.
+    statusPill.classList.toggle("hidden", state === "ok");
+  }
+
+  function showOverlay(title, desc, canRetry) {
+    overlayTitle.textContent = title;
+    overlayDesc.textContent = desc;
+    overlayRetry.style.display = canRetry ? "inline-block" : "none";
+    overlay.classList.remove("hidden");
+  }
+
+  function hideOverlay() { overlay.classList.add("hidden"); }
+
+  function sendCmd(obj) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    ws.send(JSON.stringify(obj));
+    return true;
+  }
+
+  // ---- Layout: reserve space for the floating bottom chrome ----
+  function syncChromeHeight() {
+    const h = Math.ceil(chrome.getBoundingClientRect().height);
+    document.documentElement.style.setProperty("--chrome-h", h + "px");
+  }
+  if (window.ResizeObserver) {
+    new ResizeObserver(syncChromeHeight).observe(chrome);
+  }
+  window.addEventListener("resize", syncChromeHeight);
+  syncChromeHeight();
+
+  // Largest layout height seen while no text field is focused = height without
+  // the on-screen keyboard. Mobile emulation height is always derived from it,
+  // so opening the keyboard never resizes the remote viewport.
+  let fullWinH = 0;
+  let fullWinW = 0;
+  let chromeBaseH = 0;
+
+  function localEditableFocused() {
+    const a = document.activeElement;
+    if (!a) return false;
+    const tag = (a.tagName || "").toLowerCase();
+    return tag === "input" || tag === "textarea" || !!a.isContentEditable;
+  }
+
+  function trackFullHeight() {
+    const w = Math.round(window.innerWidth);
+    const h = Math.round(window.innerHeight);
+    if (fullWinW && Math.abs(w - fullWinW) > 40) {
+      // Rotation / real width change: start over.
+      fullWinW = w; fullWinH = h; chromeBaseH = 0;
+      return;
+    }
+    fullWinW = w;
+    if (h > fullWinH) fullWinH = h;
+    else if (!localEditableFocused() && h >= fullWinH * 0.9) fullWinH = h;
+  }
+
+  function keyboardOpen() {
+    const h = Math.round(window.innerHeight);
+    const vv = window.visualViewport;
+    const vh = vv ? Math.round(vv.height) : h;
+    if (!fullWinH) return false;
+    return (h < fullWinH - 120 || vh < fullWinH - 120) && localEditableFocused();
+  }
+
+  function visibleArea() {
+    syncChromeHeight();
+    trackFullHeight();
+    const rect = stage.getBoundingClientRect();
+    const chromeH = chrome.getBoundingClientRect().height;
+    if (!localEditableFocused() && chromeH > 0) chromeBaseH = chromeH;
+    const baseChrome = chromeBaseH || chromeH;
+    const baseH = Math.max(window.innerHeight, fullWinH || 0);
+    return {
+      width: Math.max(1, Math.round(rect.width)),
+      height: Math.max(1, Math.round(baseH - baseChrome)),
+    };
+  }
+
+  function detectMobile() {
+    const p = tg && tg.platform ? String(tg.platform).toLowerCase() : "";
+    if (p === "ios" || p === "android" || p === "android_x") return true;
+    if (p === "tdesktop" || p === "macos" || p === "windows" || p === "linux") return window.innerWidth <= 640;
+    return window.innerWidth <= 640 || (navigator.maxTouchPoints > 1 && window.innerWidth <= 820);
+  }
+
+  function sendMode(mode, reload) {
+    const area = visibleArea();
+    const dpr = Math.min(window.devicePixelRatio || 2, 2);
+    let w = area.width, h = area.height;
+    if (mode === "mobile") {
+      w = Math.max(320, Math.min(480, w));
+      h = Math.max(500, Math.min(960, h));
+    }
+    return sendCmd({ type: "set_mode", mode: mode, width: w, height: h, dpr: mode === "mobile" ? dpr : 1, reload: !!reload });
+  }
+
+  function setModeSwitching(on) {
+    modeSwitching = on;
+    btnMode.disabled = on;
+    btnMode.classList.toggle("switching", on);
+    screen.classList.toggle("switching", on);
+    inputLayer.classList.toggle("switching", on);
+    clearTimeout(modeSwitchTimer);
+    if (on) {
+      setStatus("wait", preferredMode === "mobile" ? "切換到手機版…" : "切換到電腦版…");
+      modeSwitchTimer = setTimeout(() => finishModeSwitch(), 12000);
+    }
+  }
+
+  function finishModeSwitch() {
+    if (!modeSwitching) return;
+    setModeSwitching(false);
+    if (ws && ws.readyState === WebSocket.OPEN) setStatus("ok", "已連線");
+  }
+
+  function updateModeButton(mode) {
+    if (!mode) return;
+    currentMode = mode;
+    const mobile = mode === "mobile";
+    modeIconMobile.style.display = mobile ? "block" : "none";
+    modeIconDesktop.style.display = mobile ? "none" : "block";
+    modeBadge.textContent = mobile ? "手機版" : "電腦版";
+    btnMode.title = mobile ? "目前：手機版網站（點一下切換電腦版）" : "目前：電腦版網站（點一下切換手機版）";
+    stage.classList.toggle("letterbox", !mobile);
+  }
+
+  // ---- Coordinate mapping against the live viewport reported by the backend ----
+  function mapCoords(clientX, clientY) {
+    const rect = screen.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    const nx = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const ny = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+    return { x: Math.round(nx * viewportW), y: Math.round(ny * viewportH), scaleX: viewportW / rect.width, scaleY: viewportH / rect.height };
+  }
+
+  function showRipple(x, y) {
+    const el = document.createElement("div");
+    el.className = "tap-ripple";
+    el.style.left = x + "px";
+    el.style.top = y + "px";
+    document.body.appendChild(el);
+    setTimeout(() => el.remove(), 340);
+  }
+
+  function hostOf(url) {
+    try {
+      const u = new URL(url);
+      if (u.protocol === "about:") return "機器人瀏覽器";
+      return { host: u.hostname.replace(/^www\./, ""), secure: u.protocol === "https:" };
+    } catch (_) { return null; }
+  }
+
+  // showFrame applies a frame only after its image decoded, so the viewport
+  // size used for coordinate / overlay mapping always matches the picture.
+  function showFrame(msg) {
+    const seq = ++frameSeq;
+    const src = "data:image/jpeg;base64," + msg.data;
+    const apply = () => {
+      if (seq !== frameSeq) return;
+      screen.src = src;
+      screen.classList.remove("empty");
+      pillReload.classList.remove("spin");
+      updateMeta(msg, false);
+      hideOverlay();
+      if (modeSwitching && (!msg.mode || msg.mode === preferredMode)) finishModeSwitch();
+      positionInputLayer();
+    };
+    const pre = new Image();
+    pre.onload = apply;
+    pre.onerror = apply;
+    pre.src = src;
+    if (pre.complete && pre.naturalWidth) { pre.onload = null; apply(); }
+  }
+
+  function updateMeta(msg, fromState) {
+    const modeMismatch = !!(awaitingMode && msg.mode && msg.mode !== awaitingMode);
+    if (awaitingMode && msg.mode === awaitingMode && fromState) awaitingMode = "";
+    if (!modeMismatch) {
+      const w = msg.viewport_width || msg.width;
+      const h = msg.viewport_height || msg.height;
+      const changed = (w && w > 0 && w !== viewportW) || (h && h > 0 && h !== viewportH);
+      if (w && w > 0) viewportW = w;
+      if (h && h > 0) viewportH = h;
+      if (changed) positionInputLayer();
+      // While waiting for our requested mode, ignore the server's previous mode
+      // (e.g. the desktop default reported right after connecting).
+      if (msg.mode && !(awaitingMode && msg.mode !== awaitingMode)) updateModeButton(msg.mode);
+    }
+    if (msg.url) {
+      currentURL = msg.url;
+      const info = hostOf(msg.url);
+      if (info && typeof info === "object") {
+        pillHost.textContent = info.host || msg.url;
+        pillLock.classList.toggle("insecure", !info.secure);
+      } else {
+        pillHost.textContent = typeof info === "string" ? info : msg.url;
+      }
+      if (!pill.classList.contains("editing")) urlInput.value = msg.url;
+    }
+  }
+
+  // ---- On-screen keyboard: keep full width, keep the focused field visible ----
+  function updateKeyboardLayout() {
+    trackFullHeight();
+    const open = keyboardOpen();
+    stage.classList.toggle("kb-open", open);
+    // If the keyboard overlays the layout viewport instead of resizing it,
+    // lift the bottom chrome above the keyboard.
+    let inset = 0;
+    const vv = window.visualViewport;
+    if (vv && open) inset = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+    chrome.style.bottom = inset ? inset + "px" : "";
+    if (!open) {
+      if (stage.scrollTop) stage.scrollTop = 0;
+      positionInputLayer();
+      return;
+    }
+    keepFocusedFieldVisible();
+  }
+
+  function keepFocusedFieldVisible() {
+    const a = document.activeElement;
+    if (!a || !localEditableFocused()) return;
+    const r = a.getBoundingClientRect();
+    const chromeTop = chrome.getBoundingClientRect().top;
+    const vv = window.visualViewport;
+    let visibleBottom = chromeTop;
+    if (vv) visibleBottom = Math.min(visibleBottom, vv.offsetTop + vv.height);
+    const margin = 12;
+    if (r.bottom > visibleBottom - margin) {
+      stage.scrollTop += r.bottom - (visibleBottom - margin);
+    } else if (r.top < margin) {
+      stage.scrollTop += r.top - margin;
+    }
+    positionInputLayer();
+  }
+
+  // ---- Transparent native input overlays ----
+  const inputLayer = document.getElementById("inputLayer");
+  const overlayNodes = new Map(); // key -> {el, item, cx, cy, lastSent, composing, touched, skipUntil}
+  let overlayItems = [];
+  let overlayVP = { w: 0, h: 0 };
+
+  function overlayFocused() {
+    const a = document.activeElement;
+    return !!(a && a.classList && a.classList.contains("ov-input"));
+  }
+
+  function positionInputLayer() {
+    const rect = screen.getBoundingClientRect();
+    inputLayer.style.left = rect.left + "px";
+    inputLayer.style.top = rect.top + "px";
+    inputLayer.style.width = Math.max(0, rect.width) + "px";
+    inputLayer.style.height = Math.max(0, rect.height) + "px";
+    layoutOverlayInputs();
+  }
+
+  function overlayScale() {
+    const rect = screen.getBoundingClientRect();
+    const vw = overlayVP.w || viewportW;
+    const vh = overlayVP.h || viewportH;
+    if (!rect.width || !rect.height || !vw || !vh) return null;
+    return { sx: rect.width / vw, sy: rect.height / vh, rect: rect };
+  }
+
+  function placeOverlayNode(node) {
+    const sc = overlayScale();
+    if (!sc) return;
+    const it = node.item;
+    const el = node.el;
+    const left = it.x * sc.sx, top = it.y * sc.sy;
+    const w = it.w * sc.sx, h = it.h * sc.sy;
+    el.style.left = left.toFixed(1) + "px";
+    el.style.top = top.toFixed(1) + "px";
+    el.style.width = Math.max(1, w).toFixed(1) + "px";
+    el.style.height = Math.max(1, h).toFixed(1) + "px";
+    node.cx = Math.round(it.x + it.w / 2);
+    node.cy = Math.round(it.y + it.h / 2);
+  }
+
+  function layoutOverlayInputs() {
+    overlayNodes.forEach((node) => placeOverlayNode(node));
+  }
+
+  function clearOverlayInputs() {
+    overlayNodes.forEach((node) => { try { node.el.remove(); } catch (_) {} });
+    overlayNodes.clear();
+    overlayItems = [];
+  }
+
+  function overlayInputType(it) {
+    if (it.type === "password") return "password";
+    if (it.type === "email") return "email";
+    if (it.type === "tel") return "tel";
+    if (it.type === "url") return "url";
+    if (it.type === "search") return "search";
+    return "text";
+  }
+
+  function configureOverlayNode(node) {
+    const it = node.item, el = node.el;
+    if (el.tagName === "INPUT") {
+      const want = overlayInputType(it);
+      if (el.type !== want && document.activeElement !== el) el.type = want;
+    }
+    if (it.type === "email") el.setAttribute("inputmode", "email");
+    else if (it.type === "tel") el.setAttribute("inputmode", "tel");
+    else if (it.type === "number") el.setAttribute("inputmode", "decimal");
+    else if (it.type === "url") el.setAttribute("inputmode", "url");
+    else el.removeAttribute("inputmode");
+    let ac = (it.autocomplete || "").toLowerCase();
+    if (!ac || ac === "on") {
+      if (it.type === "password") ac = "current-password";
+      else if (it.type === "email") ac = "email";
+      else if (/user|login|account|email|帳號|帳户|賬號/.test((it.name || "") + " " + (it.placeholder || ""))) ac = "username";
+      else ac = "off";
+    }
+    el.setAttribute("autocomplete", ac);
+    if (it.name) el.setAttribute("name", it.name);
+  }
+
+  function createOverlayNode(it) {
+    const el = document.createElement(it.tag === "textarea" ? "textarea" : "input");
+    el.className = "ov-input";
+    el.setAttribute("autocorrect", "off");
+    el.setAttribute("autocapitalize", "off");
+    el.setAttribute("spellcheck", "false");
+    el.setAttribute("enterkeyhint", it.tag === "textarea" && it.type === "textarea" ? "enter" : "go");
+    el.setAttribute("aria-label", it.placeholder || it.name || "輸入欄位");
+    el.dataset.key = it.key;
+    const node = { el: el, item: it, cx: 0, cy: 0, lastSent: "", composing: false, touched: false, skipUntil: 0, remoteHadValue: false };
+    configureOverlayNode(node);
+
+    el.addEventListener("focus", () => {
+      node.touched = false;
+      // Start from the remote value: non-password fields were mirrored while
+      // idle; password values are never sent back, so start empty and let the
+      // first sync replace whatever was there.
+      if (node.item.type === "password") { el.value = ""; node.lastSent = ""; }
+      else node.lastSent = el.value;
+      // Mirror a tap into Chrome so the remote field gets focus / caret.
+      sendCmd({ type: "overlay_focus", x: node.cx, y: node.cy, field_key: node.item.key || "" });
+      startOverlayPoll(node);
+      // The separate bottom typing bar is not needed when typing directly.
+      if (liveFocused()) liveInput.blur();
+      liveManual = false;
+      updateLiveBar();
+      setTimeout(syncChromeHeight, 50);
+      setTimeout(updateKeyboardLayout, 350);
+    });
+    el.addEventListener("blur", () => {
+      // Drop the local mirror so the next focus starts clean; Chrome keeps the real value.
+      stopOverlayPoll(node);
+      // Final sync in case the last iOS input/composition event was missed.
+      setTimeout(() => {
+        if (document.activeElement !== el && node.touched && !node.composing) syncOverlayNode(node, null);
+        node.composing = false;
+      }, 0);
+    });
+    el.addEventListener("compositionstart", () => { node.composing = true; node.composeAt = Date.now(); });
+    el.addEventListener("compositionupdate", () => { node.composeAt = Date.now(); });
+    el.addEventListener("compositionend", () => {
+      node.composing = false;
+      node.skipUntil = Date.now() + 30;
+      syncOverlayNode(node, null);
+    });
+    el.addEventListener("input", (e) => {
+      if (node.composing || e.isComposing) return;
+      syncOverlayNode(node, e.inputType || "");
+    });
+    el.addEventListener("keydown", (e) => {
+      if (node.composing || e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter") {
+        if (el.tagName === "TEXTAREA" && node.item.type === "textarea" && !e.ctrlKey && !e.metaKey) return; // newline via input event
+        e.preventDefault();
+        // Make sure the latest text is in Chrome before submitting.
+        syncOverlayNode(node, null);
+        sendCmd({ type: "key", key: "Enter" });
+      } else if (e.key === "Tab") {
+        e.preventDefault();
+        sendCmd({ type: "key", key: "Tab" });
+      }
+    });
+
+    // Dragging vertically on a field should scroll the remote page, not type.
+    let ts = null;
+    el.addEventListener("touchstart", (e) => {
+      if (e.touches.length !== 1) return;
+      const t = e.touches[0];
+      ts = { sx: t.clientX, sy: t.clientY, lx: t.clientX, ly: t.clientY, moved: false, focusedBefore: document.activeElement === el };
+      accDX = 0; accDY = 0;
+    }, { passive: true });
+    el.addEventListener("touchmove", (e) => {
+      if (!ts || e.touches.length !== 1) return;
+      const t = e.touches[0];
+      if (Math.hypot(t.clientX - ts.sx, t.clientY - ts.sy) > 10) ts.moved = true;
+      if (ts.moved) {
+        e.preventDefault();
+        if (document.activeElement === el) el.blur();
+        const c = mapCoords(t.clientX, t.clientY);
+        if (c) {
+          accDX += (ts.lx - t.clientX) * c.scaleX;
+          accDY += (ts.ly - t.clientY) * c.scaleY;
+          const now = Date.now();
+          if (now - lastScrollSent >= 40 && (Math.abs(accDX) >= 2 || Math.abs(accDY) >= 2)) {
+            sendScroll(c.x, c.y, accDX, accDY);
+            accDX = 0; accDY = 0; lastScrollSent = now;
+          }
+        }
+      }
+      ts.lx = t.clientX; ts.ly = t.clientY;
+    }, { passive: false });
+    el.addEventListener("touchend", (e) => {
+      lastTouchAt = Date.now();
+      if (ts && ts.moved) {
+        e.preventDefault();
+        if (Math.abs(accDX) >= 2 || Math.abs(accDY) >= 2) {
+          const c = mapCoords(ts.lx, ts.ly);
+          if (c) sendScroll(c.x, c.y, accDX, accDY);
+        }
+        accDX = 0; accDY = 0;
+      }
+      ts = null;
+    }, { passive: false });
+    el.addEventListener("touchcancel", () => { ts = null; }, { passive: true });
+    el.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const c = mapCoords(e.clientX, e.clientY);
+      if (c) sendScroll(c.x, c.y, e.deltaX, e.deltaY);
+    }, { passive: false });
+
+    inputLayer.appendChild(el);
+    return node;
+  }
+
+  // syncOverlayNode makes the remote field's value match the overlay's current
+  // text. It always sends the full value (keyed to the exact remote element),
+  // so the remote <input> ends up identical even if an earlier event was missed
+  // (iOS keyboards, Zhuyin composition, autofill, paste).
+  function syncOverlayNode(node, inputType) {
+    const cur = node.el.value;
+    if (cur === node.lastSent && node.touched) return;
+    node.touched = true;
+    node.lastSent = cur;
+    sendCmd({ type: "set_input_value", x: node.cx, y: node.cy, field_key: node.item.key || "", value: cur });
+  }
+
+  // iOS / Telegram WebView occasionally skip input or compositionend events.
+  // While an overlay field is focused, poll its value and sync changes.
+  function startOverlayPoll(node) {
+    stopOverlayPoll(node);
+    node.poll = setInterval(() => {
+      if (document.activeElement !== node.el) { stopOverlayPoll(node); return; }
+      if (node.composing) {
+        // Composition that never ends (lost compositionend): sync anyway after a pause.
+        if (node.composeAt && Date.now() - node.composeAt > 1500) node.composing = false;
+        else return;
+      }
+      if (node.el.value !== node.lastSent) syncOverlayNode(node, null);
+    }, 180);
+  }
+
+  function stopOverlayPoll(node) {
+    if (node.poll) { clearInterval(node.poll); node.poll = null; }
+  }
+
+  function onInputs(msg) {
+    const items = Array.isArray(msg.items) ? msg.items : [];
+    overlayVP = { w: Number(msg.viewport_w) || 0, h: Number(msg.viewport_h) || 0 };
+    overlayItems = items;
+    const seen = new Set();
+    items.forEach((it) => {
+      if (!it || !it.key) return;
+      seen.add(it.key);
+      let node = overlayNodes.get(it.key);
+      const wantTag = it.tag === "textarea" ? "TEXTAREA" : "INPUT";
+      if (node && node.el.tagName !== wantTag && document.activeElement !== node.el) {
+        node.el.remove();
+        overlayNodes.delete(it.key);
+        node = null;
+      }
+      if (!node) {
+        node = createOverlayNode(it);
+        overlayNodes.set(it.key, node);
+      }
+      node.item = it;
+      const focused = document.activeElement === node.el;
+      if (!focused) {
+        configureOverlayNode(node);
+        // Keep the local mirror aligned with the remote value while idle.
+        if (it.type !== "password" && typeof it.value === "string") {
+          node.el.value = it.value;
+          node.lastSent = it.value;
+          node.remoteHadValue = false;
+        } else if (it.type === "password") {
+          node.el.value = "";
+          node.lastSent = "";
+          node.remoteHadValue = !!it.has_value;
+        }
+      } else if (it.type === "password" && !node.touched) {
+        node.remoteHadValue = !!it.has_value;
+      }
+      placeOverlayNode(node);
+    });
+    overlayNodes.forEach((node, key) => {
+      if (seen.has(key)) return;
+      // Never remove the field the user is typing in: iOS would close the keyboard.
+      if (document.activeElement === node.el) return;
+      node.el.remove();
+      overlayNodes.delete(key);
+    });
+    positionInputLayer();
+  }
+
+  if (window.ResizeObserver) {
+    new ResizeObserver(() => positionInputLayer()).observe(screen);
+  }
+  window.addEventListener("resize", () => setTimeout(positionInputLayer, 50));
+  screen.addEventListener("load", positionInputLayer);
+
+  async function connect() {
+    clearTimeout(reconnectTimer);
+    clearInterval(pingTimer);
+    if (ws) { try { ws.close(); } catch (_) {} ws = null; }
+    modeSentForSocket = false;
+    lastGen = 0;
+
+    const initData = tg && tg.initData ? tg.initData : "";
+    if (!initData) {
+      fatalAuthError = true;
+      setStatus("err", "未經 Telegram 驗證");
+      showOverlay("請從 Telegram 內開啟", "此遠端瀏覽器僅限管理員透過 @cogc_choice_helper_bot 的 Mini App 按鈕或 /browser 指令開啟。", false);
+      return;
+    }
+
+    setStatus("wait", "連線中…");
+    if (screen.classList.contains("empty")) showOverlay("正在連接機器人瀏覽器…", "驗證 Telegram 身分並建立串流連線", false);
+
+    let session;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const res = await fetch("/miniapp/browser/session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ init_data: initData, account_id: params.get("account_id") || "" }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = data.error || ("HTTP " + res.status);
+        if (res.status === 401 || res.status === 403) fatalAuthError = true;
+        setStatus("err", res.status === 403 ? "無權限" : "驗證失敗");
+        showOverlay(res.status === 403 ? "無權限存取" : "連線驗證失敗", msg, !fatalAuthError);
+        return;
+      }
+      session = data;
+    } catch (err) {
+      setStatus("err", "網路錯誤");
+      showOverlay("無法連線到伺服器", String(err && err.message ? err.message : err), true);
+      return;
+    }
+
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const wsURL = proto + "//" + window.location.host + "/miniapp/browser/ws?ticket=" + encodeURIComponent(session.ticket);
+    const sock = new WebSocket(wsURL);
+    ws = sock;
+
+    sock.onopen = () => {
+      if (ws !== sock) return;
+      setStatus("ok", "已連線");
+      pingTimer = setInterval(() => { sendCmd({ type: "ping" }); }, 25000);
+      // Auto-adapt to the user's device without reloading (keeps forms / captcha intact).
+      requestAnimationFrame(() => {
+        if (ws !== sock || modeSentForSocket) return;
+        modeSentForSocket = true;
+        // Use the mode this client wants, not whatever the server's initial
+        // (desktop) frame reported, and keep a manual choice across reconnects.
+        const want = preferredMode || (detectMobile() ? "mobile" : "desktop");
+        preferredMode = want;
+        awaitingMode = want;
+        updateModeButton(want);
+        sendMode(want, false);
+      });
+    };
+
+    sock.onmessage = (ev) => {
+      if (ws !== sock) return;
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch (_) { return; }
+      if (msg.type === "frame" && msg.data) {
+        const gen = Number(msg.gen) || 0;
+        if (gen && lastGen && gen < lastGen) return; // stale frame from before a mode switch
+        if (gen) lastGen = gen;
+        showFrame(msg);
+      } else if (msg.type === "state" || msg.type === "meta") {
+        updateMeta(msg, true);
+      } else if (msg.type === "inputs") {
+        onInputs(msg);
+      } else if (msg.type === "input_state") {
+        onInputState(msg);
+      } else if (msg.type === "error" && msg.error) {
+        showToast(msg.error);
+      }
+    };
+
+    sock.onclose = () => {
+      if (ws !== sock) return;
+      clearInterval(pingTimer);
+      if (!fatalAuthError) {
+        setStatus("err", "已斷線");
+        showOverlay("連線已中斷", "可能因網路切換或另一個視窗開啟了瀏覽器。", true);
+      }
+    };
+
+    sock.onerror = () => {
+      if (ws !== sock) return;
+      setStatus("err", "連線異常");
+    };
+  }
+
+  // Orientation / size changes: re-fit mobile viewport without reloading.
+  let resizeTimer = null;
+  window.addEventListener("resize", () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      trackFullHeight();
+      updateKeyboardLayout();
+      // Never re-send the mobile viewport because the keyboard changed the height.
+      if (keyboardOpen() || localEditableFocused()) return;
+      if ((preferredMode || currentMode) === "mobile" && !modeSwitching && ws && ws.readyState === WebSocket.OPEN && !drawer.classList.contains("open")) {
+        sendMode("mobile", false);
+      }
+    }, 400);
+  });
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", () => { updateKeyboardLayout(); positionInputLayer(); });
+    window.visualViewport.addEventListener("scroll", () => positionInputLayer());
+  }
+  document.addEventListener("focusin", () => setTimeout(updateKeyboardLayout, 60));
+  document.addEventListener("focusout", () => setTimeout(updateKeyboardLayout, 350));
+  stage.addEventListener("scroll", () => positionInputLayer(), { passive: true });
+
+  // Send a scroll, dropping non-finite values and no-op (0, 0) scrolls.
+  function sendScroll(x, y, dx, dy) {
+    dx = Number(dx); dy = Number(dy);
+    if (!Number.isFinite(dx)) dx = 0;
+    if (!Number.isFinite(dy)) dy = 0;
+    dx = Math.round(dx); dy = Math.round(dy);
+    if (dx === 0 && dy === 0) return;
+    sendCmd({ type: "scroll", x: x, y: y, delta_x: dx, delta_y: dy });
+  }
+
+  // ---- Touch: tap = click, drag > 10px = smooth scroll ----
+  let touchState = null;
+  let lastScrollSent = 0;
+  let accDX = 0, accDY = 0;
+  let lastTouchAt = 0;
+
+  function touchFinger(t) {
+    // screenX/screenY are unaffected by viewport scroll / keyboard shifts.
+    const sx = Number.isFinite(t.screenX) ? t.screenX : t.clientX;
+    const sy = Number.isFinite(t.screenY) ? t.screenY : t.clientY;
+    return { sx: sx, sy: sy };
+  }
+
+  function beginTouch(t) {
+    const f = touchFinger(t);
+    // Map to remote coordinates NOW, before a blur/keyboard close can move or
+    // rescale the screenshot between touchstart and touchend.
+    const c = mapCoords(t.clientX, t.clientY);
+    touchState = {
+      startX: t.clientX, startY: t.clientY, lastX: t.clientX, lastY: t.clientY,
+      startSX: f.sx, startSY: f.sy,
+      remote: c ? { x: c.x, y: c.y } : null,
+      moved: false,
+    };
+    accDX = 0; accDY = 0;
+  }
+
+  function finishTap(st, clientX, clientY) {
+    const c = st.remote || mapCoords(st.startX, st.startY);
+    // Leaving a focused overlay field: blur it so the keyboard closes cleanly.
+    if (overlayFocused()) {
+      try { document.activeElement.blur(); } catch (_) {}
+    }
+    if (!c) return;
+    showRipple(clientX, clientY);
+    sendCmd({ type: "click", x: c.x, y: c.y, button: "left", click_count: 1 });
+  }
+
+  screen.addEventListener("touchstart", (e) => {
+    if (e.touches.length !== 1) return;
+    closeURLEditor(false);
+    beginTouch(e.touches[0]);
+  }, { passive: true });
+
+  screen.addEventListener("touchmove", (e) => {
+    if (!touchState || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const f = touchFinger(t);
+    const totalDist = Math.hypot(f.sx - touchState.startSX, f.sy - touchState.startSY);
+    if (totalDist > 12) touchState.moved = true;
+    if (touchState.moved) {
+      e.preventDefault();
+      const c = mapCoords(t.clientX, t.clientY);
+      if (c) {
+        accDX += (touchState.lastX - t.clientX) * c.scaleX;
+        accDY += (touchState.lastY - t.clientY) * c.scaleY;
+        const now = Date.now();
+        if (now - lastScrollSent >= 40 && (Math.abs(accDX) >= 2 || Math.abs(accDY) >= 2)) {
+          sendScroll(c.x, c.y, accDX, accDY);
+          accDX = 0; accDY = 0; lastScrollSent = now;
+        }
+      }
+    }
+    touchState.lastX = t.clientX;
+    touchState.lastY = t.clientY;
+  }, { passive: false });
+
+  screen.addEventListener("touchend", (e) => {
+    lastTouchAt = Date.now();
+    if (!touchState) return;
+    const st = touchState;
+    touchState = null;
+    if (st.moved) {
+      if (Math.abs(accDX) >= 2 || Math.abs(accDY) >= 2) {
+        const c = mapCoords(st.lastX, st.lastY);
+        if (c) sendScroll(c.x, c.y, accDX, accDY);
+      }
+      accDX = 0; accDY = 0;
+      return;
+    }
+    e.preventDefault();
+    const t = e.changedTouches && e.changedTouches[0];
+    finishTap(st, t ? t.clientX : st.startX, t ? t.clientY : st.startY);
+  }, { passive: false });
+
+  screen.addEventListener("touchcancel", () => {
+    // iOS may cancel the touch when the keyboard dismissal relayouts the page.
+    // If the finger never moved, still deliver the tap at the touchstart spot.
+    const st = touchState;
+    touchState = null;
+    accDX = 0; accDY = 0;
+    if (st && !st.moved) {
+      lastTouchAt = Date.now();
+      finishTap(st, st.startX, st.startY);
+    }
+  }, { passive: true });
+
+  // Desktop mouse support (ignore synthetic clicks after touch)
+  screen.addEventListener("click", (e) => {
+    if (Date.now() - lastTouchAt < 700) return;
+    const c = mapCoords(e.clientX, e.clientY);
+    if (!c) return;
+    showRipple(e.clientX, e.clientY);
+    sendCmd({ type: "click", x: c.x, y: c.y, button: "left", click_count: 1 });
+  });
+
+  screen.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const c = mapCoords(e.clientX, e.clientY);
+    if (!c) return;
+    sendScroll(c.x, c.y, e.deltaX, e.deltaY);
+  }, { passive: false });
+
+  // ---- URL pill: tap to edit, like Safari ----
+  function openURLEditor() {
+    pill.classList.add("editing");
+    urlbar.classList.add("editing");
+    urlInput.value = currentURL && !currentURL.startsWith("about:") ? currentURL : "";
+    setTimeout(() => { urlInput.focus(); try { urlInput.select(); } catch (_) {} }, 30);
+  }
+  function closeURLEditor(blur) {
+    if (!pill.classList.contains("editing")) return;
+    pill.classList.remove("editing");
+    urlbar.classList.remove("editing");
+    if (blur !== false) urlInput.blur();
+  }
+  pill.addEventListener("click", (e) => {
+    if (pill.classList.contains("editing")) return;
+    if (e.target.closest && e.target.closest("#pillReload")) return;
+    openURLEditor();
+  });
+  urlCancel.addEventListener("click", () => closeURLEditor(true));
+  urlInput.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { e.preventDefault(); closeURLEditor(true); }
+  });
+  pill.addEventListener("submit", (e) => {
+    e.preventDefault();
+    let raw = urlInput.value.trim();
+    if (!raw) { closeURLEditor(true); return; }
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) && !/^[^\s]+\.[^\s]{2,}/.test(raw) && !/^localhost(:\d+)?/i.test(raw)) {
+      raw = "https://www.google.com/search?q=" + encodeURIComponent(raw);
+    }
+    sendCmd({ type: "navigate", url: raw });
+    pillReload.classList.add("spin");
+    closeURLEditor(true);
+  });
+
+  function reload() {
+    pillReload.classList.add("spin");
+    sendCmd({ type: "reload" });
+    setTimeout(() => pillReload.classList.remove("spin"), 4000);
+  }
+  pillReload.addEventListener("click", (e) => { e.stopPropagation(); reload(); });
+  document.getElementById("btnReload").addEventListener("click", reload);
+  document.getElementById("btnBack").addEventListener("click", () => sendCmd({ type: "back" }));
+  document.getElementById("btnForward").addEventListener("click", () => sendCmd({ type: "forward" }));
+  btnReconnect.addEventListener("click", connect);
+  overlayRetry.addEventListener("click", connect);
+
+  // ---- Live typing: native keyboard streams keystrokes straight to Chrome ----
+  const liveKb = document.getElementById("liveKb");
+  const liveInput = document.getElementById("liveInput");
+  const liveDone = document.getElementById("liveDone");
+  const SENTINEL = "\u200B";
+  let lastEditable = false;
+  let editableRect = null; // {x, y, w, h} in remote CSS viewport px
+  let liveComposing = false;
+  let liveManual = false; // opened via the keyboard fallback button
+  let liveDismissed = false;
+  let liveSkipInputUntil = 0;
+
+  function resetLiveBuffer() {
+    liveInput.value = SENTINEL;
+    try { liveInput.setSelectionRange(SENTINEL.length, SENTINEL.length); } catch (_) {}
+  }
+
+  function focusLiveInput() {
+    try { liveInput.focus({ preventScroll: true }); } catch (_) { try { liveInput.focus(); } catch (_) {} }
+    try { liveInput.setSelectionRange(liveInput.value.length, liveInput.value.length); } catch (_) {}
+  }
+
+  function liveFocused() { return document.activeElement === liveInput; }
+
+  function updateLiveBar() {
+    // Direct overlay typing: never pop the extra bottom bar while an overlay field has focus.
+    // Transparent overlays handle direct typing; the bottom bar only opens when
+    // the user explicitly taps the keyboard button.
+    const show = liveManual && !liveDismissed;
+    liveKb.classList.toggle("show", show);
+    const needsTap = show && !liveFocused();
+    liveKb.classList.toggle("needs-tap", needsTap);
+    if (needsTap) liveInput.placeholder = "點此開啟鍵盤直接輸入…";
+    else liveInput.placeholder = liveInput.type === "password" ? "輸入密碼…" : "直接輸入…";
+    syncChromeHeight();
+  }
+
+  function tapInsideEditable(c) {
+    if (!editableRect || !(editableRect.w > 0) || !(editableRect.h > 0)) return false;
+    const pad = 6;
+    return c.x >= editableRect.x - pad && c.x <= editableRect.x + editableRect.w + pad &&
+           c.y >= editableRect.y - pad && c.y <= editableRect.y + editableRect.h + pad;
+  }
+
+  function onInputState(msg) {
+    const editable = !!msg.editable;
+    lastEditable = editable;
+    editableRect = editable ? { x: Number(msg.x) || 0, y: Number(msg.y) || 0, w: Number(msg.w) || 0, h: Number(msg.h) || 0 } : null;
+    if (editable) {
+      liveDismissed = false;
+      const wantType = msg.input_type === "password" ? "password" : "text";
+      if (liveInput.type !== wantType) {
+        // Switching text <-> password can drop focus on some WebViews; restore it if we had it.
+        const hadFocus = liveFocused();
+        liveInput.type = wantType;
+        if (hadFocus && !liveFocused()) focusLiveInput();
+      }
+      if (msg.input_type === "email") liveInput.setAttribute("inputmode", "email");
+      else if (msg.input_type === "tel") liveInput.setAttribute("inputmode", "tel");
+      else if (msg.input_type === "number") liveInput.setAttribute("inputmode", "decimal");
+      else if (msg.input_type === "url") liveInput.setAttribute("inputmode", "url");
+      else liveInput.removeAttribute("inputmode");
+      if (!liveComposing) resetLiveBuffer();
+    } else if (!liveManual) {
+      if (liveFocused()) liveInput.blur();
+    }
+    updateLiveBar();
+  }
+
+  function sendLiveText(text) {
+    text = String(text || "").split(SENTINEL).join("");
+    if (!text) return;
+    sendCmd({ type: "type", text: text });
+  }
+
+  liveInput.addEventListener("focus", () => { if (!liveComposing) resetLiveBuffer(); updateLiveBar(); });
+  liveInput.addEventListener("blur", () => {
+    liveManual = false;
+    setTimeout(updateLiveBar, 0);
+  });
+  // Tapping the bar is itself a user gesture, so focus happens natively.
+  liveInput.addEventListener("touchend", () => { if (!liveFocused()) focusLiveInput(); }, { passive: true });
+
+  liveInput.addEventListener("compositionstart", () => { liveComposing = true; });
+  liveInput.addEventListener("compositionend", (e) => {
+    liveComposing = false;
+    // Zhuyin / Pinyin commit: send the committed text only.
+    const committed = (e.data != null && e.data !== "") ? e.data : liveInput.value;
+    sendLiveText(committed);
+    resetLiveBuffer();
+    // Some WebViews fire a trailing input event with the committed text.
+    liveSkipInputUntil = Date.now() + 50;
+  });
+
+  liveInput.addEventListener("input", (e) => {
+    if (liveComposing || e.isComposing) return;
+    if (Date.now() < liveSkipInputUntil && e.inputType !== "deleteContentBackward") {
+      liveSkipInputUntil = 0;
+      resetLiveBuffer();
+      return;
+    }
+    const v = liveInput.value;
+    if (v.indexOf(SENTINEL) === -1 && v.length === 0) {
+      // Backspace on an "empty" buffer removed the sentinel: delete in Chrome.
+      sendCmd({ type: "key", key: "Backspace" });
+      resetLiveBuffer();
+      return;
+    }
+    if (e.inputType === "deleteContentBackward" && v.split(SENTINEL).join("") === "") {
+      sendCmd({ type: "key", key: "Backspace" });
+      resetLiveBuffer();
+      return;
+    }
+    const text = v.split(SENTINEL).join("");
+    if (text) sendLiveText(text);
+    resetLiveBuffer();
+  });
+
+  liveInput.addEventListener("keydown", (e) => {
+    if (liveComposing || e.isComposing || e.keyCode === 229) return;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      sendCmd({ type: "key", key: "Enter" });
+    } else if (e.key === "Backspace" && liveInput.value === "") {
+      e.preventDefault();
+      sendCmd({ type: "key", key: "Backspace" });
+      resetLiveBuffer();
+    } else if (e.key === "Tab") {
+      e.preventDefault();
+      sendCmd({ type: "key", key: "Tab" });
+    }
+  });
+
+  liveDone.addEventListener("click", () => {
+    liveDismissed = true;
+    liveManual = false;
+    liveInput.blur();
+    updateLiveBar();
+  });
+
+  // ---- Keyboard drawer (fallback: special keys + manual submit) ----
+  btnKeyboard.addEventListener("click", () => {
+    const open = !drawer.classList.contains("open");
+    drawer.classList.toggle("open", open);
+    btnKeyboard.classList.toggle("active", open);
+    if (open) {
+      // Fallback: raise the native keyboard directly on the live input (user gesture).
+      liveManual = true;
+      liveDismissed = false;
+      resetLiveBuffer();
+      updateLiveBar();
+      focusLiveInput();
+    } else {
+      liveManual = false;
+      if (liveFocused()) liveInput.blur();
+      updateLiveBar();
+    }
+    setTimeout(syncChromeHeight, 280);
+  });
+
+  typeForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const txt = typeInput.value;
+    if (txt) {
+      sendCmd({ type: "type", text: txt });
+      typeInput.value = "";
+    } else {
+      sendCmd({ type: "key", key: "Enter" });
+    }
+  });
+
+  document.querySelectorAll(".key-btn").forEach((btn) => {
+    // Keep focus in the input so the phone keyboard doesn't flicker.
+    btn.addEventListener("mousedown", (e) => e.preventDefault());
+    btn.addEventListener("pointerdown", (e) => e.preventDefault());
+    btn.addEventListener("click", () => {
+      const k = btn.getAttribute("data-key");
+      if (k) sendCmd({ type: "key", key: k });
+    });
+  });
+
+  // ---- Mobile <-> Desktop website toggle (explicit: reload so UA detection switches) ----
+  function toggleMode() {
+    if (modeSwitching) return; // ignore double taps while switching
+    const base = preferredMode || currentMode;
+    const next = base === "mobile" ? "desktop" : "mobile";
+    if (sendMode(next, true)) {
+      preferredMode = next;
+      manualMode = true;
+      awaitingMode = next;
+      clearOverlayInputs();
+      setModeSwitching(true);
+      updateModeButton(next);
+      if (tg && tg.HapticFeedback && tg.HapticFeedback.selectionChanged) {
+        try { tg.HapticFeedback.selectionChanged(); } catch (_) {}
+      }
+    }
+  }
+  // Touch: act on pointerup. When the keyboard is open, iOS/Telegram WebView may
+  // use the first tap only to dismiss the keyboard and never fire "click"; the
+  // pointerup still arrives, so one tap is enough. The following click (if any)
+  // is ignored.
+  let modePointerHandledAt = 0;
+  let modePointerDown = null;
+  btnMode.addEventListener("pointerdown", (e) => {
+    modePointerDown = { x: e.clientX, y: e.clientY, type: e.pointerType };
+    // Keep focus in the overlay field from being the reason the tap is swallowed.
+    if (e.pointerType !== "mouse") e.preventDefault();
+  });
+  btnMode.addEventListener("pointerup", (e) => {
+    const d = modePointerDown;
+    modePointerDown = null;
+    if (!d || d.type === "mouse") return;
+    if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 12) return;
+    modePointerHandledAt = Date.now();
+    toggleMode();
+  });
+  btnMode.addEventListener("pointercancel", () => { modePointerDown = null; });
+  btnMode.addEventListener("click", () => {
+    if (Date.now() - modePointerHandledAt < 900) return;
+    toggleMode();
+  });
+
+  preferredMode = detectMobile() ? "mobile" : "desktop";
+  updateModeButton(preferredMode);
+  connect();
+})();
+</script>
+</body>
+</html>

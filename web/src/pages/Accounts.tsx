@@ -61,7 +61,7 @@ export default function AccountsPage({ accounts, reloadAccounts }: Props) {
     }
   };
 
-  const profileName = (id: number) => profiles.data?.find((p) => p.id === id)?.name ?? (id ? `#${id}` : '未設定');
+  const profileName = (id: string | number) => profiles.data?.find((p) => String(p.id) === String(id))?.name ?? (id ? `#${id}` : '未設定');
 
   return (
     <>
@@ -172,6 +172,12 @@ export default function AccountsPage({ accounts, reloadAccounts }: Props) {
   );
 }
 
+// 模型 Profile id 是文字；舊資料未設定時可能是空字串、0 或 "0"，一律當成未設定。
+const normProfileId = (v: unknown) => {
+  const s = v === undefined || v === null ? '' : String(v);
+  return s === '0' ? '' : s;
+};
+
 function AccountForm({
   account,
   profiles,
@@ -187,8 +193,10 @@ function AccountForm({
   const [phone, setPhone] = useState(account?.phone ?? '');
   const [persona, setPersona] = useState(account?.persona ?? '');
   const [operatorId, setOperatorId] = useState(account?.operator_user_id ? String(account.operator_user_id) : '');
-  const [modelId, setModelId] = useState(account?.model_profile_id ?? 0);
-  const [utilityId, setUtilityId] = useState(account?.utility_profile_id ?? 0);
+  const [modelId, setModelId] = useState(normProfileId(account?.model_profile_id));
+  const [utilityId, setUtilityId] = useState(normProfileId(account?.utility_profile_id));
+  const [selectorId, setSelectorId] = useState(String(account?.tool_selector_profile_id || ''));
+  const [selectorFallbackId, setSelectorFallbackId] = useState(String(account?.tool_selector_fallback_profile_id || ''));
   const [enabled, setEnabled] = useState(account?.enabled ?? true);
   const [autoBio, setAutoBio] = useState(account ? Boolean(Number(account.auto_bio ?? 0)) : false);
   const [dailyBudget, setDailyBudget] = useState(account?.daily_token_budget ? String(account.daily_token_budget) : '');
@@ -209,6 +217,8 @@ function AccountForm({
       operator_user_id: operatorId.trim() ? Number(operatorId) : 0,
       model_profile_id: modelId,
       utility_profile_id: utilityId,
+      tool_selector_profile_id: selectorId,
+      tool_selector_fallback_profile_id: selectorFallbackId,
       enabled,
       auto_bio: autoBio,
       daily_token_budget: dailyBudget.trim() ? Number(dailyBudget) : 0,
@@ -252,8 +262,8 @@ function AccountForm({
           <input type="number" value={operatorId} onChange={(e) => setOperatorId(e.target.value)} placeholder="例如 123456789" />
         </Field>
         <Field label="主模型 Profile">
-          <select value={modelId} onChange={(e) => setModelId(Number(e.target.value))}>
-            <option value={0}>未設定</option>
+          <select value={modelId} onChange={(e) => setModelId(e.target.value)}>
+            <option value="">未設定</option>
             {profiles.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.name}（{p.model}）
@@ -262,10 +272,32 @@ function AccountForm({
           </select>
         </Field>
         <Field label="工具/輕量模型 Profile">
-          <select value={utilityId} onChange={(e) => setUtilityId(Number(e.target.value))}>
-            <option value={0}>未設定（用主模型）</option>
+          <select value={utilityId} onChange={(e) => setUtilityId(e.target.value)}>
+            <option value="">未設定（用主模型）</option>
             {profiles.map((p) => (
               <option key={p.id} value={p.id}>
+                {p.name}（{p.model}）
+              </option>
+            ))}
+          </select>
+        </Field>
+      </div>
+      <div className="form-row">
+        <Field label="選工具模型（主選）" hint="挑選本輪要載入的工具時優先使用的模型。未設定時沿用工具/輕量模型。">
+          <select value={selectorId} onChange={(e) => setSelectorId(e.target.value)}>
+            <option value="">未設定（用工具/輕量模型）</option>
+            {profiles.map((p) => (
+              <option key={p.id} value={String(p.id)}>
+                {p.name}（{p.model}）
+              </option>
+            ))}
+          </select>
+        </Field>
+        <Field label="選工具模型（備選）" hint="主選連不上、逾時或輸出無效時改用這個模型；備選也失敗時，再改用工具/輕量模型，最後才用關鍵字比對。">
+          <select value={selectorFallbackId} onChange={(e) => setSelectorFallbackId(e.target.value)}>
+            <option value="">未設定</option>
+            {profiles.map((p) => (
+              <option key={p.id} value={String(p.id)}>
                 {p.name}（{p.model}）
               </option>
             ))}

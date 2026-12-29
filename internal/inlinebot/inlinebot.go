@@ -36,9 +36,10 @@ const callbackPrefix = "btn:"
 // otherwise pressing it sends Value (or Label when Value is empty) back
 // into the conversation.
 type Button struct {
-	Label string `json:"label"`
-	Value string `json:"value,omitempty"`
-	URL   string `json:"url,omitempty"`
+	Label     string `json:"label"`
+	Value     string `json:"value,omitempty"`
+	URL       string `json:"url,omitempty"`
+	WebAppURL string `json:"web_app_url,omitempty"`
 }
 
 // Service sends inline keyboards via the helper bot and polls its updates.
@@ -177,10 +178,15 @@ func newID() string {
 	return hex.EncodeToString(b[:])
 }
 
+type webAppInfo struct {
+	URL string `json:"url"`
+}
+
 type inlineKeyboardButton struct {
-	Text         string `json:"text"`
-	CallbackData string `json:"callback_data,omitempty"`
-	URL          string `json:"url,omitempty"`
+	Text         string      `json:"text"`
+	CallbackData string      `json:"callback_data,omitempty"`
+	URL          string      `json:"url,omitempty"`
+	WebApp       *webAppInfo `json:"web_app,omitempty"`
 }
 
 // ValidateButtons checks rows and returns a user-facing error.
@@ -221,6 +227,10 @@ func (s *Service) buildKeyboard(accountID string, chatID int64, rows [][]Button)
 		kbRow := make([]inlineKeyboardButton, 0, len(row))
 		for _, b := range row {
 			label := strings.TrimSpace(b.Label)
+			if b.WebAppURL != "" {
+				kbRow = append(kbRow, inlineKeyboardButton{Text: label, WebApp: &webAppInfo{URL: b.WebAppURL}})
+				continue
+			}
 			if b.URL != "" {
 				kbRow = append(kbRow, inlineKeyboardButton{Text: label, URL: b.URL})
 				continue
@@ -295,7 +305,11 @@ func (s *Service) Reload() {
 	token := s.Token()
 	s.mu.Lock()
 	if token == s.token {
+		root := s.rootCtx
 		s.mu.Unlock()
+		if token != "" && root != nil && root.Err() == nil {
+			go s.syncBrowserMenu(root, token)
+		}
 		return
 	}
 	oldCancel, oldDone := s.cancel, s.done
@@ -364,6 +378,14 @@ type update struct {
 		Data            string `json:"data"`
 	} `json:"callback_query"`
 	InlineQuery *inlineQuery `json:"inline_query"`
+	Message     *tgMessage   `json:"message"`
+}
+
+type tgMessage struct {
+	MessageID int    `json:"message_id"`
+	From      tgUser `json:"from"`
+	Chat      tgChat `json:"chat"`
+	Text      string `json:"text"`
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) bool {
@@ -388,6 +410,7 @@ func (s *Service) pollLoop(ctx context.Context, done chan struct{}, token string
 			s.username, s.botID = me.Username, me.ID
 			s.mu.Unlock()
 			s.log("info", "", 0, "connected as @"+me.Username)
+			s.syncBrowserMenu(ctx, token)
 			break
 		}
 		if ctx.Err() != nil {
@@ -410,7 +433,7 @@ func (s *Service) pollLoop(ctx context.Context, done chan struct{}, token string
 	for ctx.Err() == nil {
 		var updates []update
 		err := s.call(ctx, token, "getUpdates", map[string]any{
-			"offset": offset, "timeout": timeout, "allowed_updates": []string{"callback_query", "inline_query"},
+			"offset": offset, "timeout": timeout, "allowed_updates": []string{"callback_query", "inline_query", "message"},
 		}, &updates)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -439,6 +462,9 @@ func (s *Service) pollLoop(ctx context.Context, done chan struct{}, token string
 			}
 			if u.InlineQuery != nil {
 				s.handleInlineQuery(ctx, token, u.InlineQuery)
+			}
+			if u.Message != nil {
+				s.handleMessage(ctx, token, u.Message)
 			}
 		}
 	}
@@ -550,4 +576,119 @@ func (s *Service) handleCallback(ctx context.Context, token string, u update) {
 		IsButtonCallback: true,
 		At:               time.Now(),
 	})
+}
+
+func (s *Service) browserMiniAppURL() string {
+	if s.Store == nil {
+		return ""
+	}
+	base := strings.TrimRight(strings.TrimSpace(s.Store.GetSetting("public_base_url")), "/")
+	if !strings.HasPrefix(strings.ToLower(base), "https://") {
+		return ""
+	}
+	return base + "/miniapp/browser"
+}
+
+func (s *Service) isOperator(userID int64) bool {
+	if s.Store == nil || userID == 0 {
+		return false
+	}
+	var dummy int
+	err := s.Store.DB().QueryRow(`SELECT 1 FROM accounts WHERE operator_user_id=? LIMIT 1`, userID).Scan(&dummy)
+	return err == nil
+}
+
+func (s *Service) operatorIDs() []int64 {
+	if s.Store == nil {
+		return nil
+	}
+	rows, err := s.Store.DB().Query(`SELECT DISTINCT operator_user_id FROM accounts WHERE enabled=1 AND operator_user_id<>0`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err == nil && id != 0 {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// syncBrowserMenu registers /browser via setMyCommands and sets a WebApp menu
+// button for each operator private chat when public_base_url is HTTPS.
+func (s *Service) syncBrowserMenu(ctx context.Context, token string) {
+	mctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if err := s.call(mctx, token, "setMyCommands", map[string]any{
+		"commands": []map[string]string{
+			{"command": "browser", "description": "開啟機器人遠端瀏覽器"},
+		},
+	}, nil); err != nil {
+		s.log("warn", "", 0, "setMyCommands: "+err.Error())
+	}
+	appURL := s.browserMiniAppURL()
+	if appURL == "" {
+		return
+	}
+	for _, opID := range s.operatorIDs() {
+		if err := s.call(mctx, token, "setChatMenuButton", map[string]any{
+			"chat_id": opID,
+			"menu_button": map[string]any{
+				"type":    "web_app",
+				"text":    "瀏覽器",
+				"web_app": map[string]string{"url": appURL},
+			},
+		}, nil); err != nil {
+			s.log("warn", "", opID, "setChatMenuButton: "+err.Error())
+		}
+	}
+}
+
+func (s *Service) handleMessage(ctx context.Context, token string, msg *tgMessage) {
+	if msg == nil || msg.Chat.Type != "private" {
+		return
+	}
+	text := strings.TrimSpace(msg.Text)
+	if text == "" {
+		return
+	}
+	fields := strings.Fields(text)
+	cmd := strings.ToLower(fields[0])
+	if idx := strings.IndexByte(cmd, '@'); idx > 0 {
+		cmd = cmd[:idx]
+	}
+	isBrowserCmd := cmd == "/browser" || (cmd == "/start" && len(fields) > 1 && strings.EqualFold(fields[1], "browser"))
+	if !isBrowserCmd {
+		return
+	}
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if !s.isOperator(msg.From.ID) {
+		_ = s.call(sctx, token, "sendMessage", map[string]any{
+			"chat_id": msg.Chat.ID,
+			"text":    "此功能僅限系統管理員使用。",
+		}, nil)
+		return
+	}
+	appURL := s.browserMiniAppURL()
+	if appURL == "" {
+		_ = s.call(sctx, token, "sendMessage", map[string]any{
+			"chat_id": msg.Chat.ID,
+			"text":    "尚未設定 HTTPS 的 Public Base URL，請先在後台設定後再試。",
+		}, nil)
+		return
+	}
+	keyboard := [][]inlineKeyboardButton{{
+		{Text: "🌐 開啟機器人瀏覽器", WebApp: &webAppInfo{URL: appURL}},
+	}}
+	if err := s.call(sctx, token, "sendMessage", map[string]any{
+		"chat_id":      msg.Chat.ID,
+		"text":         "點下方按鈕直接在 Telegram 內檢視並操作機器人的持久化瀏覽器：",
+		"reply_markup": map[string]any{"inline_keyboard": keyboard},
+	}, nil); err != nil {
+		s.log("warn", "", msg.Chat.ID, "sendMessage /browser: "+err.Error())
+	}
 }

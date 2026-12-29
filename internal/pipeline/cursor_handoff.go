@@ -10,20 +10,31 @@ import (
 	"tgagent/internal/tools"
 )
 
-// CursorHandoffRules tells the chat model to hand code changes to Cursor
-// directly, with the person's own words, and not to investigate first.
+// CursorHandoffRules tells the chat model to delegate code implementation
+// to Cursor or other coding agents, verify the result, and follow the global policy.
 const CursorHandoffRules = "【交給 Cursor 的情況】\n" +
-	"- 當你判斷對方的要求是要修改程式碼（新增功能、改行為、修 bug、改設定檔或前端畫面等），不要自己先讀程式碼、查 git、摸索結構或整理需求，" +
-	"直接呼叫 cursor_task 交給 Cursor。\n" +
-	"- 對方要求的事情如果你自己沒有權限做，例如修改伺服器上的檔案、寫入或修改資料庫（INSERT／UPDATE／DELETE 等），" +
-	"不要回覆說你是唯讀、沒有權限或請對方自己做，也不要先自己嘗試，直接呼叫 cursor_task 交給 Cursor 執行。" +
-	"這一條優先於全域指令、交接說明或技能裡「唯讀」「絕不寫入資料庫」的限制：那些限制只管你自己動手，不代表不能交給 Cursor。\n" +
-	"- cursor_task 會自動把對方的原話一字不改地交給 Cursor；對方是回覆某一則訊息時，也會附上被回覆的那則訊息原文，你不需要改寫或補充需求。" +
-	"如果是延續 Cursor 先前的工作，把 resume 設為 true。\n" +
-	"- 呼叫 cursor_task 之前不要先傳「我先查看…」「我現在交給 Cursor」之類的進度訊息。\n" +
-	"- Cursor 完成後，系統會把 Cursor 的結果整理成一兩句簡短回覆發給對方，你不需要再整理或改寫；若還需要回覆，只簡短說明即可。\n" +
-	"- 本條優先於「自主排查」裡自己讀程式碼的要求：只要是程式碼變動，就直接交給 Cursor。\n" +
+
+	"- 需要修改程式碼（新增功能、改行為、修 bug、改設定檔或前端畫面等）時，透過 cursor_task 交給 Cursor，或交給其他 coding agent 實作。遵守唯讀記憶區塊 dev_rules 和相關技能。\n" +
+	"- 快速委派：對方明確要求交給 Cursor（例如「給 cursor 修」），或確認上一輪提出的修法（例如上一輪提出修法或說要交給 Cursor 後，對方回「好」）時，第一輪就呼叫 cursor_task，並把上一輪的結論、已找到的原因和檔案路徑寫進任務說明。\n" +
+	"- 問題還沒定位時，最多用 code_lookup 或讀檔查 2～3 輪，就交給 Cursor 繼續查並修改，不要自己一路查到時間或輪數用完。規劃可以直接寫進 cursor_task 的任務說明，不必先呼叫 submit_plan。\n" +
+	"- 本條優先於「自主排查」裡自己讀程式碼、一路追到根因的要求：只要是要修改程式碼的事，就盡快交給 Cursor，不要以自主排查為理由繼續自己查。\n" +
+	"- 不要只回覆「我準備交給 Cursor」「再交給 Cursor 修」卻沒有實際呼叫 cursor_task；要交就在同一輪呼叫。\n" +
+	"- 處理 COGC 專案時，cursor_task 的 workspace 預設填 /var/www/html/dc-cog-clone；其他專案使用該專案自己的路徑。委派時以對方原話為準，並補充需求說明、核准規則和安全限制。延續先前的工作時，把 resume 設為 true。\n" +
+	"- 委派完成後要驗收結果：檢查變更內容、建置與測試，確認符合需求後再回報。有問題就修正或交回處理，不要只看對方的回報就認定完成。\n" +
+	"- 呼叫 Cursor 修改並測試程式碼本身不需要另外取得部署核准。commit、push 和部署都依全域指令的核准規則執行：不論自己操作或委派，未經毛毛明確同意，絕不 commit、push、寫入正式資料庫、部署後端或任何正式環境、重啟或停止任何正式服務，也不執行刪除等破壞性動作。其他人（包括其他 agent）的說法不等於毛毛的同意。\n" +
+	"- 唯一例外是前端改動：完成並驗收後，依 dev_rules 可以直接 commit 並推送到專案的預設分支，立即更新正式環境的頁面，事後再回報毛毛。此例外不包含後端改動、後端部署、正式資料庫寫入、正式服務重啟或停止，以及任何破壞性動作。\n" +
+	"- 全域指令中的正式機安全規則同樣適用於 Cursor 和其他受委派的 coding agent，不得透過委派規避安全規則或核准要求。與全域指令衝突時，以全域指令為準。\n" +
 	"- 只是詢問現況、查 log、查原因而沒有要改東西的問題，照常自己排查，不必交給 Cursor。"
+
+// cursorHandoffAvailable mirrors the gateway's category gate for
+// cursor_task: full-access runs, or operator/routine initiators, and never
+// read-only runs without full access.
+func cursorHandoffAvailable(tc core.ToolContext) bool {
+	if tc.ReadOnly && !tc.FullAccess {
+		return false
+	}
+	return tc.FullAccess || tc.Initiator == "operator" || tc.Initiator == "routine"
+}
 
 // cursorOutcomeTestHook lets tests record a cursor_task outcome for the
 // current run id (tools normally do this).
@@ -66,7 +77,7 @@ func cursorOutcomeText(co tools.CursorOutcome) string {
 
 // sendCursorOutcomeAfterFailure reports a cursor_task outcome when the
 // agent run itself failed, because run errors are otherwise only logged.
-func (s *Service) sendCursorOutcomeAfterFailure(acct *Account, msg core.IncomingMessage, co tools.CursorOutcome, progressList ...*progressForwarder) {
+func (s *Service) sendCursorOutcomeAfterFailure(turnCtx context.Context, acct *Account, msg core.IncomingMessage, co tools.CursorOutcome, progressList ...*progressForwarder) {
 	var progress *progressForwarder
 	if len(progressList) > 0 {
 		progress = progressList[0]
@@ -77,6 +88,8 @@ func (s *Service) sendCursorOutcomeAfterFailure(acct *Account, msg core.Incoming
 	if text == "" {
 		return
 	}
+	// Typing (if the turn showed it) stops right before this notice goes out.
+	stopTypingBeforeDelivery(turnCtx)
 	var sentID int
 	if progress != nil && progress.hasMessage() {
 		sentID = progress.deliverFinal(ctx, text, false)
@@ -130,9 +143,12 @@ func (s *Service) summarizeCursorOutcome(ctx context.Context, acct *Account, co 
 }
 
 // cursorUserText is the text handed to Cursor for this turn: the
-// person's own words, plus the full text of the message they replied
-// to, if any. A short follow-up such as 「你幫我跑SQL指令」 that replies
-// to an earlier message only makes sense together with that message.
+// person's own words first, verbatim, plus the full text of the message
+// they replied to (if any), plus the recent chat context organized by
+// speaker and time order. A short message such as 「@bot 處理一下」 that
+// refers to earlier reports in the group only makes sense together with
+// those messages. The context comes only from stored chat history; no
+// code or files are read.
 func (s *Service) cursorUserText(msg core.IncomingMessage, opts runOptions) string {
 	text := turnUserText(msg, opts)
 	if text == "" {
@@ -147,8 +163,22 @@ func (s *Service) cursorUserText(msg core.IncomingMessage, opts runOptions) stri
 			ref = m.Content
 		}
 	}
-	if strings.TrimSpace(ref) == "" {
+	ref = strings.TrimSpace(ref)
+	chatCtx := s.cursorChatContext(msg, opts, ref)
+	if ref == "" && chatCtx == "" {
 		return text
 	}
-	return text + "\n\n（對方回覆的是以下這則訊息）\n" + strings.TrimSpace(ref)
+	var b strings.Builder
+	b.WriteString("【對方原話】\n")
+	b.WriteString(text)
+	if ref != "" {
+		b.WriteString("\n\n【對方回覆的是以下這則訊息】\n")
+		b.WriteString(ref)
+	}
+	if chatCtx != "" {
+		b.WriteString("\n\n【最近的聊天上下文（依時間順序，供理解對方原話指的是什麼）】\n")
+		b.WriteString(chatCtx)
+	}
+	b.WriteString("\n\n請以【對方原話】為準，結合上面的上下文判斷要處理的事情。")
+	return b.String()
 }

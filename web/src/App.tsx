@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useState, type ReactNode } from 'react';
 import { api, asArray, errMsg, setUnauthorizedHandler } from './api';
 import type { Account } from './types';
 import { ErrorBox, Field, Loading } from './ui';
@@ -7,9 +7,11 @@ import JobsPage from './pages/Jobs';
 import AccountsPage from './pages/Accounts';
 import ModelsPage from './pages/Models';
 import { ChatsPage, McpPage, SkillsPage, ToolsPage } from './pages/AccountScoped';
+import { ChatDefaultsPage } from './pages/ChatSampling';
 import WalletsPage from './pages/Wallets';
 import { PeoplePage } from './pages/People';
 import { VaultPage } from './pages/Vault';
+import { LettaBlocksPage, LettaEditLogPage, LettaFoldersPage, LettaOpsPage } from './pages/Letta';
 import { ApprovalGrantsPage, MemoriesPage, ObservabilityPage, RoutinesPage, SettingsPage } from './pages/Ops';
 
 const NAV = [
@@ -17,31 +19,130 @@ const NAV = [
   { key: 'jobs', label: 'Jobs 任務追蹤', icon: '⚡' },
   { key: 'accounts', label: 'TG 帳號', icon: '◎' },
   { key: 'models', label: '模型 Profiles', icon: '⬡' },
-  { key: 'skills', label: '人格 / Skills', icon: '✎' },
-  { key: 'tools', label: '工具權限', icon: '⚙' },
-  { key: 'chats', label: 'Accepted Chats', icon: '✉' },
-  { key: 'mcp', label: 'MCP Servers', icon: '⛓' },
-  { key: 'wallets', label: '錢包', icon: '◈' },
+  { key: 'memory-persona', label: '記憶與人格', icon: '▤' },
+  { key: 'mcp-tools', label: 'MCP 與工具權限', icon: '⛓' },
+  { key: 'chats', label: '聊天室管理', icon: '✉' },
+  { key: 'security', label: '錢包・密碼庫・授權', icon: '◈' },
   { key: 'routines', label: '排程', icon: '◷' },
-  { key: 'memories', label: '記憶（TG 審核）', icon: '▤' },
-  { key: 'people', label: '人物身分', icon: '◉' },
-  { key: 'vault', label: '密碼庫', icon: '⚷' },
-  { key: 'grants', label: '授權 Grants', icon: '⚿' },
   { key: 'observability', label: '用量 / Audit / 日誌', icon: '≣' },
   { key: 'settings', label: '設定', icon: '☰' },
 ] as const;
 
 type PageKey = (typeof NAV)[number]['key'];
 
-function pageFromHash(): PageKey {
+const GROUPS = [
+  {
+    key: 'memory-persona',
+    tabs: [
+      { key: 'blocks', label: '核心記憶區塊' },
+      { key: 'memories', label: '歸檔記憶' },
+      { key: 'skills', label: '人格 / Skills' },
+      { key: 'folders', label: '知識庫資料夾' },
+      { key: 'edit-log', label: '記憶編輯紀錄' },
+      { key: 'letta-ops', label: '上下文與設定' },
+    ],
+  },
+  {
+    key: 'mcp-tools',
+    tabs: [
+      { key: 'mcp', label: 'MCP Servers' },
+      { key: 'tools', label: '工具權限' },
+    ],
+  },
+  {
+    key: 'chats',
+    tabs: [
+      { key: 'chats', label: 'Accepted Chats' },
+      { key: 'people', label: '人物身分' },
+      { key: 'defaults', label: '預設值' },
+    ],
+  },
+  {
+    key: 'security',
+    tabs: [
+      { key: 'wallets', label: '錢包' },
+      { key: 'vault', label: '密碼庫' },
+      { key: 'grants', label: '授權 Grants' },
+    ],
+  },
+] as const;
+
+type TabKey = (typeof GROUPS)[number]['tabs'][number]['key'];
+
+interface Route {
+  page: PageKey;
+  tab: TabKey | null;
+  redirect: string | null;
+}
+
+function findGroup(key: string) {
+  return GROUPS.find((g) => g.key === key);
+}
+
+function resolveRoute(input: string): Route {
+  const q = input.indexOf('?');
+  const key = q < 0 ? input : input.slice(0, q);
+  const params = new URLSearchParams(q < 0 ? '' : input.slice(q + 1));
+
+  for (const g of GROUPS) {
+    // The chat group shares its key with its first tab; resolve that route below.
+    const legacy = g.tabs.find((item) => item.key === key && item.key !== g.key);
+    if (legacy) {
+      const rest = q < 0 ? '' : input.slice(q + 1);
+      const suffix = rest ? '&' + rest : '';
+      return { page: g.key, tab: legacy.key, redirect: '/' + g.key + '?tab=' + legacy.key + suffix };
+    }
+  }
+
+  const group = findGroup(key);
+  if (group) {
+    const selected = group.tabs.find((item) => item.key === params.get('tab'));
+    const tab = (selected ?? group.tabs[0]).key;
+    return { page: group.key, tab, redirect: selected ? null : '/' + group.key + '?tab=' + tab };
+  }
+
+  // Preserve existing behavior for ungrouped and unknown pages.
+  return { page: (NAV.some((n) => n.key === input) ? input : 'dashboard') as PageKey, tab: null, redirect: null };
+}
+
+function routeFromHash(): Route {
   const h = window.location.hash.replace('#/', '').replace('#', '');
-  return (NAV.some((n) => n.key === h) ? h : 'dashboard') as PageKey;
+  return resolveRoute(h);
+}
+
+function syncRoute(): Route {
+  const route = routeFromHash();
+  if (route.redirect) {
+    window.history.replaceState(
+      window.history.state,
+      '',
+      window.location.pathname + window.location.search + '#' + route.redirect,
+    );
+    return { ...route, redirect: null };
+  }
+  return route;
+}
+
+function SectionPanel({ tab, children }: { tab: TabKey | null; children: ReactNode }) {
+  if (!tab) return <>{children}</>;
+  return (
+    <div id="section-tabpanel" role="tabpanel" aria-labelledby={'section-tab-' + tab} className="section-panel">
+      {children}
+    </div>
+  );
 }
 
 export default function App() {
   const [authChecked, setAuthChecked] = useState(false);
   const [username, setUsername] = useState<string | null>(null);
-  const [page, setPage] = useState<PageKey>(() => pageFromHash());
+  const [route, setRoute] = useState<Route>(() => routeFromHash());
+  const page = route.page;
+  const view: PageKey | TabKey = route.tab ?? route.page;
+  const group = findGroup(page);
+
+  useLayoutEffect(() => {
+    setRoute(syncRoute());
+  }, []);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [selectedAccountId, setSelectedAccountId] = useState<number | null>(() => {
@@ -83,14 +184,16 @@ export default function App() {
   }, [selectedAccountId]);
 
   useEffect(() => {
-    const onHash = () => setPage(pageFromHash());
+    const onHash = () => setRoute(syncRoute());
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
 
   const go = useCallback((key: string) => {
-    window.location.hash = `/${key}`;
-    setPage(key as PageKey);
+    const next = resolveRoute(key);
+    const target = next.redirect ?? (next.tab ? '/' + next.page + '?tab=' + next.tab : '/' + key);
+    if (window.location.hash !== '#' + target) window.location.hash = target;
+    setRoute({ ...next, redirect: null });
     setSidebarOpen(false);
   }, []);
 
@@ -145,7 +248,7 @@ export default function App() {
       </aside>
 
       <div className="main">
-        <header className="topbar">
+        <header className={group ? 'topbar topbar-grouped' : 'topbar'}>
           <button className="btn btn-ghost hamburger" onClick={() => setSidebarOpen(true)} aria-label="開啟選單">
             ☰
           </button>
@@ -173,22 +276,65 @@ export default function App() {
         </header>
 
         <main className="content">
-          {page === 'dashboard' && <DashboardPage go={go} />}
-          {page === 'jobs' && <JobsPage />}
-          {page === 'accounts' && <AccountsPage accounts={accounts} reloadAccounts={reloadAccounts} />}
-          {page === 'models' && <ModelsPage />}
-          {page === 'skills' && <SkillsPage {...scoped} />}
-          {page === 'tools' && <ToolsPage {...scoped} />}
-          {page === 'chats' && <ChatsPage {...scoped} />}
-          {page === 'mcp' && <McpPage {...scoped} />}
-          {page === 'wallets' && <WalletsPage />}
-          {page === 'routines' && <RoutinesPage {...scoped} />}
-          {page === 'memories' && <MemoriesPage {...scoped} />}
-          {page === 'people' && <PeoplePage {...scoped} />}
-          {page === 'vault' && <VaultPage accounts={accounts} />}
-          {page === 'grants' && <ApprovalGrantsPage />}
-          {page === 'observability' && <ObservabilityPage />}
-          {page === 'settings' && <SettingsPage />}
+          {group && (
+            <div
+              className="tabs section-tabs"
+              role="tablist"
+              aria-label={NAV.find((n) => n.key === page)?.label}
+              onKeyDown={(e) => {
+                const index = group.tabs.findIndex((item) => item.key === route.tab);
+                let next = -1;
+                if (e.key === 'ArrowRight') next = (index + 1) % group.tabs.length;
+                else if (e.key === 'ArrowLeft') next = (index - 1 + group.tabs.length) % group.tabs.length;
+                else if (e.key === 'Home') next = 0;
+                else if (e.key === 'End') next = group.tabs.length - 1;
+                if (next < 0) return;
+                e.preventDefault();
+                const tab = group.tabs[next];
+                go(`${group.key}?tab=${tab.key}`);
+                document.getElementById(`section-tab-${tab.key}`)?.focus();
+              }}
+            >
+              {group.tabs.map((item) => (
+                <button
+                  key={item.key}
+                  type="button"
+                  role="tab"
+                  id={`section-tab-${item.key}`}
+                  aria-selected={route.tab === item.key}
+                  aria-controls="section-tabpanel"
+                  tabIndex={route.tab === item.key ? 0 : -1}
+                  className={`tab${item.key === route.tab ? ' active' : ''}`}
+                  onClick={() => go(`${group.key}?tab=${item.key}`)}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          )}
+          <SectionPanel tab={route.tab}>
+            {view === 'dashboard' && <DashboardPage go={go} />}
+            {view === 'jobs' && <JobsPage />}
+            {view === 'accounts' && <AccountsPage accounts={accounts} reloadAccounts={reloadAccounts} />}
+            {view === 'models' && <ModelsPage />}
+            {view === 'skills' && <SkillsPage {...scoped} />}
+            {view === 'tools' && <ToolsPage {...scoped} />}
+            {view === 'chats' && <ChatsPage {...scoped} />}
+            {view === 'defaults' && <ChatDefaultsPage />}
+            {view === 'mcp' && <McpPage {...scoped} />}
+            {view === 'wallets' && <WalletsPage />}
+            {view === 'routines' && <RoutinesPage {...scoped} />}
+            {view === 'blocks' && <LettaBlocksPage {...scoped} />}
+            {view === 'memories' && <MemoriesPage {...scoped} />}
+            {view === 'folders' && <LettaFoldersPage {...scoped} />}
+            {view === 'edit-log' && <LettaEditLogPage {...scoped} />}
+            {view === 'letta-ops' && <LettaOpsPage {...scoped} />}
+            {view === 'people' && <PeoplePage {...scoped} />}
+            {view === 'vault' && <VaultPage accounts={accounts} />}
+            {view === 'grants' && <ApprovalGrantsPage />}
+            {view === 'observability' && <ObservabilityPage />}
+            {view === 'settings' && <SettingsPage />}
+          </SectionPanel>
         </main>
       </div>
     </div>

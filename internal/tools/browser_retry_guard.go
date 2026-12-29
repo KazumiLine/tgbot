@@ -184,6 +184,6 @@ func (d *Deps) recordBrowserRetryGuard(rs *runState, toolName string, args json.
 	if rs.stopReason == "" {
 		rs.stopReason = stopBrowserRetry
 	}
-	return fmt.Sprintf("\n⚠ 提早停止（browser_retry_limit）：同一頁面已截圖 %d 次、操作/檢查 %d 次（看圖→嘗試→再看圖 %d 輪），頁面仍未前進，可能卡在驗證碼或無法自動完成的步驟。請停止再試，直接回覆使用者：嘗試了什麼、被什麼擋住、接下來有哪些選項。",
+	return fmt.Sprintf("\n⚠ 提早停止（browser_retry_limit）：同一頁面已截圖 %d 次、操作/檢查 %d 次（看圖→嘗試→再看圖 %d 輪），頁面仍未前進，可能卡在驗證碼或無法自動完成的步驟。請停止再試；若 browser_handoff 可用，立刻呼叫 browser_handoff 在聊天室送出遠端瀏覽器按鈕交給對方接手，並用一句口語說明要請他做什麼，然後等對方完成再繼續，不要叫對方自己去開網站。只有 browser_handoff 無法使用時，才直接回覆使用者：嘗試了什麼、被什麼擋住。",
 		rs.bShots, rs.bActs, rs.bRounds)
 }

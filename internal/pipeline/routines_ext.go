@@ -10,6 +10,7 @@ import (
 
 	"tgagent/internal/agent"
 	"tgagent/internal/core"
+	"tgagent/internal/decision"
 	"tgagent/internal/scheduler"
 	"tgagent/internal/tools"
 )
@@ -404,10 +405,14 @@ func (s *Service) handoff(ctx context.Context, tc core.ToolContext, to, task, bo
 	// History: target's own approved memories as context data + task.
 	// Deliberately not the source chat history (no cross-account leak).
 	var history []*agent.Message
-	if mems := s.Memory.ApprovedFor(target.ID, tc.ChatID, "private"); len(mems) > 0 {
+	if mems := s.prefixMemories(target, tc.ChatID, "private"); len(mems) > 0 {
 		history = append(history, agent.UserMessage(memoryContextMessage(mems)))
 	}
 	history = append(history, agent.UserMessage(taskText.String()))
+	// Retrieval mode: relevant memories last, after the task text.
+	if rb := s.retrievedMemoryBlock(context.Background(), target, tc.ChatID, "private", taskText.String()); rb != "" {
+		history = append(history, agent.UserMessage(rb))
+	}
 	pol := chatPolicy{Found: true, Accepted: true}
 	text, err := s.runAgent(ctx, target, profile, msg, pol, runOptions{
 		initiator:       "handoff",
@@ -435,39 +440,221 @@ var coreToolNames = map[string]bool{
 	"search_tools": true, "call_tool": true, "skill_read": true, "ask_person": true,
 }
 
-// makeToolSelector builds the utility-model tool selector: the utility
-// model picks relevant tool names for the query; any failure falls
-// back to keyword scoring. Core discovery tools are always kept.
+// toolSelectorTimeout bounds one tool-selection model call so an
+// unreachable or hung selector endpoint cannot stall the turn.
+// Overridable in tests.
+var toolSelectorTimeout = 18 * time.Second
+
+// makeToolSelector builds the tool selector. Model order:
+//
+//	primary selector profile (if set) -> fallback selector profile (if
+//	set) -> utility model (only when the primary is not set, or the
+//	utility model was not already tried) -> keyword scoring.
+//
+// With both selector profiles empty this is exactly the old behavior:
+// utility model, then keyword scoring. A call fails when the profile
+// cannot be loaded, the request errors or times out, the output is not
+// a JSON array, or it contains no valid tool names. Core discovery
+// tools are always kept.
 func (s *Service) makeToolSelector(ctx context.Context, acct *Account) func(query string, catalog []tools.Spec) []string {
 	return func(query string, catalog []tools.Spec) []string {
-		names := s.selectToolsUtility(ctx, acct, query, catalog)
-		if len(names) == 0 {
+		names, abstained := s.selectTools(ctx, acct, query, catalog)
+		if !abstained && len(names) == 0 {
 			names = keywordSelectTools(query, catalog, 12)
 		}
 		return withCoreTools(names, catalog)
 	}
 }
 
+func (s *Service) selectTools(ctx context.Context, acct *Account, query string, catalog []tools.Spec) ([]string, bool) {
+	if names, abstained := s.selectToolsDecision(ctx, acct, query, catalog); abstained {
+		return nil, true
+	} else if len(names) > 0 {
+		return names, false
+	}
+	primary := acct.ToolSelectorProfileID
+	fallback := acct.ToolSelectorFallbackProfileID
+	if primary == "" && fallback == "" {
+		return s.selectToolsUtility(ctx, acct, query, catalog), false
+	}
+	tried := map[string]bool{}
+	attempt := func(role, id string) []string {
+		if id == "" || tried[id] {
+			return nil
+		}
+		tried[id] = true
+		p, err := s.LoadProfile(id)
+		if err != nil {
+			s.Store.LogChat("warn", acct.ID, 0, fmt.Sprintf("tool selector: %s profile %s unavailable: %v", role, id, err))
+			return nil
+		}
+		cctx, cancel := context.WithTimeout(ctx, toolSelectorTimeout)
+		defer cancel()
+		names, reason := s.selectToolsWithProfile(cctx, acct, *p, query, catalog)
+		if len(names) == 0 {
+			s.Store.LogChat("warn", acct.ID, 0, fmt.Sprintf("tool selector: %s model %s (%s) failed: %s", role, p.Name, p.Model, reason))
+			return nil
+		}
+		s.Store.LogChat("info", acct.ID, 0, fmt.Sprintf("tool selector: used %s model %s (%s), thinking=%s, picked=%d", role, p.Name, p.Model, thinkingLabel(p.DisableThinking), len(names)))
+		return names
+	}
+	if names := attempt("primary", primary); len(names) > 0 {
+		return names, false
+	}
+	if names := attempt("fallback", fallback); len(names) > 0 {
+		return names, false
+	}
+	// Never worse than before: the utility model gets a try unless it
+	// was already tried as primary/fallback.
+	utilID := acct.UtilityProfileID
+	if utilID == "" {
+		utilID = acct.ModelProfileID
+	}
+	if utilID != "" && !tried[utilID] {
+		if names := attempt("utility", utilID); len(names) > 0 {
+			return names, false
+		}
+	}
+	s.Store.LogChat("warn", acct.ID, 0, "tool selector: all model attempts failed, using keyword selection")
+	return nil, false
+}
+
+
+// selectToolsDecision scores catalog tools with the configured decision model
+// (Gemini Decision 2 or Cloudflare Clef-2), including a needs_tool abstention
+// question in the same request.
+//
+// Returns (nil, true) when the model explicitly decides no external/non-core
+// tools are needed so selectTools skips utility/keyword fallbacks.
+// Returns (nil, false) on disabled/error or when needs_tool >= threshold yet
+// zero catalog tools passed the threshold, allowing fallback to the legacy chain.
+func (s *Service) selectToolsDecision(ctx context.Context, acct *Account, query string, catalog []tools.Spec) ([]string, bool) {
+	dec := s.decisionService()
+	if dec == nil || len(catalog) == 0 || strings.TrimSpace(query) == "" {
+		return nil, false
+	}
+	cfg := dec.Config()
+	if dec.Override == nil && (cfg.Provider == decision.ProviderOff || !cfg.ToolSelection) {
+		return nil, false
+	}
+	if dec.Override != nil && !cfg.ToolSelection {
+		return nil, false
+	}
+	qs := make(map[string]decision.Question, len(catalog)+1)
+	qs["needs_tool"] = decision.Question{
+		Type:         "noul",
+		Instructions: "回答這個使用者需求是否需要呼叫任何外部工具或非核心工具？（純聊天、問候、簡單知識問答、可直接依對話回覆的問題不需要工具）",
+		NoulCriteria: &decision.NoulCriteria{
+			True:  "需要呼叫外部或非核心工具（例如查詢系統、讀寫檔案、執行指令、查資料庫、操作瀏覽器/排程/錢包等）才能完成",
+			False: "不需要呼叫額外工具，直接對話回覆或僅用核心工具即可處理",
+		},
+	}
+	idToName := make(map[string]string, len(catalog))
+	for i, spec := range catalog {
+		qid := fmt.Sprintf("t_%d", i)
+		idToName[qid] = spec.Name
+		qs[qid] = decision.Question{
+			Type:         "noul",
+			Instructions: fmt.Sprintf("完成這個使用者需求是否需要使用工具 %s（%s）？", spec.Name, spec.Desc),
+			NoulCriteria: &decision.NoulCriteria{
+				True:  "完成此使用者需求需要呼叫這個工具",
+				False: "不需要這個工具即可處理",
+			},
+		}
+	}
+	resp, err := dec.Decide(ctx, decision.Request{
+		State:     "使用者需求：\n" + query,
+		Questions: qs,
+	})
+	if err != nil {
+		if s.Store != nil {
+			s.Store.LogChat("warn", acct.ID, 0, fmt.Sprintf("tool selector: decision provider=%s failed (%v), falling back", cfg.Provider, err))
+		}
+		return nil, false
+	}
+	needsAns, hasNeeds := resp.Answers["needs_tool"]
+	type scoredTool struct {
+		name string
+		prob float64
+	}
+	var picked []scoredTool
+	for qid, name := range idToName {
+		if ans, ok := resp.Answers[qid]; ok && ans.Noul >= cfg.ToolThreshold {
+			picked = append(picked, scoredTool{name: name, prob: ans.Noul})
+		}
+	}
+	sort.Slice(picked, func(i, j int) bool {
+		if picked[i].prob != picked[j].prob {
+			return picked[i].prob > picked[j].prob
+		}
+		return picked[i].name < picked[j].name
+	})
+	if len(picked) > 12 {
+		picked = picked[:12]
+	}
+	if hasNeeds && needsAns.Noul < cfg.ToolThreshold {
+		if s.Store != nil {
+			s.Store.LogChat("info", acct.ID, 0, fmt.Sprintf("tool selector: decision provider=%s model=%s needs_tool=%.3f abstained=true (thresh=%.2f, raw_picked=%d)", resp.Provider, resp.Model, needsAns.Noul, cfg.ToolThreshold, len(picked)))
+		}
+		return nil, true
+	}
+	if len(picked) == 0 {
+		if s.Store != nil {
+			s.Store.LogChat("warn", acct.ID, 0, fmt.Sprintf("tool selector: decision provider=%s model=%s needs_tool=%.3f abstained=false picked 0 tools (thresh=%.2f), falling back", resp.Provider, resp.Model, needsAns.Noul, cfg.ToolThreshold))
+		}
+		return nil, false
+	}
+	names := make([]string, len(picked))
+	for i, p := range picked {
+		names[i] = p.name
+	}
+	if s.Store != nil {
+		s.Store.LogChat("info", acct.ID, 0, fmt.Sprintf("tool selector: used decision provider=%s model=%s needs_tool=%.3f abstained=false picked=%d (thresh=%.2f)", resp.Provider, resp.Model, needsAns.Noul, len(names), cfg.ToolThreshold))
+	}
+	return names, false
+}
+
+func thinkingLabel(disabled bool) string {
+	if disabled {
+		return "off"
+	}
+	return "on"
+}
+
 func (s *Service) selectToolsUtility(ctx context.Context, acct *Account, query string, catalog []tools.Spec) []string {
+	util, err := s.utilityProfile(acct)
+	if err != nil {
+		return nil
+	}
+	names, _ := s.selectToolsWithProfile(ctx, acct, *util, query, catalog)
+	return names
+}
+
+// selectToolsWithProfile asks profile p to pick tools. It returns the
+// valid picked names, or nil plus a short failure reason.
+func (s *Service) selectToolsWithProfile(ctx context.Context, acct *Account, p agent.Profile, query string, catalog []tools.Spec) ([]string, string) {
 	var sb strings.Builder
 	for _, spec := range catalog {
 		fmt.Fprintf(&sb, "- %s: %s\n", spec.Name, spec.Desc)
 	}
-	out, err := s.generateUtility(ctx, acct,
+	out, err := s.Runner.Generate(ctx, acct.ID, p,
 		"你是工具選擇器。依使用者需求從目錄挑最相關的工具（最多12個）。"+
 			"只輸出 JSON 陣列的工具名，例如 [\"bash\",\"file_read\"]。",
 		"需求："+query+"\n工具目錄：\n"+sb.String())
 	if err != nil {
-		return nil
+		if ctx.Err() == context.DeadlineExceeded {
+			return nil, "timeout"
+		}
+		return nil, "request error: " + err.Error()
 	}
 	start := strings.Index(out, "[")
 	end := strings.LastIndex(out, "]")
 	if start < 0 || end <= start {
-		return nil
+		return nil, "output is not a JSON array"
 	}
 	var picked []string
 	if err := json.Unmarshal([]byte(out[start:end+1]), &picked); err != nil {
-		return nil
+		return nil, "output is not a JSON array of tool names"
 	}
 	valid := map[string]bool{}
 	for _, spec := range catalog {
@@ -479,7 +666,10 @@ func (s *Service) selectToolsUtility(ctx context.Context, acct *Account, query s
 			names = append(names, n)
 		}
 	}
-	return names
+	if len(names) == 0 {
+		return nil, "no valid tool names"
+	}
+	return names, ""
 }
 
 // keywordSelectTools scores catalog entries by token overlap with the

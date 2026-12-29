@@ -101,6 +101,7 @@ func (f *fakeBridge) PinMessage(ctx context.Context, chatID int64, msgID int) er
 func (f *fakeBridge) SendPoll(ctx context.Context, chatID int64, question string, options []string) error {
 	return nil
 }
+func (f *fakeBridge) DownloadMedia(ctx context.Context, chatID int64, msgID int) (*core.DownloadedMedia, error) { return nil, nil }
 func (f *fakeBridge) UpdateProfile(ctx context.Context, firstName, lastName, bio string) error {
 	return nil
 }
@@ -348,8 +349,14 @@ func TestSkillReadAndSearchAndNarrowing(t *testing.T) {
 			t.Errorf("narrowed set missing %s (have %v)", want, names)
 		}
 	}
-	if names["wallet_list"] || names["browser_click"] {
+	if names["wallet_list"] {
 		t.Errorf("narrowed set should not load everything: %v", names)
+	}
+	// Full-access runs always load bash, cursor_task and core browser tools.
+	for _, want := range fullAccessCoreToolNames {
+		if !names[want] {
+			t.Errorf("full-access narrowed set missing %s (have %v)", want, names)
+		}
 	}
 	// search_tools finds an unloaded tool with its schema.
 	out, err = Execute(ctx, d, operatorTC, specByName(t, "search_tools"), json.RawMessage(`{"query":"wallet balances"}`))
@@ -357,17 +364,26 @@ func TestSkillReadAndSearchAndNarrowing(t *testing.T) {
 		t.Fatalf("search_tools = %q %v", out, err)
 	}
 	// Selector injection overrides keyword matching.
-	d2 := &Deps{Store: st, ToolThreshold: 11,
+	d2 := &Deps{Store: st, ToolThreshold: 12,
 		ToolSelector: func(query string, catalog []Spec) []string { return []string{"cursor_task"} }}
 	names = toolNames(t, d2, operatorTC, "anything")
-	if !names["cursor_task"] || names["bash"] {
+	if !names["cursor_task"] || !names["bash"] {
 		t.Errorf("selector narrowing wrong: %v", names)
+	}
+	if names["wallet_list"] {
+		t.Errorf("selector narrowing loaded unselected wallet_list: %v", names)
 	}
 	// Above threshold with no query: core+call_tool only.
 	d3 := &Deps{Store: st} // default threshold 40; catalog is 42 builtins
 	names = toolNames(t, d3, operatorTC, "")
-	if !names["call_tool"] || names["bash"] {
+	if !names["call_tool"] || !names["bash"] || !names["cursor_task"] {
 		t.Errorf("default-threshold narrowing wrong: %v", names)
+	}
+	// Without full access the extra core tools are not force-loaded.
+	member := core.ToolContext{AccountID: "acct1", Initiator: "member"}
+	names = toolNames(t, d3, member, "")
+	if names["bash"] || names["cursor_task"] || names["browser_navigate"] {
+		t.Errorf("non-full-access run must not get full-access core tools: %v", names)
 	}
 	// Below threshold: everything visible loads.
 	d4 := &Deps{Store: st, ToolThreshold: 1000}
@@ -558,8 +574,9 @@ func TestReadOnlyMarkingAndGate(t *testing.T) {
 		"tg_search": true, "memory_search": true, "skill_read": true, "search_tools": true,
 		"wallet_list": true, "wallet_balances": true, "schedule_list": true,
 		"wallet_connect_status": true, "wallet_connect_list": true,
-		"tool_result_read": true,
+		"tool_result_read": true, "code_lookup": true,
 		"person_get":       true, "person_list": true, "vault_list": true,
+		"archival_memory_search": true, "open_files": true, "grep_files": true, "semantic_search_files": true,
 	}
 	for _, s := range Catalog() {
 		if s.ReadOnly != wantRO[s.Name] {
@@ -631,8 +648,13 @@ func TestObservationMasking(t *testing.T) {
 	id, _ := strconv.ParseInt(m[1], 10, 64)
 	back, err := Execute(context.Background(), d, operatorTC, specByName(t, "tool_result_read"),
 		json.RawMessage(fmt.Sprintf(`{"result_id":%d}`, id)))
-	if err != nil || back != long {
-		t.Fatalf("tool_result_read len=%d err=%v, want full %d", len(back), err, len(long))
+	if err != nil || !strings.HasPrefix(back, long[:4000]) || !strings.Contains(back, "offset=4000") {
+		t.Fatalf("tool_result_read default page wrong: len=%d err=%v", len(back), err)
+	}
+	backFull, err := Execute(context.Background(), d, operatorTC, specByName(t, "tool_result_read"),
+		json.RawMessage(fmt.Sprintf(`{"result_id":%d,"limit":9000}`, id)))
+	if err != nil || backFull != long {
+		t.Fatalf("tool_result_read full limit len=%d err=%v, want %d", len(backFull), err, len(long))
 	}
 	// Cross-account read blocked.
 	other := operatorTC

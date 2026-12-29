@@ -8,7 +8,10 @@ import (
 	"time"
 
 	"github.com/cloudwego/eino/adk"
+	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
+
+	"tgagent/internal/letta"
 )
 
 // SteeringMessage is a new user message that arrived while the agent
@@ -36,6 +39,10 @@ type RunHooks struct {
 	// Summarize optionally summarizes older dialogue turns during Tier 2
 	// context compaction.
 	Summarize func(ctx context.Context, text string) (string, error)
+	// OnPreEvictionSave is optionally called right before Tier 2 sliding-window
+	// eviction when tokens jumped straight past the compaction threshold without
+	// a prior warning turn, so critical facts can be saved to memory first.
+	OnPreEvictionSave func(ctx context.Context, evicting []*schema.Message)
 	// OnProgressText is called (synchronously, in loop order) with the
 	// assistant text emitted alongside tool calls in an intermediate
 	// step, e.g. a short opening ack before a multi-step investigation.
@@ -44,6 +51,18 @@ type RunHooks struct {
 	// OnModelStart / OnModelEnd report each ReAct loop model invocation for live job tracking.
 	OnModelStart func(ctx context.Context, iter int, msgCount int)
 	OnModelEnd   func(ctx context.Context, iter int, durationMS int64, text string, toolCalls []string, promptTokens, completionTokens int)
+	// OnReasoning records inner-thoughts / reasoning content for admin debugging (Q7, never sent to Telegram).
+	OnReasoning func(ctx context.Context, iter int, reasoning string)
+	// WrapUpReserve, if positive, triggers a graceful tool-less wrap-up
+	// ("time_budget") when ctx.Deadline() has <= WrapUpReserve remaining
+	// (for iter > 1). When zero, a default 90s reserve applies once the
+	// run has been active for at least 60s so short test timeouts are
+	// unaffected.
+	WrapUpReserve time.Duration
+	// Delegate, when set and Available, guards Cursor delegation for
+	// code-change requests (round-1 / round-4 reminders, and keeping
+	// cursor_task available for one final call at wrap-up).
+	Delegate *DelegateGuard
 	// PlanExec enables optional plan-execute-replan orchestration around
 	// per-step ReAct loops. When nil or !Enabled, Runner.Run runs a
 	// single ReAct loop.
@@ -124,6 +143,8 @@ type loopMiddleware struct {
 	modelName     string
 	maxIterations int
 	readOnlyMap   map[string]bool
+	knownTools    map[string]bool
+	toolsByName   map[string]tool.BaseTool
 
 	mu                   sync.Mutex
 	iteration            int
@@ -132,9 +153,18 @@ type loopMiddleware struct {
 	lastPromptTokens     int
 	lastMsgCountAtReport int
 	summaryCache         tier2SummaryCache
+	memoryPressureWarned bool
+	delegateReminded     bool
+	delegateWrapKept     bool
 	currentStep          *stepCoordinator
 	modelStartAt         time.Time
+	runStartAt           time.Time
 }
+
+const (
+	defaultWrapUpReserve    = 90 * time.Second
+	defaultWrapUpMinElapsed = 60 * time.Second
+)
 
 func (mw *loopMiddleware) snapshot() (msgs []*schema.Message, stopReason string) {
 	mw.mu.Lock()
@@ -173,7 +203,12 @@ func (mw *loopMiddleware) BeforeModelRewriteState(
 	mw.mu.Lock()
 	mw.iteration++
 	iter := mw.iteration
-	mw.modelStartAt = time.Now()
+	now := time.Now()
+	mw.modelStartAt = now
+	if mw.runStartAt.IsZero() {
+		mw.runStartAt = now
+	}
+	runStartAt := mw.runStartAt
 	lastReportedPrompt := mw.lastPromptTokens
 	lastReportedCount := mw.lastMsgCountAtReport
 	mw.mu.Unlock()
@@ -193,12 +228,14 @@ func (mw *loopMiddleware) BeforeModelRewriteState(
 		}
 	}
 
-	// 2. Tiered context overflow management using provider-reported prompt tokens.
-	limit := defaultContextTokenLimit
+	// 2. Letta sliding-window context management with MemGPT memory-pressure warning (Q4 B).
+	limit := 0
 	if hooks != nil && hooks.ContextTokenLimit > 0 {
 		limit = hooks.ContextTokenLimit
 	}
-	threshold := contextBudgetThreshold(limit, mw.modelName)
+	th := letta.ModelThresholdFor(mw.modelName, limit)
+	threshold := th.CompactionTokens()
+	warnThreshold := th.WarnTokens()
 	currentTokens := 0
 	if lastReportedPrompt > 0 {
 		currentTokens = lastReportedPrompt
@@ -207,6 +244,24 @@ func (mw *loopMiddleware) BeforeModelRewriteState(
 		}
 	} else {
 		currentTokens = estimateMessagesTokens(state.Messages)
+	}
+	justWarned := false
+	if currentTokens >= warnThreshold {
+		mw.mu.Lock()
+		alreadyWarned := mw.memoryPressureWarned
+		if !alreadyWarned {
+			mw.memoryPressureWarned = true
+			justWarned = true
+		}
+		mw.mu.Unlock()
+		if justWarned {
+			if mw.runner != nil {
+				mw.runner.emit(acctID, "letta_memory_pressure_warn", fmt.Sprintf("tokens=%d limit=%d", currentTokens, th.ContextWindow))
+			}
+			if currentTokens <= threshold {
+				state.Messages = append(state.Messages, schema.UserMessage(letta.MemoryPressureWarning(currentTokens, th.ContextWindow)))
+			}
+		}
 	}
 	if currentTokens > threshold {
 		evicted, saved := evictOlderToolResults(state.Messages, keepRecentToolMessages)
@@ -217,18 +272,63 @@ func (mw *loopMiddleware) BeforeModelRewriteState(
 			}
 		}
 		if currentTokens > threshold {
-			var summarizeFn func(context.Context, string) (string, error)
-			if hooks != nil {
-				summarizeFn = hooks.Summarize
-			}
-			mw.mu.Lock()
-			compacted, ok := summarizeOlderDialogue(ctx, state.Messages, &mw.summaryCache, summarizeFn)
-			mw.mu.Unlock()
-			if ok {
-				state.Messages = compacted
-				if mw.runner != nil {
-					mw.runner.emit(acctID, "context_tier2_summarize", fmt.Sprintf("messages=%d", len(compacted)))
+			if justWarned && currentTokens < th.ContextWindow {
+				state.Messages = append(state.Messages, schema.UserMessage(letta.MemoryPressureWarning(currentTokens, th.ContextWindow)))
+			} else {
+				if justWarned && hooks != nil && hooks.OnPreEvictionSave != nil {
+					sliding := make([]letta.SlidingMsg, len(state.Messages))
+					for i, m := range state.Messages {
+						if m == nil {
+							continue
+						}
+						sliding[i] = letta.SlidingMsg{Role: string(m.Role), HasToolCalls: len(m.ToolCalls) > 0, Tokens: len([]rune(m.Content)) / 2}
+					}
+					if sIdx, eIdx := letta.SelectEvictionCutoff(sliding, th.KeepFraction, 6); eIdx > sIdx {
+						hooks.OnPreEvictionSave(ctx, state.Messages[sIdx:eIdx])
+					}
 				}
+				var summarizeFn func(context.Context, string) (string, error)
+				if hooks != nil {
+					summarizeFn = hooks.Summarize
+				}
+				mw.mu.Lock()
+				compacted, ok := summarizeOlderDialogue(ctx, state.Messages, &mw.summaryCache, summarizeFn)
+				mw.mu.Unlock()
+				if ok {
+					state.Messages = compacted
+					if mw.runner != nil {
+						mw.runner.emit(acctID, "context_tier2_summarize", fmt.Sprintf("messages=%d", len(compacted)))
+					}
+				}
+				if justWarned {
+					state.Messages = append(state.Messages, schema.UserMessage(letta.MemoryPressureWarning(currentTokens, th.ContextWindow)))
+				}
+			}
+		}
+	}
+
+	// 2b. Cursor delegation guard.
+	dg := (*DelegateGuard)(nil)
+	if hooks != nil {
+		dg = hooks.Delegate
+	}
+	if dg != nil && dg.Available && hasToolInfo(state.ToolInfos, "cursor_task") && !cursorCalledIn(state.Messages) {
+		mw.mu.Lock()
+		reminded := mw.delegateReminded
+		mw.mu.Unlock()
+		switch {
+		case iter == 1 && dg.Immediate:
+			state.Messages = append(state.Messages, schema.UserMessage(delegateNowReminder))
+			if mw.runner != nil {
+				mw.runner.emit(acctID, "cursor_delegate_reminder", "round=1 immediate=true")
+			}
+		case iter >= DelegateRemindRound && !reminded && (dg.Immediate || dg.Candidate || modelSaidDelegateIn(state.Messages)):
+			state.Messages = append(state.Messages, schema.UserMessage(delegateDueReminder))
+			mw.mu.Lock()
+			mw.delegateReminded = true
+			mw.mu.Unlock()
+			if mw.runner != nil {
+				mw.runner.emit(acctID, "cursor_delegate_reminder", fmt.Sprintf("round=%d", iter))
 			}
 		}
 	}
@@ -241,20 +341,70 @@ func (mw *loopMiddleware) BeforeModelRewriteState(
 			wrapReason = r
 		}
 	}
+	if wrapReason == "" && iter > 1 && len(state.ToolInfos) > 0 {
+		if dl, ok := ctx.Deadline(); ok {
+			remaining := time.Until(dl)
+			if hooks != nil && hooks.WrapUpReserve > 0 {
+				if remaining <= hooks.WrapUpReserve {
+					wrapReason = "time_budget"
+				}
+			} else if !runStartAt.IsZero() && time.Since(runStartAt) >= defaultWrapUpMinElapsed && remaining <= defaultWrapUpReserve {
+				wrapReason = "time_budget"
+			}
+		}
+	}
 	if wrapReason == "" && mw.maxIterations > 1 && iter >= mw.maxIterations && len(state.ToolInfos) > 0 {
 		wrapReason = "step_limit"
 	}
+	toolsBeforeWrap := append([]*schema.ToolInfo(nil), state.ToolInfos...)
 	if wrapReason != "" {
-		state.ToolInfos = nil
+		if wrapReason == "browser_retry_limit" {
+			// Keep browser_handoff available so the model can hand the
+			// browser to the human instead of only reporting that it stopped.
+			var keep []*schema.ToolInfo
+			for _, ti := range state.ToolInfos {
+				if ti != nil && ti.Name == "browser_handoff" {
+					keep = append(keep, ti)
+				}
+			}
+			state.ToolInfos = keep
+		} else {
+			state.ToolInfos = nil
+		}
+		keepCursor := false
+		if dg != nil && dg.Available && wrapReason != "browser_retry_limit" &&
+			(dg.Immediate || dg.Candidate || modelSaidDelegateIn(state.Messages)) && !cursorCalledIn(state.Messages) {
+			mw.mu.Lock()
+			kept := mw.delegateWrapKept
+			mw.delegateWrapKept = true
+			mw.mu.Unlock()
+			if !kept {
+				for _, ti := range toolsBeforeWrap {
+					if ti != nil && ti.Name == "cursor_task" {
+						keepCursor = true
+						state.ToolInfos = []*schema.ToolInfo{ti}
+					}
+				}
+			}
+		}
 		reminder := fmt.Sprintf("<system-reminder>Stop calling tools (reason: %s). "+
-			"Do NOT request any more tool calls. Summarize your findings and answer the user directly "+
-			"using all the information you have gathered so far.</system-reminder>", wrapReason)
-		if wrapReason == "browser_retry_limit" || wrapReason == "same_tool_failures" {
+			"Do NOT request any more tool calls. Summarize what you have already found and answer the user directly. "+
+			"If a venue, table, operator, or entity name could not be matched in the database or logs, "+
+			"clearly state what you checked and ask the user to clarify which venue/table/target they mean.</system-reminder>", wrapReason)
+		if wrapReason == "browser_retry_limit" {
+			reminder = "<system-reminder>Stop retrying browser actions (reason: browser_retry_limit). " +
+				"The same browser step / CAPTCHA made no progress after repeated attempts. " +
+				"If browser_handoff is available and you have not called it yet in this run, call browser_handoff NOW " +
+				"(reason: captcha or verification) so the user gets the remote browser button in this chat and can take over; " +
+				"then reply with one casual sentence saying what is blocked and asking them to tap the button and tell you when done. " +
+				"Do not tell the user to open the website themselves. Only if browser_handoff is unavailable, reply with what you tried and what blocked you.</system-reminder>"
+		} else if wrapReason == "same_tool_failures" {
 			reminder = fmt.Sprintf("<system-reminder>Stop calling tools (reason: %s). "+
-				"Do NOT request any more tool calls. The same browser step / CAPTCHA or the same tool kept failing or "+
-				"made no progress after repeated attempts. Reply to the user now: say clearly what you tried, "+
-				"what blocked you (e.g. the CAPTCHA or error), what you already found, and the next options "+
-				"(for example asking the user to complete the verification or choosing another approach).</system-reminder>", wrapReason)
+				"Do NOT request any more tool calls. The same tool kept failing after repeated attempts. Reply to the user now: say clearly what you tried, "+
+				"what blocked you, what you already found, and the next options.</system-reminder>", wrapReason)
+		}
+		if keepCursor {
+			reminder = fmt.Sprintf(delegateWrapUpReminder, wrapReason)
 		}
 		state.Messages = append(state.Messages, schema.UserMessage(reminder))
 		mw.mu.Lock()
@@ -290,13 +440,29 @@ func (mw *loopMiddleware) AfterModelRewriteState(
 	mw.lastMessages = make([]*schema.Message, len(state.Messages))
 	copy(mw.lastMessages, state.Messages)
 	if last != nil && len(last.ToolCalls) > 0 {
-		mw.currentStep = newStepCoordinator(last.ToolCalls, mw.readOnlyMap)
+		mw.currentStep = newStepCoordinator(last.ToolCalls, mw.readOnlyMap, mw.knownTools)
 	} else {
 		mw.currentStep = nil
 	}
 	iter := mw.iteration
 	startedAt := mw.modelStartAt
 	mw.mu.Unlock()
+	if last != nil && last.Role == schema.Assistant {
+		if reasoning, cleaned := extractInnerThoughts(last); reasoning != "" || cleaned != last.Content || last.ReasoningContent != "" {
+			if cleaned != last.Content || last.ReasoningContent != "" {
+				cp := *last
+				cp.Content = cleaned
+				cp.ReasoningContent = ""
+				state.Messages[len(state.Messages)-1] = &cp
+				last = &cp
+			}
+			if reasoning != "" {
+				if hooks := runHooksFromContext(ctx); hooks != nil && hooks.OnReasoning != nil {
+					hooks.OnReasoning(ctx, iter, reasoning)
+				}
+			}
+		}
+	}
 	if hooks := runHooksFromContext(ctx); hooks != nil && hooks.OnModelEnd != nil && last != nil {
 		var durMS int64
 		if !startedAt.IsZero() {

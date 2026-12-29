@@ -273,7 +273,7 @@ func TestEditDuringRunBeforeReplyWithholdsOriginalReply(t *testing.T) {
 		t.Fatalf("runs=%d want 2 (re-evaluation with edited text)", n)
 	}
 	time.Sleep(300 * time.Millisecond)
-	sent := append([]int(nil), sb.sentReplyTo...)
+	sent := sb.replyTos()
 	if len(sent) != 1 {
 		t.Fatalf("sent=%v, want exactly one reply (original-text reply withheld)", sent)
 	}

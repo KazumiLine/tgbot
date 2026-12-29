@@ -4,6 +4,7 @@ package memory
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -12,12 +13,17 @@ import (
 	"tgagent/internal/store"
 )
 
-type Service struct{ st *store.Store }
+type Service struct {
+	st      *store.Store
+	decrypt DecryptFunc
+}
 
 func New(st *store.Store) *Service {
 	s := &Service{st: st}
 	s.migrate()
 	s.migratePeople()
+	s.migrateRetrieval()
+	s.migrateVersions()
 	return s
 }
 
@@ -137,6 +143,30 @@ func (s *Service) FindByTGMsgID(accountID string, chatID int64, tgMsgID int) (*E
 	return &e, nil
 }
 
+// UserMessagesAfterTGMsgID returns incoming user messages with tg_msg_id > afterTGMsgID, oldest first.
+func (s *Service) UserMessagesAfterTGMsgID(accountID string, chatID int64, afterTGMsgID int, limit int) ([]Entry, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := s.st.DB().Query(`SELECT id,role,sender_name,sender_id,content,tg_msg_id,reply_to_id,reply_quote,media_path,media_mime,created_at FROM messages
+		WHERE account_id=? AND chat_id=? AND role='user' AND tg_msg_id>? ORDER BY tg_msg_id ASC, id ASC LIMIT ?`,
+		accountID, chatID, afterTGMsgID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var list []Entry
+	for rows.Next() {
+		var e Entry
+		if err := rows.Scan(&e.ID, &e.Role, &e.Sender, &e.SenderID, &e.Content,
+			&e.TGMsgID, &e.ReplyToID, &e.ReplyQuote, &e.MediaPath, &e.MediaMIME, &e.CreatedAt); err != nil {
+			return nil, err
+		}
+		list = append(list, e)
+	}
+	return list, rows.Err()
+}
+
 // Recent returns the last n messages of a chat, oldest first.
 func (s *Service) Recent(accountID string, chatID int64, n int) ([]Entry, error) {
 	rows, err := s.st.DB().Query(`SELECT id,role,sender_name,sender_id,content,tg_msg_id,reply_to_id,reply_quote,media_path,media_mime,created_at FROM messages
@@ -206,6 +236,82 @@ func (s *Service) SetSummary(accountID string, chatID, upTo int64, summary strin
 	return err
 }
 
+// SearchFTSOptions holds optional filters for recall/conversation search.
+type SearchFTSOptions struct {
+	Roles     []string // e.g. ["user", "assistant"]
+	StartDate string   // RFC3339 or YYYY-MM-DD prefix
+	EndDate   string   // RFC3339 or YYYY-MM-DD prefix
+	ChatID    int64    // 0 = all chats
+	Limit     int
+}
+
+// SearchFTSFiltered searches recorded messages (FTS5) with optional role,
+// date range, and chat_id filters (Letta conversation_search parity).
+func (s *Service) SearchFTSFiltered(accountID, query string, opts SearchFTSOptions) ([]Entry, error) {
+	if opts.Limit <= 0 || opts.Limit > 100 {
+		opts.Limit = 20
+	}
+	var conds []string
+	var args []any
+	from := "messages m"
+	q := ftsQuery(query)
+	if q != "" {
+		from = "messages_fts f JOIN messages m ON m.id=f.rowid"
+		conds = append(conds, "f.content MATCH ?")
+		args = append(args, q)
+	}
+	conds = append(conds, "m.account_id=?")
+	args = append(args, accountID)
+	if opts.ChatID != 0 {
+		conds = append(conds, "m.chat_id=?")
+		args = append(args, opts.ChatID)
+	}
+	if len(opts.Roles) > 0 {
+		ph := make([]string, 0, len(opts.Roles))
+		for _, r := range opts.Roles {
+			r = strings.TrimSpace(r)
+			if r != "" {
+				ph = append(ph, "?")
+				args = append(args, r)
+			}
+		}
+		if len(ph) > 0 {
+			conds = append(conds, "m.role IN ("+strings.Join(ph, ",")+")")
+		}
+	}
+	if sd := strings.TrimSpace(opts.StartDate); sd != "" {
+		conds = append(conds, "m.created_at >= ?")
+		args = append(args, sd)
+	}
+	if ed := strings.TrimSpace(opts.EndDate); ed != "" {
+		if len(ed) == 10 {
+			ed += "T23:59:59Z"
+		}
+		conds = append(conds, "m.created_at <= ?")
+		args = append(args, ed)
+	}
+	if q == "" && len(opts.Roles) == 0 && opts.StartDate == "" && opts.EndDate == "" && opts.ChatID == 0 {
+		return nil, fmt.Errorf("empty query")
+	}
+	args = append(args, opts.Limit)
+	sqlQ := "SELECT m.id,m.role,m.sender_name,m.sender_id,m.content,m.created_at FROM " + from +
+		" WHERE " + strings.Join(conds, " AND ") + " ORDER BY m.id DESC LIMIT ?"
+	rows, err := s.st.DB().Query(sqlQ, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Entry
+	for rows.Next() {
+		var e Entry
+		if err := rows.Scan(&e.ID, &e.Role, &e.Sender, &e.SenderID, &e.Content, &e.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
 // SearchFTS searches recorded messages (FTS5), scoped to one account.
 func (s *Service) SearchFTS(accountID, query string, limit int) ([]Entry, error) {
 	q := ftsQuery(query)
@@ -254,6 +360,15 @@ type LongTerm struct {
 	// e.g. "operator:12345" or "learning:operator:12345".
 	Source    string `json:"source"`
 	CreatedAt string `json:"created_at"`
+	// Pinned marks a core memory that stays in the stable prompt prefix
+	// in retrieval mode.
+	Pinned bool `json:"pinned"`
+	// ReplacesID is set on a proposal that, once approved, supersedes
+	// the approved memory with this id.
+	ReplacesID string `json:"replaces_id"`
+	// SupersededBy is set on a memory whose status is "superseded".
+	SupersededBy string   `json:"superseded_by"`
+	Tags         []string `json:"tags,omitempty"`
 }
 
 // Propose records a pending-review long-term memory. source is the
@@ -264,11 +379,38 @@ func (s *Service) Propose(accountID, scope string, chatID int64, content string,
 	if len(source) > 0 {
 		src = source[0]
 	}
+	if redacted, changed := RedactSecrets(content); changed {
+		content = redacted
+		if s.st != nil {
+			s.st.LogChat("warn", accountID, chatID, "memory: redacted sensitive data before proposing memory")
+		}
+	}
 	lt := &LongTerm{ID: secrets.NewID(), AccountID: accountID, Scope: scope, ChatID: chatID,
 		Content: content, Status: "pending", Source: src, CreatedAt: store.Now()}
 	_, err := s.st.DB().Exec(`INSERT INTO memories(id,account_id,scope,chat_id,content,status,source,created_at)
 		VALUES(?,?,?,?,?,?,?,?)`, lt.ID, lt.AccountID, lt.Scope, lt.ChatID, lt.Content, lt.Status, lt.Source, lt.CreatedAt)
 	return lt, err
+}
+
+// AddApprovedWithTags writes an immediately active (approved) archival memory
+// with optional tags (Q3 B).
+func (s *Service) AddApprovedWithTags(accountID, scope string, chatID int64, content, source string, tags []string) (*LongTerm, error) {
+	lt, err := s.AddApproved(accountID, scope, chatID, content, source)
+	if err != nil {
+		return nil, err
+	}
+	if len(tags) > 0 {
+		clean := make([]string, 0, len(tags))
+		for _, t := range tags {
+			if t = strings.TrimSpace(t); t != "" {
+				clean = append(clean, t)
+			}
+		}
+		raw, _ := json.Marshal(clean)
+		_, _ = s.st.DB().Exec(`UPDATE memories SET tags_json=? WHERE id=?`, string(raw), lt.ID)
+		lt.Tags = clean
+	}
+	return lt, nil
 }
 
 // AddApproved writes an already-approved memory (operator explicitly

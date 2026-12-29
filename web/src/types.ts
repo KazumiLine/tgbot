@@ -7,8 +7,11 @@ export interface Account {
   status: string;
   persona: string;
   operator_user_id: number;
-  model_profile_id: number;
-  utility_profile_id: number;
+  model_profile_id: string;
+  utility_profile_id: string;
+  // 選工具模型：主選 / 備選（空字串 = 未設定，沿用工具/輕量模型）
+  tool_selector_profile_id?: string;
+  tool_selector_fallback_profile_id?: string;
   enabled: boolean;
   // 後端以 0/1 回傳；是否自動在 bio 標明 AI 助理（預設開）
   auto_bio: boolean | number;
@@ -54,6 +57,8 @@ export interface ModelProfile {
   has_key: boolean;
   temperature: number;
   max_tokens: number;
+  // 思考：後端以 0/1 回傳，預設 1（開，不送 reasoning_effort）
+  thinking?: boolean | number;
 }
 
 export interface Skill {
@@ -76,6 +81,12 @@ export interface ChatPolicy {
   selective: boolean;
   rules: string;
   selective_conditions?: string;
+  sampling_mode?: string;
+  sampling_interval_min?: number;
+  debounce_sec?: number;
+  lookback_count?: number;
+  max_concurrent_sessions?: number;
+  last_processed_msg_id?: number;
 }
 
 export interface ToolPermission {
@@ -203,11 +214,15 @@ export interface LogEntry {
 }
 
 export interface Memory {
-  id: number;
+  id: string;
   scope: string;
   content: string;
   status: string;
   created_at: string;
+  source?: string;
+  pinned?: boolean;
+  replaces_id?: string;
+  superseded_by?: string;
 }
 
 export interface Settings {
@@ -222,6 +237,36 @@ export interface Settings {
   public_base_url?: string;
   helper_bot_app_short_name?: string;
   helper_bot_main_app_enabled?: string;
+  memory_retrieval_mode?: string;
+  memory_embedding_provider?: string;
+  memory_embedding_profile_id?: string;
+  memory_embedding_base_url?: string;
+  memory_embedding_model?: string;
+  memory_embedding_api_key_set?: boolean;
+  memory_retrieval_top_k?: string;
+  memory_core_max_items?: string;
+  memory_core_max_runes?: string;
+  memory_learning_profile_id?: string;
+  memory_embedding_resolved?: { provider: string; base_url: string; model: string; source: string; has_key: boolean };
+  decision_provider?: string;
+  gemini_api_key_set?: boolean;
+  gemini_decision_model?: string;
+  cloudflare_account_id?: string;
+  cloudflare_api_token_set?: boolean;
+  clef_model?: string;
+  decision_tool_selection?: string;
+  decision_selective_reply?: string;
+  decision_memory_rerank?: string;
+  decision_tool_threshold?: string;
+  decision_reply_threshold?: string;
+  decision_memory_threshold?: string;
+  decision_memory_candidates?: string;
+  chat_default_sampling_mode?: string;
+  chat_default_sampling_interval_min?: string;
+  chat_default_debounce_sec?: string;
+  chat_default_lookback_count?: string;
+  chat_default_max_concurrent_sessions?: string;
+  chat_default_reply_strategy?: string;
 }
 
 export interface Dashboard {
@@ -254,6 +299,8 @@ export interface AgentJob {
   status: 'running' | 'waiting_input' | 'done' | 'failed' | 'canceled' | string;
   iteration_count: number;
   tool_call_count: number;
+  memory_edits?: number;
+  context_tokens?: number;
   final_reply: string;
   error_text: string;
   started_at: string;
@@ -269,6 +316,7 @@ export interface AgentJobStep {
   kind: 'model_start' | 'model_end' | 'tool_start' | 'tool_end' | 'assistant_text' | 'status' | 'error' | string;
   tool_name: string;
   summary: string;
+  reasoning?: string;
   duration_ms: number;
   is_error: boolean;
   created_at: string;

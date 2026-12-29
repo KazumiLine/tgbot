@@ -58,6 +58,7 @@ type fakeBridge struct {
 
 func (f *fakeBridge) AccountID() string { return "acct-1" }
 func (f *fakeBridge) Connected() bool   { return true }
+func (f *fakeBridge) DownloadMedia(context.Context, int64, int) (*core.DownloadedMedia, error) { return nil, nil }
 func (f *fakeBridge) UpdateProfile(_ context.Context, _, _, bio string) error {
 	f.calls++
 	f.updatedBio = bio

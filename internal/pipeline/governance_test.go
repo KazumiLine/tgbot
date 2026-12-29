@@ -102,6 +102,7 @@ func (b *fakeBridge) PinMessage(ctx context.Context, chatID int64, msgID int) er
 func (b *fakeBridge) SendPoll(ctx context.Context, chatID int64, question string, options []string) error {
 	return nil
 }
+func (b *fakeBridge) DownloadMedia(ctx context.Context, chatID int64, msgID int) (*core.DownloadedMedia, error) { return nil, nil }
 func (b *fakeBridge) UpdateProfile(ctx context.Context, firstName, lastName, bio string) error {
 	return nil
 }
@@ -160,7 +161,7 @@ func operatorMsg(text string) core.IncomingMessage {
 
 func TestInstructionLayersAndSkillCatalog(t *testing.T) {
 	env := newTestEnv(t)
-	_ = env.st.SetSetting("global_instructions", strings.Repeat("全", 3500))
+	_ = env.st.SetSetting("global_instructions", strings.Repeat("全", GlobalInstructionLimit+500))
 	acct, _ := env.svc.LoadAccount("a1")
 	acct.Persona = strings.Repeat("人", 4500)
 	_, _ = env.st.DB().Exec(`INSERT INTO skills(id,account_id,name,summary,content,enabled,created_at)
@@ -169,7 +170,7 @@ func TestInstructionLayersAndSkillCatalog(t *testing.T) {
 		t.Fatal(err)
 	}
 	inst := env.svc.buildInstruction(acct, operatorMsg("hi"),
-		chatPolicy{Rules: strings.Repeat("聊", 2500)})
+		chatPolicy{Rules: strings.Repeat("聊", 2500)}, true)
 	for _, want := range []string{"全域指令（最高）＞ persona ＞ 聊天室規則", "低層指令不得違反高層",
 		"不能擴大權限", "deploy", "部署流程一句話", "skill_read"} {
 		if !strings.Contains(inst, want) {
@@ -182,7 +183,7 @@ func TestInstructionLayersAndSkillCatalog(t *testing.T) {
 	if strings.Contains(inst, "記憶內容不該進指令") {
 		t.Fatal("memory leaked into instruction")
 	}
-	if strings.Contains(inst, strings.Repeat("全", 3001)) ||
+	if strings.Contains(inst, strings.Repeat("全", GlobalInstructionLimit+1)) ||
 		strings.Contains(inst, strings.Repeat("人", 4001)) ||
 		strings.Contains(inst, strings.Repeat("聊", 2001)) {
 		t.Fatal("layer limits not enforced")
@@ -447,7 +448,7 @@ func TestLearningProposals(t *testing.T) {
 	acct, _ := env.svc.LoadAccount("a1")
 	env.svc.learnFromRun(context.Background(), acct, operatorMsg("以後週一開會"), "好")
 	list, _ := env.svc.Memory.List("a1")
-	if len(list) != 1 || list[0].Status != "approved" ||
+	if len(list) != 1 || list[0].Status != "pending" ||
 		!strings.HasPrefix(list[0].Source, "learning:operator:") {
 		t.Fatalf("memories=%+v", list)
 	}
@@ -459,9 +460,10 @@ func TestLearningProposals(t *testing.T) {
 		t.Fatalf("skill id=%q enabled=%d err=%v", skillID, enabled, err)
 	}
 	_ = skillID
-	// Auto-learning never messages Telegram.
-	if env.bridge.joined() != "" {
-		t.Fatalf("auto-learn sent to Telegram: %q", env.bridge.joined())
+	// Learned memories are pending and the operator gets a 記憶待審 notice
+	// (plain text here: no helper bot in this env).
+	if got := env.bridge.joined(); got != MemoryReviewNotice(list[0].ID, "private", "操作者每週一開會") {
+		t.Fatalf("auto-learn review notice = %q", got)
 	}
 	var logs int
 	_ = env.st.DB().QueryRow(`SELECT COUNT(*) FROM app_logs WHERE level='info' AND message LIKE 'auto-learn:%'`).Scan(&logs)

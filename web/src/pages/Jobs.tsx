@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, asArray, errMsg } from '../api';
 import type { AgentJob, AgentJobDetail, AgentJobStep } from '../types';
+import PlanPanel from './PlanPanel';
 import { Badge, Empty, ErrorBox, Loading, PageHead } from '../ui';
 
 const STATUS_LABELS: Record<string, string> = {
@@ -8,6 +9,7 @@ const STATUS_LABELS: Record<string, string> = {
   waiting_input: '等待輸入',
   done: '已完成',
   failed: '失敗',
+  canceling: '中止中',
   canceled: '已中止',
 };
 
@@ -29,8 +31,25 @@ const STEP_KIND_LABELS: Record<string, { label: string; tone: 'ok' | 'warn' | 'e
   tool_start: { label: '工具呼叫', tone: 'warn' },
   tool_end: { label: '工具結果', tone: 'ok' },
   assistant_text: { label: '進度回覆', tone: 'muted' },
+  thought: { label: '內心獨白', tone: 'muted' },
   status: { label: '狀態變更', tone: 'warn' },
   error: { label: '錯誤', tone: 'err' },
+  plan_skip: { label: '不規劃，直接處理', tone: 'muted' },
+  plan_fallback: { label: '規劃失敗，改用直接處理', tone: 'warn' },
+  plan_signal_text: { label: '模型以文字提出計劃', tone: 'info' },
+  plan_created: { label: '提出計劃', tone: 'info' },
+  plan_carry_first_pass: { label: '帶入規劃前查到的結果', tone: 'muted' },
+  plan_step_start: { label: '計劃步驟開始', tone: 'info' },
+  plan_step_end: { label: '計劃步驟完成', tone: 'ok' },
+  plan_continue: { label: '照原計劃繼續', tone: 'muted' },
+  plan_replan: { label: '重新規劃', tone: 'warn' },
+  plan_replan_err: { label: '重新規劃檢查失敗', tone: 'warn' },
+  plan_replan_retry: { label: '重新規劃重試', tone: 'warn' },
+  plan_replan_capped: { label: '重新規劃已達上限', tone: 'warn' },
+  plan_early_finish: { label: '計劃提早結束', tone: 'ok' },
+  plan_cursor_handoff: { label: '計劃中交給 Cursor', tone: 'warn' },
+  plan_synth_retry: { label: '整理回覆重試', tone: 'warn' },
+  plan_finish: { label: '計劃結束', tone: 'ok' },
 };
 
 function statusBadgeTone(status: string): 'ok' | 'warn' | 'err' | 'muted' | 'info' {
@@ -43,6 +62,8 @@ function statusBadgeTone(status: string): 'ok' | 'warn' | 'err' | 'muted' | 'inf
       return 'ok';
     case 'failed':
       return 'err';
+    case 'canceling':
+      return 'warn';
     case 'canceled':
       return 'muted';
     default:
@@ -51,7 +72,7 @@ function statusBadgeTone(status: string): 'ok' | 'warn' | 'err' | 'muted' | 'inf
 }
 
 function isLiveStatus(status: string): boolean {
-  return status === 'running' || status === 'waiting_input';
+  return status === 'running' || status === 'waiting_input' || status === 'canceling';
 }
 
 function formatDuration(startedAt: string, finishedAt: string, nowMs: number): string {
@@ -96,7 +117,9 @@ export default function JobsPage() {
   const [steps, setSteps] = useState<AgentJobStep[]>([]);
   const [stepsLoading, setStepsLoading] = useState(false);
   const [sseState, setSseState] = useState<'connecting' | 'live' | 'reconnecting'>('connecting');
-  const [cancelingId, setCancelingId] = useState<string | null>(null);
+  // Jobs the operator asked to cancel; kept until the job leaves a live status
+  // (job_finished), so the button stays disabled and shows「中止中…」.
+  const [cancelRequested, setCancelRequested] = useState<Record<string, boolean>>({});
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const selectedIdRef = useRef<string | null>(null);
@@ -212,16 +235,22 @@ export default function JobsPage() {
   }, []);
 
   const cancelJob = async (id: string) => {
-    setCancelingId(id);
+    setCancelRequested((prev) => ({ ...prev, [id]: true }));
     setError('');
     try {
       await api.post(`/api/jobs/${encodeURIComponent(id)}/cancel`);
     } catch (e) {
       setError(errMsg(e));
-    } finally {
-      setCancelingId(null);
+      setCancelRequested((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
     }
   };
+
+  const isCanceling = (j: AgentJob) =>
+    isLiveStatus(j.status) && (j.status === 'canceling' || Boolean(cancelRequested[j.id]));
 
   const sortedJobs = useMemo(() => {
     const filtered = statusFilter ? jobs.filter((j) => j.status === statusFilter) : jobs;
@@ -311,10 +340,10 @@ export default function JobsPage() {
                     <div className="job-item-actions" onClick={(e) => e.stopPropagation()}>
                       <button
                         className="btn btn-sm btn-danger"
-                        disabled={cancelingId === j.id}
+                        disabled={isCanceling(j)}
                         onClick={() => void cancelJob(j.id)}
                       >
-                        {cancelingId === j.id ? '中止中…' : '中止任務'}
+                        {isCanceling(j) ? '中止中…' : '中止任務'}
                       </button>
                     </div>
                   )}
@@ -347,10 +376,10 @@ export default function JobsPage() {
                       {isLiveStatus(selectedJob.status) && (
                         <button
                           className="btn btn-sm btn-danger"
-                          disabled={cancelingId === selectedJob.id}
+                          disabled={isCanceling(selectedJob)}
                           onClick={() => void cancelJob(selectedJob.id)}
                         >
-                          {cancelingId === selectedJob.id ? '中止中…' : '中止任務'}
+                          {isCanceling(selectedJob) ? '中止中…' : '中止任務'}
                         </button>
                       )}
                     </div>
@@ -361,6 +390,7 @@ export default function JobsPage() {
                     <div><span className="muted small">耗時</span><div className="mono small">{formatDuration(selectedJob.started_at, selectedJob.finished_at, nowMs)}</div></div>
                     <div><span className="muted small">Loop / 工具</span><div className="mono small">{selectedJob.iteration_count} 輪 / {selectedJob.tool_call_count} 次</div></div>
                     <div><span className="muted small">帳號 / Chat</span><div className="mono small">{selectedJob.account_id} / {selectedJob.chat_id || '—'}</div></div>
+                    <div><span className="muted small">記憶編輯 / 上下文 Token</span><div className="mono small">{selectedJob.memory_edits ?? 0} 次 / {(selectedJob.context_tokens ?? 0).toLocaleString()}</div></div>
                   </div>
 
                   {selectedJob.user_prompt && (
@@ -381,6 +411,8 @@ export default function JobsPage() {
                     </div>
                   )}
                 </div>
+
+                <PlanPanel steps={steps} />
 
                 <div className="card">
                   <div className="page-head" style={{ marginBottom: 12 }}>
@@ -412,7 +444,13 @@ export default function JobsPage() {
                                 {formatTime(st.created_at)}
                               </div>
                             </div>
-                            {st.summary && <div className="step-summary pre-wrap mono small">{st.summary}</div>}
+                            {st.summary && !st.reasoning && <div className="step-summary pre-wrap mono small">{st.summary}</div>}
+                            {st.reasoning && (
+                              <details className="step-summary" style={{ marginTop: 4 }}>
+                                <summary className="small muted" style={{ cursor: 'pointer' }}>展開內心獨白（僅後台除錯可見）</summary>
+                                <div className="pre-wrap mono small" style={{ marginTop: 6 }}>{st.reasoning}</div>
+                              </details>
+                            )}
                           </div>
                         );
                       })}

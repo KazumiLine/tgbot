@@ -161,8 +161,8 @@ func TestGroupReplyToUsesAddressedMsgID(t *testing.T) {
 	mention.Mentioned = true
 	batch := []core.IncomingMessage{mention, grp(42, "皮爾卡松", "閒聊", 184)}
 	env.svc.process(batch, chatPolicy{Found: true, Accepted: true})
-	if len(sb.sentReplyTo) != 1 || sb.sentReplyTo[0] != 175 {
-		t.Fatalf("replyTo = %v, want [175] (the message that addressed the bot)", sb.sentReplyTo)
+	if rt := sb.replyTos(); len(rt) != 1 || rt[0] != 175 {
+		t.Fatalf("replyTo = %v, want [175] (the message that addressed the bot)", rt)
 	}
 }
 

@@ -86,6 +86,9 @@ CREATE TABLE IF NOT EXISTS memories(
  id TEXT PRIMARY KEY, account_id TEXT NOT NULL, scope TEXT NOT NULL DEFAULT 'global',
  chat_id INTEGER NOT NULL DEFAULT 0, content TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
  created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS memory_vectors(
+ memory_id TEXT PRIMARY KEY, model TEXT NOT NULL DEFAULT '', dim INTEGER NOT NULL DEFAULT 0,
+ vector BLOB NOT NULL, content_hash TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS routines(
  id TEXT PRIMARY KEY, account_id TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'routine',
  prompt TEXT NOT NULL, chat_id INTEGER NOT NULL DEFAULT 0, interval_minutes INTEGER NOT NULL DEFAULT 60,
@@ -197,10 +200,35 @@ func (s *Store) migrate() error {
 		// Natural-language conditions under which a selective group replies
 		// to messages that neither @mention the assistant nor reply to it.
 		{"chat_policies", "selective_conditions", `ALTER TABLE chat_policies ADD COLUMN selective_conditions TEXT NOT NULL DEFAULT ''`},
+		// Tool-selection model profiles (account level): primary and
+		// fallback. Empty = not set (tool selection uses the utility model).
+		{"accounts", "tool_selector_profile_id", `ALTER TABLE accounts ADD COLUMN tool_selector_profile_id TEXT NOT NULL DEFAULT ''`},
+		{"accounts", "tool_selector_fallback_profile_id", `ALTER TABLE accounts ADD COLUMN tool_selector_fallback_profile_id TEXT NOT NULL DEFAULT ''`},
+		// Per-model thinking switch. 1 (default) = send no reasoning_effort
+		// (model default, same as before this column existed); 0 = send
+		// "reasoning_effort":"none".
+		{"model_profiles", "thinking", `ALTER TABLE model_profiles ADD COLUMN thinking INTEGER NOT NULL DEFAULT 1`},
+		// Per-chat sampling & session policy fields (0 or '' = inherit global default).
+		{"chat_policies", "sampling_mode", `ALTER TABLE chat_policies ADD COLUMN sampling_mode TEXT NOT NULL DEFAULT ''`},
+		{"chat_policies", "sampling_interval_min", `ALTER TABLE chat_policies ADD COLUMN sampling_interval_min INTEGER NOT NULL DEFAULT 0`},
+		{"chat_policies", "debounce_sec", `ALTER TABLE chat_policies ADD COLUMN debounce_sec INTEGER NOT NULL DEFAULT 0`},
+		{"chat_policies", "lookback_count", `ALTER TABLE chat_policies ADD COLUMN lookback_count INTEGER NOT NULL DEFAULT 0`},
+		{"chat_policies", "max_concurrent_sessions", `ALTER TABLE chat_policies ADD COLUMN max_concurrent_sessions INTEGER NOT NULL DEFAULT 0`},
+		{"chat_policies", "last_processed_msg_id", `ALTER TABLE chat_policies ADD COLUMN last_processed_msg_id INTEGER NOT NULL DEFAULT 0`},
+		// Letta metrics & inner-thoughts logging (Q7) + archival tags (Q3 B).
+		{"agent_jobs", "memory_edits", `ALTER TABLE agent_jobs ADD COLUMN memory_edits INTEGER NOT NULL DEFAULT 0`},
+		{"agent_jobs", "context_tokens", `ALTER TABLE agent_jobs ADD COLUMN context_tokens INTEGER NOT NULL DEFAULT 0`},
+		{"agent_job_steps", "reasoning", `ALTER TABLE agent_job_steps ADD COLUMN reasoning TEXT NOT NULL DEFAULT ''`},
+		{"memories", "tags_json", `ALTER TABLE memories ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'`},
 	} {
 		if err := s.ensureColumn(c.table, c.column, c.ddl); err != nil {
 			return fmt.Errorf("migrate %s.%s: %w", c.table, c.column, err)
 		}
+	}
+	// Q3 B one-time idempotent migration: promote pre-existing pending memories to approved.
+	if s.GetSetting("letta_migrated_pending_memories") == "" {
+		_, _ = s.db.Exec(`UPDATE memories SET status='approved' WHERE status='pending'`)
+		_ = s.SetSetting("letta_migrated_pending_memories", "1")
 	}
 	return nil
 }

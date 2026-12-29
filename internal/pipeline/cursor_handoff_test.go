@@ -14,8 +14,8 @@ import (
 func TestCursorHandoffInstructionPresent(t *testing.T) {
 	env := newTestEnv(t)
 	acct, _ := env.svc.LoadAccount("a1")
-	ins := env.svc.buildInstruction(acct, operatorMsg("hi"), chatPolicy{Found: true})
-	for _, want := range []string{"當你判斷對方的要求是要修改程式碼", "不要自己先讀程式碼", "原話", "簡短回覆"} {
+	ins := env.svc.buildInstruction(acct, operatorMsg("hi"), chatPolicy{Found: true}, true)
+	for _, want := range []string{"交給 Cursor，或交給其他 coding agent 實作", "/var/www/html/dc-cog-clone", "其他專案使用該專案自己的路徑", "委派完成後要驗收結果", "原話"} {
 		if !strings.Contains(ins, want) {
 			t.Fatalf("instruction missing %q", want)
 		}
@@ -129,7 +129,7 @@ func TestCursorFailureAfterRunErrorIsSent(t *testing.T) {
 	env.runner.genFunc = func(system, user string) (string, error) {
 		return "", errors.New("utility down")
 	}
-	env.svc.sendCursorOutcomeAfterFailure(acct, msg, tools.CursorOutcome{Reply: "Cursor 已完成的總結", Err: "cursor exit: signal: killed"})
+	env.svc.sendCursorOutcomeAfterFailure(context.Background(), acct, msg, tools.CursorOutcome{Reply: "Cursor 已完成的總結", Err: "cursor exit: signal: killed"})
 	j := env.bridge.joined()
 	if !strings.Contains(j, "Cursor 沒跑完") || strings.Contains(j, "Cursor 已完成的總結") {
 		t.Fatalf("failure outcome not sent briefly: %q", j)
@@ -151,7 +151,7 @@ func TestCursorFailureSummaryIsShort(t *testing.T) {
 		}
 		return "{}", nil
 	}
-	env.svc.sendCursorOutcomeAfterFailure(acct, msg, tools.CursorOutcome{Reply: "Cursor 已完成的總結", Err: "cursor exit: signal: killed"})
+	env.svc.sendCursorOutcomeAfterFailure(context.Background(), acct, msg, tools.CursorOutcome{Reply: "Cursor 已完成的總結", Err: "cursor exit: signal: killed"})
 	j := env.bridge.joined()
 	if !strings.Contains(j, "Cursor 中途停了，沒跑完。") || strings.Contains(j, "Cursor 已完成的總結") {
 		t.Fatalf("failure outcome not summarized: %q", j)
@@ -161,7 +161,7 @@ func TestCursorFailureSummaryIsShort(t *testing.T) {
 func TestShortReplyStyleInInstruction(t *testing.T) {
 	env := newTestEnv(t)
 	acct, _ := env.svc.LoadAccount("a1")
-	ins := env.svc.buildInstruction(acct, operatorMsg("hi"), chatPolicy{Found: true})
+	ins := env.svc.buildInstruction(acct, operatorMsg("hi"), chatPolicy{Found: true}, true)
 	if !strings.Contains(ins, "一兩句話講完") {
 		t.Fatal("short reply style missing from instruction")
 	}
@@ -175,7 +175,7 @@ func TestCursorUserTextIncludesRepliedMessage(t *testing.T) {
 	}
 	msg.ReplyQuote = "UPDATE table_settings SET play='traditional' WHERE table_id='NP13';"
 	got := env.svc.cursorUserText(msg, runOptions{})
-	if !strings.HasPrefix(got, "你幫我跑SQL指令") || !strings.Contains(got, "UPDATE table_settings") {
+	if !strings.HasPrefix(got, "【對方原話】\n你幫我跑SQL指令") || !strings.Contains(got, "UPDATE table_settings") {
 		t.Fatalf("replied message not attached: %q", got)
 	}
 }
@@ -183,8 +183,8 @@ func TestCursorUserTextIncludesRepliedMessage(t *testing.T) {
 func TestNoPermissionHandoffRulePresent(t *testing.T) {
 	env := newTestEnv(t)
 	acct, _ := env.svc.LoadAccount("a1")
-	ins := env.svc.buildInstruction(acct, operatorMsg("hi"), chatPolicy{Found: true})
-	for _, want := range []string{"沒有權限做", "寫入或修改資料庫", "修改伺服器上的檔案"} {
+	ins := env.svc.buildInstruction(acct, operatorMsg("hi"), chatPolicy{Found: true}, true)
+	for _, want := range []string{"未經毛毛明確同意，絕不 commit、push、寫入正式資料庫", "唯一例外是前端改動", "推送到專案的預設分支", "事後再回報毛毛", "正式機安全規則同樣適用於 Cursor 和其他受委派的 coding agent", "不得透過委派規避安全規則或核准要求"} {
 		if !strings.Contains(ins, want) {
 			t.Fatalf("instruction missing %q", want)
 		}

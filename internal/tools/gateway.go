@@ -15,12 +15,14 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 	"github.com/eino-contrib/jsonschema"
 
 	"tgagent/internal/core"
+	"tgagent/internal/letta"
 	"tgagent/internal/memory"
 	"tgagent/internal/store"
 	"tgagent/internal/vault"
@@ -66,11 +68,16 @@ type WalletConnectIface interface {
 type Deps struct {
 	Store        *store.Store
 	Bridge       core.Bridge // may be nil when account offline
+	BridgeFor    func(accountID string) (core.Bridge, bool)
 	Workspace    string
 	BrowserDir   string
 	CursorKey    string
-	Memory       *memory.Service
-	Vault        *vault.Service
+	Memory         *memory.Service
+	LettaBlocks    *letta.BlockStore
+	LettaSources   *letta.SourceStore
+	LettaToolRules *letta.ToolRuleStore
+	OnMemoryEdit   func(runID string)
+	Vault          *vault.Service
 	Wallet       WalletIface
 	Schedule     ScheduleIface
 	WebSearchURL string // template containing {query}; empty = DuckDuckGo HTML
@@ -116,6 +123,10 @@ type Deps struct {
 	// MemoryGrant reports whether an approval grant auto-approves a
 	// memory proposal of this scope (pipeline.CheckGrant wiring).
 	MemoryGrant func(accountID string, chatID int64, scope string) bool
+	// NotifyMemoryReview sends the 記憶待審 notice (with approve/deny
+	// buttons when the helper bot is available) to the operator DM.
+	// Nil = fall back to the plain-text NotifyOperator notice.
+	NotifyMemoryReview func(ctx context.Context, accountID, id, scope, content string) error
 
 	cursorOutMu sync.Mutex
 	cursorOut   map[string]CursorOutcome // per RunID, see cursor_handoff.go
@@ -158,6 +169,39 @@ type runState struct {
 	bRounds        int    // screenshot rounds preceded by >= 2 interactions
 	failTool       string // tool of the current consecutive failure streak
 	failStreak     int
+
+	// Human-only browser step tracking (browser_captcha_hint.go).
+	captchaSeen          string
+	captchaHinted        bool
+	browserHandoffCalled bool
+	browserUsed          bool
+
+	// Letta declarative ToolRuleSolver for this run.
+	ruleSolver *letta.ToolRuleSolver
+}
+
+func (d *Deps) toolRuleSolverFor(rs *runState, accountID string) *letta.ToolRuleSolver {
+	d.mu.Lock()
+	if rs.ruleSolver != nil {
+		s := rs.ruleSolver
+		d.mu.Unlock()
+		return s
+	}
+	d.mu.Unlock()
+	var rules []letta.ToolRule
+	if d.LettaToolRules != nil {
+		rules, _ = d.LettaToolRules.Get(accountID)
+	} else {
+		rules = letta.DefaultToolRules()
+	}
+	solver := letta.NewToolRuleSolver(rules)
+	d.mu.Lock()
+	if rs.ruleSolver == nil {
+		rs.ruleSolver = solver
+	}
+	s := rs.ruleSolver
+	d.mu.Unlock()
+	return s
 }
 
 func (d *Deps) runStateFor(runID string) *runState {
@@ -313,10 +357,12 @@ func Catalog() []Spec {
 	var all []Spec
 	all = append(all, telegramSpecs()...)
 	all = append(all, hostSpecs()...)
+	all = append(all, codeLookupSpecs()...)
 	all = append(all, browserSpecs()...)
 	all = append(all, cursorSpecs()...)
 	all = append(all, webSpecs()...)
 	all = append(all, memorySpecs()...)
+	all = append(all, lettaSpecs()...)
 	all = append(all, peopleSpecs()...)
 	all = append(all, vaultSpecs()...)
 	all = append(all, secretInputSpecs()...)
@@ -591,6 +637,9 @@ func executeMultiInner(ctx context.Context, d *Deps, tc core.ToolContext, spec S
 	if bw := d.recordBrowserRetryGuard(rs, spec.Name, args, summary, err); bw != "" && res != nil {
 		res.Parts = append(res.Parts, schema.ToolOutputPart{Type: schema.ToolPartTypeText, Text: strings.TrimPrefix(bw, "\n")})
 	}
+	if hint := d.browserHandoffHintFor(rs, tc, spec.Name, string(args), summary); hint != "" && res != nil {
+		res.Parts = append(res.Parts, schema.ToolOutputPart{Type: schema.ToolPartTypeText, Text: strings.TrimPrefix(hint, "\n")})
+	}
 	return res, err
 }
 
@@ -679,11 +728,18 @@ func executeInner(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, 
 	if err := validateToolArgs(spec, args); err != nil {
 		return "", err
 	}
+	rs := d.runStateFor(tc.RunID)
+	var solver *letta.ToolRuleSolver
+	if spec.Name != "call_tool" && tc.RunID != "" {
+		solver = d.toolRuleSolverFor(rs, tc.AccountID)
+		if err := solver.ValidateCall(spec.Name); err != nil {
+			return "", err
+		}
+	}
 	// Loop detection: the same tool+args already produced the same
 	// result twice in this run -> refuse a third execution, flag repeating,
 	// and tell the model to answer from what it has. call_tool is a
 	// dispatcher; the inner call is tracked instead.
-	rs := d.runStateFor(tc.RunID)
 	callKey := spec.Name + "\x00" + canonicalJSON(args)
 	if spec.Name != "call_tool" {
 		d.mu.Lock()
@@ -696,13 +752,28 @@ func executeInner(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, 
 			return "", fmt.Errorf("重複呼叫已封鎖：%s 以相同參數已得到相同結果兩次，請用現有資料作答，不要再呼叫此工具", spec.Name)
 		}
 	}
-	out, err := spec.Run(ctx, d, tc, args)
+	out, err := runWithToolTimeout(ctx, spec.Name, func(tctx context.Context) (string, error) {
+		return spec.Run(tctx, d, tc, args)
+	})
 	warn := ""
 	if spec.Name != "call_tool" {
+		if err == nil && solver != nil {
+			solver.RecordCall(spec.Name)
+			if solver.IsTerminal(spec.Name) {
+				d.mu.Lock()
+				if rs.stopReason == "" {
+					rs.stopReason = "terminal_tool"
+				}
+				d.mu.Unlock()
+			}
+		}
 		warn = d.recordToolCallOutcome(rs, spec.Name, callKey, out, err)
 		d.probeBrowserURLAfter(tc.RunID, spec.Name)
 		if bw := d.recordBrowserRetryGuard(rs, spec.Name, args, out, err); bw != "" {
 			warn += bw
+		}
+		if hint := d.browserHandoffHintFor(rs, tc, spec.Name, string(args), out); hint != "" {
+			warn += hint
 		}
 	}
 	// Observation masking: long results are stored in tool_results
@@ -710,7 +781,7 @@ func executeInner(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, 
 	// tool_result_read. Exempt: tool_result_read (would re-mask
 	// itself), skill_read (must return the full skill), call_tool
 	// (the inner call already masked).
-	if err == nil && len(out) > maskThreshold &&
+	if err == nil && utf8.RuneCountInString(out) > maskThreshold &&
 		spec.Name != "tool_result_read" && spec.Name != "skill_read" && spec.Name != "call_tool" {
 		out = d.maskResult(tc, spec.Name, args, out)
 	}
@@ -720,23 +791,75 @@ func executeInner(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, 
 	return out, err
 }
 
-// maskThreshold is the result length above which observation
-// masking stores the full text and truncates the returned copy.
-const maskThreshold = 4000
+// maskThreshold is the result length (in UTF-8 runes) above which
+// observation masking stores the full text and returns a compact preview.
+const (
+	maskThreshold    = 4000
+	maskPreviewRunes = 1200
+)
+
+// truncateRunes returns at most maxRunes valid UTF-8 runes from s without
+// ever splitting a multi-byte character.
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i]
+		}
+		count++
+	}
+	return s
+}
+
+// summarizeToolOutput builds a compact structural summary (rune count,
+// line count, and JSON top-level shape when valid JSON).
+func summarizeToolOutput(out string, totalRunes int) string {
+	lines := strings.Count(out, "\n") + 1
+	summary := fmt.Sprintf("共 %d 字元 / %d 行", totalRunes, lines)
+	trimmed := strings.TrimSpace(out)
+	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return summary
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		return summary
+	}
+	switch v := parsed.(type) {
+	case map[string]any:
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		if len(keys) > 10 {
+			keys = append(keys[:10], fmt.Sprintf("...+%d", len(keys)-10))
+		}
+		return fmt.Sprintf("%s | JSON object(%d keys: %s)", summary, len(v), strings.Join(keys, ", "))
+	case []any:
+		return fmt.Sprintf("%s | JSON array(%d items)", summary, len(v))
+	default:
+		return summary
+	}
+}
 
 func (d *Deps) maskResult(tc core.ToolContext, toolName string, args json.RawMessage, out string) string {
-	head := out[:maskThreshold]
+	totalRunes := utf8.RuneCountInString(out)
+	head := truncateRunes(out, maskPreviewRunes)
+	summary := summarizeToolOutput(out, totalRunes)
 	if d.Store == nil {
-		return head + "\n...[結果過長已截斷]"
+		return fmt.Sprintf("%s\n...[結果過長已截斷 | %s]", head, summary)
 	}
 	res, err := d.Store.DB().Exec(`INSERT INTO tool_results(account_id,run_id,tool,args,result,created_at)
 		VALUES(?,?,?,?,?,?)`, tc.AccountID, tc.RunID, toolName,
-		truncate(string(args), 4000), out, store.Now())
+		truncateRunes(string(args), 4000), out, store.Now())
 	if err != nil {
-		return head + "\n...[結果過長已截斷]"
+		return fmt.Sprintf("%s\n...[結果過長已截斷 | %s]", head, summary)
 	}
 	id, _ := res.LastInsertId()
-	return fmt.Sprintf("%s\n...[結果過長已截斷 result_id=%d，完整結果可用 tool_result_read 讀回]", head, id)
+	return fmt.Sprintf("%s\n...[結果過長已截斷 result_id=%d | %s；請優先用 tool_result_read(result_id=%d, pattern=\"關鍵字\") 搜尋相關行，或用 offset/limit 分段讀取，不要一次讀回全文]", head, id, summary, id)
 }
 
 // fullCatalog is builtins + this account's MCP tools (MCP tools
@@ -765,8 +888,21 @@ func visibleSpecs(tc core.ToolContext, specs []Spec) []Spec {
 // coreToolNames are always loaded when the catalog is narrowed.
 var coreToolNames = []string{
 	"search_tools", "skill_read", "ask_person", "memory_search",
+	"core_memory_append", "core_memory_replace", "memory_rethink",
+	"archival_memory_insert", "archival_memory_search", "human_memory_update",
 	"web_search", "web_fetch", "tg_history", "tg_search",
-	"send_buttons", "request_secret_input",
+	"send_buttons", "request_secret_input", "browser_handoff",
+}
+
+// fullAccessCoreToolNames are additionally always loaded when the
+// catalog is narrowed AND the run has full access. These are the
+// everyday investigation / delegation / browser tools; leaving them to
+// the selector caused repeated search_tools -> call_tool detours (and
+// timeouts) when the selector dropped them. They are only added when
+// visible, so non-full-access runs are unchanged.
+var fullAccessCoreToolNames = []string{
+	"bash", "cursor_task", "code_lookup", "file_read", "view_image", "tg_download_media",
+	"browser_navigate", "browser_read", "browser_click", "browser_type", "browser_screenshot",
 }
 
 // BuildTools returns Eino tools for one run. Compatible wrapper:
@@ -848,6 +984,11 @@ func narrowSpecs(d *Deps, tc core.ToolContext, query string, visible []Spec, thr
 		add(name)
 	}
 	add("call_tool") // deferred execution for everything not loaded
+	if tc.FullAccess && !tc.ReadOnly {
+		for _, name := range fullAccessCoreToolNames {
+			add(name)
+		}
+	}
 	var selected []string
 	if d.ToolSelector != nil {
 		selected = d.ToolSelector(query, visible)

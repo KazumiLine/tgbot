@@ -221,13 +221,21 @@ func messageToIncomingWithSelf(accountID string, operatorID, selfID int64, selfU
 
 func messageToHistory(msg *tg.Message, e tg.Entities) core.HistoryMessage {
 	senderID, senderName := senderOf(msg, e)
+	chatID, _ := chatIDOfPeer(msg.PeerID)
+	att := extractMediaAttachment(msg)
+	text := msg.Message
+	if att != nil {
+		text = core.AppendAttachmentTag(text, core.FormatAttachmentTag(chatID, msg.ID, att))
+	}
 	return core.HistoryMessage{
+		ChatID:     chatID,
 		MsgID:      msg.ID,
 		SenderID:   senderID,
 		SenderName: senderName,
-		Text:       msg.Message,
+		Text:       text,
 		At:         time.Unix(int64(msg.Date), 0).UTC(),
 		Outgoing:   msg.Out,
+		Media:      att,
 	}
 }
 

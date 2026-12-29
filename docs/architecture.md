@@ -23,7 +23,8 @@ internal/tools        工具 gateway（扁平檔案）：權限檢查 → audit 
                       迴圈偵測、observation masking、search_tools 窄化、ask_person、message_bot
 internal/core         共用型別（Bridge/ToolContext/EventSink）
 internal/config       設定載入；internal/secrets 主金鑰加密
-internal/memory       短期歷史、摘要、SQLite 長期記憶（待審、來源追蹤）、FTS5；不用 RAG
+internal/memory       短期歷史、摘要、SQLite 長期記憶（待審、來源追蹤、核心/取代）、FTS5；
+                      可選 retrieval 模式：SQLite 向量（float32 BLOB）＋中文 2-gram 關鍵字混合檢索
 internal/scheduler    routines（行動）/proactivity（只通知）/heartbeat、work queue+lease
 internal/wallet       TRON（TronGrid 薄封裝+本地簽名、能量租借 provider 比價）/
                       ETH（go-ethereum）；私鑰加密 at-rest，AI 不可見
@@ -51,6 +52,15 @@ web/                  React+Vite+TS 後台，build 產物 go:embed
   proactive 嚴格唯讀；heartbeat 可行動（操作者自己的檢查清單）且 audit 標記。
 - 記憶待審生效（操作者明說「記住 X」直接生效）、來源追蹤、自動學習提案待審；
   記憶以 context 資料層注入（非 system）。
+- 記憶檢索模式（settings `memory_retrieval_mode`，預設 `legacy`）：
+  `legacy` 每輪注入所有可見的已核准記憶（原行為）。`retrieval` 時穩定前綴只放
+  核心記憶（`memories.pinned=1`，上限預設 20 條／1500 字；「記住 X」寫入的記憶為核心），
+  依本輪訊息以 embedding（OpenAI 相容 `/embeddings`，預設 `qwen3.7-text-embedding`，
+  或 Ollama `/api/embed`；未設定、失敗或逾時 3 秒時退回字元 2-gram＋英數字關鍵字）
+  檢索 Top-K（預設 6，尾段最多 1200 字）相關記憶，放在所有歷史訊息之後的易變尾段，
+  以保留 provider prompt cache 前綴。向量存於 `memory_vectors`，啟動後背景補齊。
+  自動學習在 retrieval 模式下先找相似既有記憶，輸出 add／supersede／noop；
+  取代提案一律送「記憶待審」（不套用自動核准授權），核准後舊記憶標記 `superseded`（不刪除）。
 - Skills 漸進揭露（目錄+skill_read）、工具窄化（utility 挑選+search_tools/call_tool 延遲載入）。
 - 無人看守 run：迴圈偵測、每日 token 預算上限（超額暫停待確認）、stop-check nudge、
   compaction thrash 保護、observation masking（長 tool result 可回讀）。
@@ -77,4 +87,4 @@ web/                  React+Vite+TS 後台，build 產物 go:embed
   多模型、TG 核心工具、bash/檔案、瀏覽器、Cursor 派工、MCP、排程/記憶、錢包轉帳含能量租借。
 - v2：TG 長尾工具逐項對照 Teleton 清單勾銷（stories/folders/stickers/poll/quiz 等）、
   多帳號同時運行、OpenBot 長尾行為（handoff 等）。
-- 排除：TON 整合、Bot API、RAG 向量庫、多租戶。
+- 排除：TON 整合、Bot API、多租戶。（原排除的 RAG 向量庫：已加入可選的長期記憶向量檢索，預設關閉。）

@@ -94,6 +94,10 @@ type Profile struct {
 	Temperature     float32
 	MaxTokens       int
 	FallbackProfile *Profile
+	// DisableThinking: when true, OpenAI-compatible requests carry
+	// "reasoning_effort":"none". False (default) sends no
+	// reasoning_effort, leaving the model's own default.
+	DisableThinking bool
 }
 
 // ModelFactory builds Eino chat models from profiles.
@@ -107,11 +111,15 @@ func (ModelFactory) Build(ctx context.Context, p Profile) (model.ToolCallingChat
 	}
 	switch strings.ToLower(p.Provider) {
 	case "openai", "openai-compatible", "":
-		return openai.NewChatModel(ctx, &openai.ChatModelConfig{
+		cfg := &openai.ChatModelConfig{
 			APIKey: p.APIKey, BaseURL: p.BaseURL, Model: p.Model,
 			Temperature: &temp, MaxTokens: &maxTok, Timeout: 180 * time.Second,
 			HTTPClient: &http.Client{Timeout: 180 * time.Second, Transport: cacheUsageTransport{}},
-		})
+		}
+		if p.DisableThinking {
+			cfg.ExtraFields = map[string]any{"reasoning_effort": "none"}
+		}
+		return openai.NewChatModel(ctx, cfg)
 	case "anthropic", "claude":
 		cfg := &claude.Config{APIKey: p.APIKey, Model: p.Model, MaxTokens: maxTok, Temperature: &temp}
 		if p.BaseURL != "" {
@@ -283,8 +291,9 @@ func (a *chatAgent) Run(ctx context.Context, accountID string, history []*Messag
 				}
 				trace = append(trace, schema.UserMessage(
 					"<system-reminder>You have reached the maximum tool-call iterations for this turn. "+
-						"Do NOT call any tools. Summarize your findings and answer the user directly "+
-						"with all the information you have gathered so far.</system-reminder>"))
+						"Do NOT call any tools. Summarize what you have already found and answer the user directly. "+
+						"If a venue, table, operator, or entity name could not be matched in the DB or logs, "+
+						"tell the user what you searched and ask them to clarify which target they mean.</system-reminder>"))
 				r.emit(accountID, "graceful_wrapup", "reason=step_limit fallback=final_generate")
 				out, ferr := a.baseModel.Generate(ctx, trace)
 				if ferr == nil && out != nil {
@@ -293,8 +302,8 @@ func (a *chatAgent) Run(ctx context.Context, accountID string, history []*Messag
 						usage.Completion += out.ResponseMeta.Usage.CompletionTokens
 						usage.Cached += out.ResponseMeta.Usage.PromptTokenDetails.CachedTokens
 					}
-					if strings.TrimSpace(out.Content) != "" {
-						last = out.Content
+					if cleaned := core.SanitizeOutgoingText(out.Content); cleaned != "" {
+						last = cleaned
 					}
 					stopReason = "step_limit"
 					break
@@ -319,10 +328,13 @@ func (a *chatAgent) Run(ctx context.Context, accountID string, history []*Messag
 			toolCalls++
 		}
 		if msg.Role == schema.Assistant && strings.TrimSpace(msg.Content) != "" {
-			last = msg.Content
-			if len(msg.ToolCalls) > 0 {
-				if h := runHooksFromContext(ctx); h != nil && h.OnProgressText != nil && !h.Background {
-					h.OnProgressText(ctx, msg.Content)
+			cleaned := core.SanitizeOutgoingText(msg.Content)
+			if cleaned != "" {
+				last = cleaned
+				if len(msg.ToolCalls) > 0 {
+					if h := runHooksFromContext(ctx); h != nil && h.OnProgressText != nil && !h.Background {
+						h.OnProgressText(ctx, cleaned)
+					}
 				}
 			}
 		}
@@ -342,14 +354,112 @@ func (a *chatAgent) Run(ctx context.Context, accountID string, history []*Messag
 	return &Result{Text: last, ToolCalls: toolCalls, Usage: usage, StopReason: stopReason}, nil
 }
 
-// unknownToolHandler returns a clear model-readable refusal instead of
-// aborting the agent graph when the LLM hallucinates or calls an unloaded tool.
-func unknownToolHandler(_ context.Context, name, _ string) (string, error) {
+// unknownToolRefusal is the model-readable refusal returned when the LLM
+// hallucinates or calls an unloaded tool.
+func unknownToolRefusal(name string) (string, error) {
+	if target, ok := toolNameAliases[strings.ToLower(strings.TrimSpace(name))]; ok {
+		return fmt.Sprintf("Refused: you hold no tool named %q. The closest tool is %q, but it is not loaded in this run. Use search_tools to find available tools.", name, target), nil
+	}
 	return fmt.Sprintf("Refused: you hold no tool named %q. Use search_tools to find available tools.", name), nil
 }
 
+// unknownToolHandler returns a clear model-readable refusal instead of
+// aborting the agent graph when the LLM hallucinates or calls an unloaded tool.
+func unknownToolHandler(_ context.Context, name, _ string) (string, error) {
+	return unknownToolRefusal(name)
+}
+
+// toolNameAliases maps common hallucinated tool names to the real tool.
+var toolNameAliases = map[string]string{
+	"read":       "file_read",
+	"cat":        "file_read",
+	"open":       "file_read",
+	"read_file":  "file_read",
+	"fileread":   "file_read",
+	"file_open":  "file_read",
+	"ls":         "file_list",
+	"list_dir":   "file_list",
+	"list_files": "file_list",
+	"write":      "file_write",
+	"write_file": "file_write",
+	"image_view": "view_image",
+	"view":       "view_image",
+}
+
+// aliasHandledByUnknownHandler reports whether an unknown call name is an
+// alias whose target tool is loaded, so the unknown handler executes it.
+func aliasHandledByUnknownHandler(name string, known map[string]bool) bool {
+	target, ok := toolNameAliases[strings.ToLower(strings.TrimSpace(name))]
+	return ok && known[target]
+}
+
+func buildKnownToolNames(tools []Tool) map[string]bool {
+	m := make(map[string]bool, len(tools))
+	for n := range buildToolNameMap(tools) {
+		m[n] = true
+	}
+	return m
+}
+
+func buildToolNameMap(tools []Tool) map[string]tool.BaseTool {
+	m := make(map[string]tool.BaseTool, len(tools))
+	ctx := context.Background()
+	for _, t := range tools {
+		if t == nil {
+			continue
+		}
+		info, err := t.Info(ctx)
+		if err != nil || info == nil {
+			continue
+		}
+		m[info.Name] = t
+	}
+	return m
+}
+
+// makeUnknownToolHandler builds the UnknownToolsHandler for one agent.
+// Eino's UnknownToolsHandler bypasses the tool-call middleware, so the
+// handler itself takes part in step ordering: it claims the call's slot,
+// waits for its turn, and always releases the slot afterwards. When the
+// unknown name is an alias of a loaded tool (e.g. read -> file_read), the
+// real tool is executed with the same arguments.
+func makeUnknownToolHandler(mw *loopMiddleware) func(context.Context, string, string) (string, error) {
+	return func(ctx context.Context, name, input string) (string, error) {
+		mw.mu.Lock()
+		sc := mw.currentStep
+		mw.mu.Unlock()
+		slot := sc.claimUnknownSlot(name)
+		if slot != nil {
+			defer slot.finish()
+			sc.waitSlot(ctx, slot)
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if target, ok := toolNameAliases[strings.ToLower(strings.TrimSpace(name))]; ok {
+			if t := mw.toolsByName[target]; t != nil {
+				if inv, ok := t.(tool.InvokableTool); ok {
+					if mw.runner != nil {
+						mw.runner.emit(accountIDFromContext(ctx), "tool_alias", fmt.Sprintf("from=%s to=%s", name, target))
+					}
+					args := strings.TrimSpace(input)
+					if args == "" {
+						args = "{}"
+					}
+					out, err := inv.InvokableRun(ctx, args)
+					if err != nil {
+						return out, err
+					}
+					return fmt.Sprintf("[note: %q is not a tool name; executed %q instead]\n%s", name, target, out), nil
+				}
+			}
+		}
+		return unknownToolRefusal(name)
+	}
+}
+
 // DefaultMaxIterations is the generous default step ceiling for agent runs.
-const DefaultMaxIterations = 40
+const DefaultMaxIterations = 20
 
 // NewAgent builds a ChatModelAgent (ReAct) with the given tools.
 // maxIterations bounds the loop (budget/loop guard); ctx timeout bounds time.
@@ -376,13 +486,15 @@ func (r *Runner) newAgent(ctx context.Context, p Profile, instruction string,
 		modelName:                    p.Model,
 		maxIterations:                maxIterations,
 		readOnlyMap:                  buildReadOnlyMap(tools),
+		knownTools:                   buildKnownToolNames(tools),
+		toolsByName:                  buildToolNameMap(tools),
 	}
 	ag, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
 		Name: "tgagent", Description: "Telegram agent",
 		Instruction: instruction, Model: m, MaxIterations: maxIterations,
 		ToolsConfig: adk.ToolsConfig{ToolsNodeConfig: compose.ToolsNodeConfig{
 			Tools:               tools,
-			UnknownToolsHandler: unknownToolHandler,
+			UnknownToolsHandler: makeUnknownToolHandler(mw),
 		}, ReturnDirectly: returnDirectly},
 		Handlers: []adk.ChatModelAgentMiddleware{mw},
 	})

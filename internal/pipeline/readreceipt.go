@@ -166,6 +166,12 @@ func (s *Service) OnButtonClick(msg core.IncomingMessage) {
 			return
 		}
 	}
+	// Memory review buttons (記憶待審): run the tagged approve/deny as
+	// the operator command; ignore presses by anyone else.
+	if s.handleMemoryReviewButton(msg) {
+		s.markConsumed(msg)
+		return
+	}
 	if s.matchAskButton(msg) {
 		s.markConsumed(msg)
 		return

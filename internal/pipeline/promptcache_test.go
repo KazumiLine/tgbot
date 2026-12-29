@@ -46,7 +46,7 @@ func TestGroupPrefixStableAcrossRotatingSpeakers(t *testing.T) {
 	acct, _ := env.svc.LoadAccount("a1")
 	pol := chatPolicy{Found: true, Accepted: true}
 	render := func(msg core.IncomingMessage, batch []core.IncomingMessage) string {
-		return serializePrompt(env.svc.buildInstruction(acct, msg, pol),
+		return serializePrompt(env.svc.buildInstruction(acct, msg, pol, true),
 			env.svc.buildHistoryBatch(context.Background(), acct, msg, batch))
 	}
 	g := func(id int64, name, text string, mid int) core.IncomingMessage {
