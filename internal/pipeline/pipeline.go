@@ -96,6 +96,12 @@ type Service struct {
 	// MaxSubagentsPerAccount caps concurrent background subagents per account (default 5).
 	MaxSubagentsPerAccount int
 	subagents              *subagentManager
+
+	// Interval sampler state & test knobs.
+	samplerMu           sync.Mutex
+	lastSampled         map[string]time.Time
+	SamplerTickInterval time.Duration
+	UsePolicyDebounce   bool
 }
 
 type activeRun struct {
@@ -172,6 +178,9 @@ type chatQueue struct {
 	activeBatch   []core.IncomingMessage
 	activeReplied bool
 	activeStale   bool
+	// Multi-session tracking for concurrent sessions up to MaxConcurrentSessions.
+	sessions    []*activeSession
+	queuedTurns [][]core.IncomingMessage
 }
 
 func (s *Service) LoadAccount(id string) (*Account, error) {
@@ -220,18 +229,30 @@ type chatPolicy struct {
 	// conditions under which a selective group answers messages that
 	// neither @mention the assistant nor reply to it. Empty = never.
 	SelectiveConditions string
+	// Sampling & session config (resolved with global default fallback).
+	SamplingMode          string
+	SamplingIntervalMin   int
+	DebounceSec           int
+	LookbackCount         int
+	MaxConcurrentSessions int
+	LastProcessedMsgID    int
 }
 
 func (s *Service) policy(accountID string, chatID int64) chatPolicy {
 	var p chatPolicy
 	var acc, full, sel int
-	err := s.Store.DB().QueryRow(`SELECT accepted,full_access,selective,rules,selective_conditions FROM chat_policies
-		WHERE account_id=? AND chat_id=?`, accountID, chatID).Scan(&acc, &full, &sel, &p.Rules, &p.SelectiveConditions)
+	err := s.Store.DB().QueryRow(`SELECT accepted,full_access,selective,rules,selective_conditions,
+		COALESCE(sampling_mode,''),COALESCE(sampling_interval_min,0),COALESCE(debounce_sec,0),
+		COALESCE(lookback_count,0),COALESCE(max_concurrent_sessions,0),COALESCE(last_processed_msg_id,0)
+		FROM chat_policies WHERE account_id=? AND chat_id=?`,
+		accountID, chatID).Scan(&acc, &full, &sel, &p.Rules, &p.SelectiveConditions,
+		&p.SamplingMode, &p.SamplingIntervalMin, &p.DebounceSec,
+		&p.LookbackCount, &p.MaxConcurrentSessions, &p.LastProcessedMsgID)
 	if err != nil {
-		return p
+		return s.resolvePolicyDefaults(p)
 	}
 	p.Found, p.Accepted, p.FullAccess, p.Selective = true, acc == 1, full == 1, sel == 1
-	return p
+	return s.resolvePolicyDefaults(p)
 }
 
 // OnMessage is the telegram handler entry point.
@@ -262,12 +283,14 @@ func (s *Service) OnMessage(msg core.IncomingMessage) {
 	// Operator explicitly saying 「記住 X」: approved memory, no review.
 	if msg.IsOperator && s.handleRemember(msg) {
 		s.markConsumed(msg)
+		s.advanceWatermark(msg.AccountID, msg.ChatID, msg.MsgID)
 		return
 	}
 	// Operator approval commands in private chat.
 	if msg.IsOperator && msg.ChatType == "private" {
 		if handled := s.handleOperatorCommand(msg); handled {
 			s.markConsumed(msg)
+			s.advanceWatermark(msg.AccountID, msg.ChatID, msg.MsgID)
 			return
 		}
 	}
@@ -275,6 +298,7 @@ func (s *Service) OnMessage(msg core.IncomingMessage) {
 	// away (no debounce) and consume the message so no duplicate turn runs.
 	if s.matchAskReply(msg) {
 		s.markConsumed(msg)
+		s.advanceWatermark(msg.AccountID, msg.ChatID, msg.MsgID)
 		return
 	}
 	// Event-triggered routines observe every accepted message.
@@ -283,83 +307,210 @@ func (s *Service) OnMessage(msg core.IncomingMessage) {
 }
 
 func (s *Service) enqueue(msg core.IncomingMessage, pol chatPolicy) {
-	key := fmt.Sprintf("%s:%d", msg.AccountID, msg.ChatID)
-	s.mu.Lock()
-	if s.queues == nil {
-		s.queues = map[string]*chatQueue{}
-	}
-	q, ok := s.queues[key]
-	if !ok {
-		q = &chatQueue{}
-		s.queues[key] = q
-	}
-	s.mu.Unlock()
+	key := chatKey(msg.AccountID, msg.ChatID)
+	q := s.queueFor(msg.AccountID, msg.ChatID)
+	addressed := s.addressesBot(msg)
 
 	q.mu.Lock()
-	if q.running && q.steerable && strings.TrimSpace(msg.Text) != "" && msg.MediaPath == "" &&
-		s.steeringAllowed(q, pol, msg) {
-		// Snapshot under the lock; the semantic decision calls the network
-		// and must never run while holding q.mu.
-		activePrompt := q.activePrompt
+	if len(q.sessions) > 0 && strings.TrimSpace(msg.Text) != "" && msg.MediaPath == "" {
+		snaps := snapshotSessions(q.sessions)
 		q.mu.Unlock()
-		steer, reason, same, nt := s.semanticSteering(msg, activePrompt)
-		s.logSteeringDecision(msg, steer, reason, same, nt)
-		q.mu.Lock()
-		if steer && q.running && q.steerable {
-			// Mid-turn steering: buffer plain-text message so the active turn picks
-			// it up right after tool results and before the next model call.
-			// Raw text was already recorded cleanly in OnMessage.
-			q.steering = append(q.steering, msg)
+
+		acct, _ := s.LoadAccount(msg.AccountID)
+		decision := s.routeActiveSession(acct, pol, msg, snaps)
+		if s.Store != nil {
+			s.Store.LogChat("info", msg.AccountID, msg.ChatID,
+				fmt.Sprintf("session_route msg=%d action=%s target=%s modify=%v reason=%s",
+					msg.MsgID, decision.Action, decision.TargetSessionID, decision.IsModify, decision.Reason))
+			s.logSteeringDecision(msg, decision.Action == RouteActionInject, decision.Reason, -1, -1)
+		}
+
+		switch decision.Action {
+		case RouteActionIgnore:
+			s.markTurn(msg.AccountID, msg.ChatID, []int{msg.MsgID}, "silent")
+			s.advanceWatermark(msg.AccountID, msg.ChatID, msg.MsgID)
+			return
+		case RouteActionInject:
+			q.mu.Lock()
+			var target *activeSession
+			for _, sess := range q.sessions {
+				if sess.id == decision.TargetSessionID {
+					target = sess
+					break
+				}
+			}
+			if target == nil && len(q.sessions) > 0 {
+				target = q.sessions[len(q.sessions)-1]
+			}
+			if target != nil {
+				target.appendSteering(msg)
+				q.mu.Unlock()
+				s.advanceWatermark(msg.AccountID, msg.ChatID, msg.MsgID)
+				return
+			}
+			// Session ended while routing: fall through to normal enqueue.
+			s.enqueuePendingLocked(key, q, pol, msg)
+			q.mu.Unlock()
+			return
+		case RouteActionCancelOrModify:
+			q.mu.Lock()
+			var target *activeSession
+			for _, sess := range q.sessions {
+				if sess.id == decision.TargetSessionID {
+					target = sess
+					break
+				}
+			}
+			if target == nil && len(q.sessions) > 0 {
+				target = q.sessions[len(q.sessions)-1]
+			}
+			q.mu.Unlock()
+			if target != nil {
+				s.cancelSession(target)
+			}
+			s.advanceWatermark(msg.AccountID, msg.ChatID, msg.MsgID)
+			if !decision.IsModify {
+				s.markTurn(msg.AccountID, msg.ChatID, []int{msg.MsgID}, "silent")
+				return
+			}
+			// Modify: start (or queue) a fresh session with the new instruction.
+			s.dispatchTurnBatch([]core.IncomingMessage{msg}, pol)
+			return
+		case RouteActionNewSession:
+			q.mu.Lock()
+			s.enqueuePendingLocked(key, q, pol, msg)
 			q.mu.Unlock()
 			return
 		}
-		// Unrelated new topic (or the turn ended meanwhile): queue for
-		// its own next turn.
-		s.enqueuePendingLocked(key, q, pol, msg)
-		q.mu.Unlock()
-		return
 	}
-	// Debounce: wait a random 10-20s of quiet (private and group alike)
-	// so multi-part / multi-person bursts are handled as one batch.
-	// Each new message resets the window, except that messages addressing
-	// the bot fast-track (~2s) and unrelated chatter cannot reset that,
-	// and a max-wait cap bounds the total wait.
+
+	// No active session (or media message): apply per-chat sampling mode.
+	// Mentions / replies to the assistant ALWAYS trigger immediately regardless of mode.
+	if !addressed {
+		switch pol.SamplingMode {
+		case SamplingModeMentionOnly:
+			q.mu.Unlock()
+			s.markTurn(msg.AccountID, msg.ChatID, []int{msg.MsgID}, "silent")
+			s.advanceWatermark(msg.AccountID, msg.ChatID, msg.MsgID)
+			return
+		case SamplingModeInterval:
+			// Recorded in DB as pending; the periodic interval sampler will batch-judge it.
+			q.mu.Unlock()
+			return
+		}
+	}
+
+	// Realtime mode (or direct mention/reply override): debounce to merge bursts.
 	s.enqueuePendingLocked(key, q, pol, msg)
 	q.mu.Unlock()
 }
 
+func (s *Service) maxSessionsFor(pol chatPolicy) int {
+	if pol.MaxConcurrentSessions > 0 {
+		return pol.MaxConcurrentSessions
+	}
+	return DefaultMaxConcurrentSessions
+}
+
 func (s *Service) flush(key string, q *chatQueue, pol chatPolicy) {
 	q.mu.Lock()
-	if q.running {
-		q.timer = time.AfterFunc(500*time.Millisecond, func() { s.flush(key, q, pol) })
-		q.mu.Unlock()
-		return
-	}
 	msgs := q.pending
 	q.pending = nil
 	q.firstAt = time.Time{}
 	q.fast = false
+	if len(msgs) == 0 {
+		q.mu.Unlock()
+		return
+	}
+	capSessions := s.maxSessionsFor(pol)
+	if len(q.sessions) >= capSessions {
+		q.queuedTurns = append(q.queuedTurns, msgs)
+		q.mu.Unlock()
+		return
+	}
+	sess := s.registerSessionLocked(q, msgs)
+	q.mu.Unlock()
+
+	s.runSession(key, q, sess, msgs, pol)
+}
+
+// dispatchTurnBatch starts a new session immediately if under the chat's
+// concurrent session cap, otherwise queues it behind active sessions.
+func (s *Service) dispatchTurnBatch(msgs []core.IncomingMessage, pol chatPolicy) {
+	if len(msgs) == 0 {
+		return
+	}
+	last := msgs[len(msgs)-1]
+	key := chatKey(last.AccountID, last.ChatID)
+	q := s.queueFor(last.AccountID, last.ChatID)
+	capSessions := s.maxSessionsFor(pol)
+
+	q.mu.Lock()
+	if len(q.sessions) >= capSessions {
+		q.queuedTurns = append(q.queuedTurns, msgs)
+		q.mu.Unlock()
+		return
+	}
+	sess := s.registerSessionLocked(q, msgs)
+	q.mu.Unlock()
+
+	go s.runSession(key, q, sess, msgs, pol)
+}
+
+func (s *Service) registerSessionLocked(q *chatQueue, msgs []core.IncomingMessage) *activeSession {
+	target := s.pickTurnTarget(msgs)
+	sess := &activeSession{
+		id:           secrets.NewID(),
+		accountID:    target.AccountID,
+		chatID:       target.ChatID,
+		senderID:     target.SenderID,
+		targetMsgID:  target.MsgID,
+		activePrompt: batchPromptText(msgs),
+		batch:        msgs,
+		startedAt:    time.Now(),
+	}
+	q.sessions = append(q.sessions, sess)
 	q.running = true
+	q.steerable = true
+	q.activeSender = target.SenderID
+	q.activePrompt = sess.activePrompt
 	q.activeBatch = msgs
 	q.activeReplied = false
 	q.activeStale = false
-	q.steerable = true
-	if len(msgs) > 0 {
-		q.activeSender = s.pickTurnTarget(msgs).SenderID
-	}
-	q.activePrompt = batchPromptText(msgs)
-	q.mu.Unlock()
+	return sess
+}
+
+func (s *Service) runSession(key string, q *chatQueue, sess *activeSession, msgs []core.IncomingMessage, pol chatPolicy) {
 	defer func() {
+		remSteering := sess.takeRemainingSteering()
+		var nextTurn []core.IncomingMessage
+
 		q.mu.Lock()
-		q.running = false
-		q.steerable = false
-		q.activeSender = 0
-		q.activePrompt = ""
-		q.activeBatch = nil
-		q.activeStale = false
-		if len(q.pending) > 0 && len(q.steering) == 0 {
-			// Messages buffered (not steered) while the turn ran get
-			// their own next turn.
+		for i, cur := range q.sessions {
+			if cur == sess {
+				q.sessions = append(q.sessions[:i], q.sessions[i+1:]...)
+				break
+			}
+		}
+		if len(q.sessions) == 0 {
+			q.running = false
+			q.steerable = false
+			q.activeSender = 0
+			q.activePrompt = ""
+			q.activeBatch = nil
+			q.activeStale = false
+		}
+		if len(remSteering) > 0 {
+			// Unread steering messages left when the session finishes must never be dropped.
+			q.pending = append(remSteering, q.pending...)
+			if q.timer != nil {
+				q.timer.Stop()
+			}
+			q.timer = time.AfterFunc(s.policyDebounceDelay(pol), func() { s.flush(key, q, pol) })
+		} else if len(q.queuedTurns) > 0 && len(q.sessions) < s.maxSessionsFor(pol) {
+			nextTurn = q.queuedTurns[0]
+			q.queuedTurns = q.queuedTurns[1:]
+		} else if len(q.pending) > 0 && len(q.sessions) < s.maxSessionsFor(pol) {
 			for _, m := range q.pending {
 				if s.addressesBot(m) {
 					q.fast = true
@@ -368,54 +519,42 @@ func (s *Service) flush(key string, q *chatQueue, pol chatPolicy) {
 			if q.firstAt.IsZero() {
 				q.firstAt = time.Now()
 			}
-			delay := s.debounceDelay()
+			delay := s.policyDebounceDelay(pol)
 			if q.fast {
 				delay = s.fastTrackDelay()
 			}
 			s.schedulePendingLocked(key, q, pol, delay)
 		}
-		if len(q.steering) > 0 {
-			// Unread steering messages left when the turn finishes must never
-			// be dropped: prepend them to pending and schedule the next turn.
-			q.pending = append(q.steering, q.pending...)
-			q.steering = nil
-			if q.timer != nil {
-				q.timer.Stop()
-			}
-			q.timer = time.AfterFunc(s.debounceDelay(), func() { s.flush(key, q, pol) })
+		var nextSess *activeSession
+		if len(nextTurn) > 0 {
+			nextSess = s.registerSessionLocked(q, nextTurn)
 		}
 		q.mu.Unlock()
+
+		if nextSess != nil {
+			go s.runSession(key, q, nextSess, nextTurn, pol)
+		}
 	}()
-	if len(msgs) == 0 {
-		return
-	}
-	drainSteering := func() []agent.SteeringMessage {
-		q.mu.Lock()
-		defer q.mu.Unlock()
-		if len(q.steering) == 0 {
-			return nil
-		}
-		out := make([]agent.SteeringMessage, 0, len(q.steering))
-		for _, m := range q.steering {
-			out = append(out, agent.SteeringMessage{Sender: m.SenderName, Text: m.Text})
-		}
-		q.steering = nil
-		return out
-	}
-	s.processWithSteering(msgs, pol, drainSteering)
+
+	s.processSession(msgs, pol, sess, sess.drainSteering)
 }
 
 func (s *Service) process(msgs []core.IncomingMessage, pol chatPolicy) {
-	s.processWithSteering(msgs, pol, nil)
+	s.processSession(msgs, pol, nil, nil)
 }
 
 func (s *Service) processWithSteering(msgs []core.IncomingMessage, pol chatPolicy, drainSteering func() []agent.SteeringMessage) {
+	s.processSession(msgs, pol, nil, drainSteering)
+}
+
+func (s *Service) processSession(msgs []core.IncomingMessage, pol chatPolicy, sess *activeSession, drainSteering func() []agent.SteeringMessage) {
 	last := msgs[len(msgs)-1]
-	// In groups answer (and reply to) the message that addressed the bot
-	// rather than whoever happened to speak last.
 	target := s.pickTurnTarget(msgs)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
+	if sess != nil {
+		sess.setCancel(cancel)
+	}
 	acct, err := s.LoadAccount(last.AccountID)
 	if err != nil {
 		return
@@ -425,63 +564,100 @@ func (s *Service) processWithSteering(msgs []core.IncomingMessage, pol chatPolic
 		s.Store.LogChat("error", acct.ID, last.ChatID, "no model profile configured for account "+acct.ID+": "+err.Error()+" (not sent to chat)")
 		return
 	}
-	// Selective reply judgment: in selective chats everyone (the operator
-	// included) is judged, unless the batch @mentions us or directly
-	// replies to one of our own messages.
-	//
-	// Selective groups: a batch that does not address the assistant is
-	// NOT answered by default; it is answered only when admin-configured
-	// natural-language conditions exist and the decision model explicitly
-	// says the batch clearly satisfies one of them.
+
 	anyOperator := batchHasOperator(msgs)
 	batchIDs := msgIDsOf(msgs)
-	if pol.Selective && !s.isDirectlyAddressed(acct.ID, last.ChatID, msgs) {
-		if isGroupChat(last.ChatType) {
+	maxID := maxMsgID(msgs)
+	s.advanceWatermark(last.AccountID, last.ChatID, maxID)
+
+	directlyAddressed := s.isDirectlyAddressed(acct.ID, last.ChatID, msgs)
+	var sel *ContextSelectionResult
+	var candidates []memory.Entry
+
+	// Determine whether to run the unified single-call context selection & relevance decision.
+	needSelectiveJudge := pol.Selective && !directlyAddressed
+	if needSelectiveJudge && isGroupChat(last.ChatType) &&
+		strings.TrimSpace(pol.SelectiveConditions) == "" &&
+		strings.TrimSpace(pol.Rules) == "" &&
+		pol.SamplingMode != SamplingModeInterval {
+		// Selective group with no configured conditions or rules stays quiet when not addressed.
+		s.logSelective(acct.ID, last.ChatID, batchIDs, "ignore", "no selective reply conditions configured")
+		s.markTurn(last.AccountID, last.ChatID, batchIDs, "silent")
+		return
+	}
+
+	isButtonBatch := false
+	for _, m := range msgs {
+		if m.IsButtonCallback || strings.HasPrefix(strings.TrimSpace(m.Text), "[按鈕選擇]") {
+			isButtonBatch = true
+			break
+		}
+	}
+	runContextSelect := !isButtonBatch && (needSelectiveJudge || pol.SamplingMode == SamplingModeInterval || pol.LookbackCount > 0)
+	if runContextSelect {
+		// If a selective group has configured selective_conditions and decision.Service is active
+		// with SelectiveReply enabled, honor the existing calibrated gate first when not addressed.
+		if needSelectiveJudge && isGroupChat(last.ChatType) && strings.TrimSpace(pol.SelectiveConditions) != "" &&
+			s.decisionService() != nil && (s.decisionService().Override != nil || (s.decisionService().Config().Provider != decision.ProviderOff && s.decisionService().Config().SelectiveReply)) {
 			if !s.judgeSelectiveConditions(ctx, acct, msgs, pol) {
 				s.markTurn(last.AccountID, last.ChatID, batchIDs, "silent")
 				return
 			}
+			// Passed calibrated gate: if LookbackCount > 0, still select context & mode.
+			if pol.LookbackCount > 0 {
+				sel, candidates = s.selectContextAndDecide(ctx, acct, pol, msgs, true)
+			}
 		} else {
-			decision := s.judgeReply(ctx, acct, msgs)
-			s.logSelective(acct.ID, last.ChatID, batchIDs, decision, "selective non-group chat: legacy judge")
-			if decision == "ignore" {
+			sel, candidates = s.selectContextAndDecide(ctx, acct, pol, msgs, directlyAddressed)
+			if !sel.ShouldHandle {
+				s.logSelective(acct.ID, last.ChatID, batchIDs, "ignore", "context_select: "+sel.Reason)
 				s.markTurn(last.AccountID, last.ChatID, batchIDs, "silent")
 				return
 			}
-			if strings.HasPrefix(decision, "react:") {
-				if b, ok := s.BridgeFor(last.AccountID); ok {
-					_ = b.React(ctx, last.ChatID, last.MsgID, strings.TrimPrefix(decision, "react:"))
-				}
-				s.markTurn(last.AccountID, last.ChatID, batchIDs, "silent")
-				return
+			if pol.Selective {
+				s.logSelective(acct.ID, last.ChatID, batchIDs, "reply", "context_select: "+sel.Reason)
 			}
 		}
 	} else if pol.Selective {
 		s.logSelective(acct.ID, last.ChatID, batchIDs, "reply", "directly addressed (@mention, reply to assistant, or button)")
 	}
-	// Initiator: pipeline passes the actual source; the tool gateway
-	// normalizes member/operator to "person" for permission purposes.
+
+	sessionMode := ""
+	taskSummary := ""
+	contextHint := ""
+	if sel != nil {
+		if !sel.Fallback {
+			sessionMode = sel.Mode
+			taskSummary = sel.TaskSummary
+			contextHint = s.formatSelectedContextHint(acct, sel, candidates)
+		} else {
+			sessionMode = SessionModeReact
+		}
+	}
+	if sess != nil {
+		sess.mode = sessionMode
+		sess.taskSummary = taskSummary
+	}
+
 	initiator := "member"
 	if anyOperator {
 		initiator = "operator"
 	}
-	// Human-like presence: short reading pause, then mark as read.
-	maxID := 0
-	for _, m := range msgs {
-		if m.MsgID > maxID {
-			maxID = m.MsgID
-		}
-	}
 	s.humanPresence(ctx, last.AccountID, last.ChatID, maxID)
+	sessionID := ""
+	if sess != nil {
+		sessionID = sess.id
+	}
 	_, _ = s.runAgent(ctx, acct, profile, target, pol, runOptions{
-		initiator:     initiator,
-		fullAccess:    pol.FullAccess || anyOperator,
-		batch:         msgs,
-		drainSteering: drainSteering,
+		initiator:           initiator,
+		fullAccess:          pol.FullAccess || anyOperator,
+		batch:               msgs,
+		drainSteering:       drainSteering,
+		sessionID:           sessionID,
+		sessionMode:         sessionMode,
+		taskSummary:         taskSummary,
+		selectedContextHint: contextHint,
 	})
-	// Whatever the outcome (reply, error, withheld), a turn that sent
-	// nothing leaves its messages "silent"; replied ones are marked at
-	// send time.
 	s.markTurn(last.AccountID, last.ChatID, batchIDs, "silent")
 }
 
@@ -640,9 +816,13 @@ type runOptions struct {
 	// batch holds every message flushed together for this turn (nil for
 	// single-message / unattended runs) so all speakers' identity cards
 	// can be injected.
-	batch         []core.IncomingMessage
-	drainSteering func() []agent.SteeringMessage
-	triggerSource string
+	batch               []core.IncomingMessage
+	drainSteering       func() []agent.SteeringMessage
+	triggerSource       string
+	sessionID           string
+	sessionMode         string // "react" | "plan_execute" | ""
+	taskSummary         string
+	selectedContextHint string
 }
 
 // toolRegistry adapts tools.BuildToolsForQuery to agent.ToolRegistry.
@@ -668,7 +848,10 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 			initiator = "operator"
 		}
 	}
-	runID := secrets.NewID()
+	runID := opts.sessionID
+	if runID == "" {
+		runID = secrets.NewID()
+	}
 	// Show "typing…" from the start of an interactive chat turn (thinking,
 	// tools, Cursor) until the reply is delivered. Same condition as paced
 	// replies: an incoming chat message, attended, and sent to the chat.
@@ -757,6 +940,9 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 			history = s.buildHistoryBatch(ctx, acct, msg, opts.batch)
 			if opts.overridePrompt != "" {
 				history = append(history, agent.UserMessage(opts.overridePrompt))
+			}
+			if opts.selectedContextHint != "" {
+				history = append(history, agent.UserMessage(opts.selectedContextHint))
 			}
 		}
 		return history
@@ -873,15 +1059,30 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		}
 	}
 
-	// Interactive chats get short progress lines the model writes
-	// alongside tool calls; unattended / handoff runs never do.
+	// Interactive chats report progress according to session mode:
+	//   - Simple ReAct: put a 👀 reaction on the triggering message, send only final answer.
+	//   - Plan-Execute / long: send one start message, edit it in-place per stage, send final as NEW message.
 	var progress *progressForwarder
 	if !isUnattended(initiator) && !opts.suppressSend && msg.MsgID > 0 {
 		rt := 0
 		if msg.ChatType != "private" || msg.ReplyToID > 0 || msg.Mentioned {
 			rt = msg.MsgID
 		}
-		progress = &progressForwarder{s: s, acct: acct, msg: msg, replyTo: rt, now: time.Now}
+		progress = &progressForwarder{
+			s:           s,
+			acct:        acct,
+			msg:         msg,
+			replyTo:     rt,
+			sessionMode: opts.sessionMode,
+			now:         time.Now,
+		}
+		defer progress.close()
+		switch opts.sessionMode {
+		case SessionModeReact:
+			progress.startReaction(ctx)
+		case SessionModePlanExecute:
+			progress.startProgressMessage(ctx, opts.taskSummary)
+		}
 	}
 	hooks := &agent.RunHooks{
 		DrainSteering:     opts.drainSteering,
@@ -901,18 +1102,24 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	if strings.TrimSpace(planQuery) == "" {
 		planQuery = query
 	}
-	hooks.PlanExec = &agent.PlanExecConfig{
-		Enabled:          true,
-		UserQuery:        planQuery,
-		HasCursorOutcome: func() bool { return deps.HasCursorOutcome(runID) },
-		OnPlanEvent: func(_ context.Context, kind, detail string) {
-			if s.Jobs != nil {
-				s.Jobs.RecordStep(runID, int(currentIter.Load()), kind, "", detail, 0, false)
-			}
-			if kind == "plan_created" || kind == "plan_replan" || kind == "plan_early_finish" {
-				s.Store.LogChat("info", acct.ID, msg.ChatID, kind+": "+detail)
-			}
-		},
+	planEnabled := opts.sessionMode != SessionModeReact
+	if planEnabled {
+		hooks.PlanExec = &agent.PlanExecConfig{
+			Enabled:          true,
+			UserQuery:        planQuery,
+			HasCursorOutcome: func() bool { return deps.HasCursorOutcome(runID) },
+			OnPlanEvent: func(pctx context.Context, kind, detail string) {
+				if s.Jobs != nil {
+					s.Jobs.RecordStep(runID, int(currentIter.Load()), kind, "", detail, 0, false)
+				}
+				if kind == "plan_created" || kind == "plan_replan" || kind == "plan_early_finish" {
+					s.Store.LogChat("info", acct.ID, msg.ChatID, kind+": "+detail)
+				}
+				if progress != nil {
+					progress.onPlanEvent(pctx, kind, detail)
+				}
+			},
+		}
 	}
 	if s.Jobs != nil {
 		hooks.OnModelStart = func(_ context.Context, iter int, msgCount int) {
@@ -1520,7 +1727,7 @@ func (s *Service) sendTimeoutFallback(turnCtx context.Context, acct *Account, ms
 	defer cancel()
 	var sentID int
 	if progress != nil && progress.hasMessage() {
-		sentID = progress.deliverFinal(fctx, notice, false)
+		sentID = progress.deliverFailure(fctx, notice, true)
 	} else {
 		replyTo := 0
 		if msg.MsgID > 0 && (msg.ChatType != "private" || msg.ReplyToID > 0 || msg.Mentioned) {
@@ -1543,7 +1750,7 @@ func (s *Service) sendFailureFallback(acct *Account, msg core.IncomingMessage, p
 	defer cancel()
 	var sentID int
 	if progress != nil && progress.hasMessage() {
-		sentID = progress.deliverFinal(fctx, failureFallbackNotice, false)
+		sentID = progress.deliverFailure(fctx, failureFallbackNotice, false)
 	} else {
 		replyTo := 0
 		if msg.MsgID > 0 && (msg.ChatType != "private" || msg.ReplyToID > 0 || msg.Mentioned) {

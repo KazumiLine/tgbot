@@ -212,13 +212,13 @@ func TestSemanticSteeringFallback(t *testing.T) {
 		t.Fatalf("disabled fallback should steer, got %+v", d)
 	}
 
-	// Clear stop / button press bypass the semantic decision.
+	// Button press injects without calling decision; clear cancel ("先不用查了") triggers cancel_or_modify without calling decision.
 	dec := &topicDecider{}
 	sr3 := startSemanticRun(t, dec)
-	sr3.mid("先不用查了，剛恢復了", 2)
 	sr3.mid("[按鈕選擇] 確認", 3)
-	if d := sr3.finish(t); len(d) != 2 {
-		t.Fatalf("stop/button should steer, got %+v", d)
+	sr3.mid("先不用查了，剛恢復了", 2)
+	if d := sr3.finish(t); len(d) != 1 || d[0].Text != "[按鈕選擇] 確認" {
+		t.Fatalf("button should inject and cancel should abort without steering, got %+v", d)
 	}
 	if dec.calls.Load() != 0 {
 		t.Fatalf("stop/button should not call decision, calls=%d", dec.calls.Load())

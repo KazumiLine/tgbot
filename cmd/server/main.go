@@ -260,6 +260,7 @@ func run() error {
 	}
 	decSvc := &decision.Service{Store: st, Secrets: sec}
 	pipe := &pipeline.Service{Store: st, Secrets: sec, Memory: mem, Runner: runner, Scheduler: sched, Jobs: jobHub, Decision: decSvc}
+	pipe.StartSampler(context.Background())
 
 	saveSession := func(accountID string, session []byte) error {
 		enc, err := sec.EncryptBytes(session)

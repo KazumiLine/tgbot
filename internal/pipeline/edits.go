@@ -113,6 +113,37 @@ func (s *Service) OnEdit(msg core.IncomingMessage) {
 		logEdit("updated queued message; it will be evaluated with the edited text")
 		return
 	}
+	for _, sess := range q.sessions {
+		sess.mu.Lock()
+		if replaceEdited(sess.steering, msg) {
+			sess.mu.Unlock()
+			q.mu.Unlock()
+			logEdit("updated buffered steering message")
+			return
+		}
+		if batchHasMsg(sess.batch, msg.MsgID) {
+			if sess.replied {
+				sess.mu.Unlock()
+				q.mu.Unlock()
+				logEdit("assistant already replied; stored text updated only")
+				return
+			}
+			sess.stale = true
+			replaceEdited(sess.batch, msg)
+			sess.mu.Unlock()
+			q.activeStale = true
+			if !batchHasMsg(q.pending, msg.MsgID) {
+				q.pending = append(q.pending, msg)
+			}
+			q.mu.Unlock()
+			logEdit("turn in progress without reply; original-text reply withheld, edited text will be re-evaluated")
+			if s.Memory != nil {
+				s.Memory.SetTurnState(msg.AccountID, msg.ChatID, []int{msg.MsgID}, "pending", false)
+			}
+			return
+		}
+		sess.mu.Unlock()
+	}
 	if replaceEdited(q.steering, msg) {
 		q.mu.Unlock()
 		logEdit("updated buffered steering message")
@@ -178,6 +209,14 @@ func (s *Service) withholdStaleReply(accountID string, chatID int64) bool {
 	q := s.queueFor(accountID, chatID)
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	for _, sess := range q.sessions {
+		sess.mu.Lock()
+		stale := sess.stale && !sess.replied
+		sess.mu.Unlock()
+		if stale {
+			return true
+		}
+	}
 	return q.running && q.activeStale && !q.activeReplied
 }
 
@@ -186,8 +225,17 @@ func (s *Service) withholdStaleReply(accountID string, chatID int64) bool {
 func (s *Service) noteTurnReplied(accountID string, chatID int64) {
 	q := s.queueFor(accountID, chatID)
 	q.mu.Lock()
-	ids := msgIDsOf(q.activeBatch)
-	running := q.running
+	var ids []int
+	running := q.running || len(q.sessions) > 0
+	for _, sess := range q.sessions {
+		sess.mu.Lock()
+		ids = append(ids, msgIDsOf(sess.batch)...)
+		sess.replied = true
+		sess.mu.Unlock()
+	}
+	if len(ids) == 0 {
+		ids = msgIDsOf(q.activeBatch)
+	}
 	q.activeReplied = true
 	q.mu.Unlock()
 	if running && s.Memory != nil {

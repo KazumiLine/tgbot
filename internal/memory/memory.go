@@ -141,6 +141,30 @@ func (s *Service) FindByTGMsgID(accountID string, chatID int64, tgMsgID int) (*E
 	return &e, nil
 }
 
+// UserMessagesAfterTGMsgID returns incoming user messages with tg_msg_id > afterTGMsgID, oldest first.
+func (s *Service) UserMessagesAfterTGMsgID(accountID string, chatID int64, afterTGMsgID int, limit int) ([]Entry, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := s.st.DB().Query(`SELECT id,role,sender_name,sender_id,content,tg_msg_id,reply_to_id,reply_quote,media_path,media_mime,created_at FROM messages
+		WHERE account_id=? AND chat_id=? AND role='user' AND tg_msg_id>? ORDER BY tg_msg_id ASC, id ASC LIMIT ?`,
+		accountID, chatID, afterTGMsgID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var list []Entry
+	for rows.Next() {
+		var e Entry
+		if err := rows.Scan(&e.ID, &e.Role, &e.Sender, &e.SenderID, &e.Content,
+			&e.TGMsgID, &e.ReplyToID, &e.ReplyQuote, &e.MediaPath, &e.MediaMIME, &e.CreatedAt); err != nil {
+			return nil, err
+		}
+		list = append(list, e)
+	}
+	return list, rows.Err()
+}
+
 // Recent returns the last n messages of a chat, oldest first.
 func (s *Service) Recent(accountID string, chatID int64, n int) ([]Entry, error) {
 	rows, err := s.st.DB().Query(`SELECT id,role,sender_name,sender_id,content,tg_msg_id,reply_to_id,reply_quote,media_path,media_mime,created_at FROM messages

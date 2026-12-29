@@ -208,6 +208,13 @@ func (s *Store) migrate() error {
 		// (model default, same as before this column existed); 0 = send
 		// "reasoning_effort":"none".
 		{"model_profiles", "thinking", `ALTER TABLE model_profiles ADD COLUMN thinking INTEGER NOT NULL DEFAULT 1`},
+		// Per-chat sampling & session policy fields (0 or '' = inherit global default).
+		{"chat_policies", "sampling_mode", `ALTER TABLE chat_policies ADD COLUMN sampling_mode TEXT NOT NULL DEFAULT ''`},
+		{"chat_policies", "sampling_interval_min", `ALTER TABLE chat_policies ADD COLUMN sampling_interval_min INTEGER NOT NULL DEFAULT 0`},
+		{"chat_policies", "debounce_sec", `ALTER TABLE chat_policies ADD COLUMN debounce_sec INTEGER NOT NULL DEFAULT 0`},
+		{"chat_policies", "lookback_count", `ALTER TABLE chat_policies ADD COLUMN lookback_count INTEGER NOT NULL DEFAULT 0`},
+		{"chat_policies", "max_concurrent_sessions", `ALTER TABLE chat_policies ADD COLUMN max_concurrent_sessions INTEGER NOT NULL DEFAULT 0`},
+		{"chat_policies", "last_processed_msg_id", `ALTER TABLE chat_policies ADD COLUMN last_processed_msg_id INTEGER NOT NULL DEFAULT 0`},
 	} {
 		if err := s.ensureColumn(c.table, c.column, c.ddl); err != nil {
 			return fmt.Errorf("migrate %s.%s: %w", c.table, c.column, err)

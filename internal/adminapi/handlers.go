@@ -598,16 +598,51 @@ type policyIn struct {
 	// SelectiveConditions: natural-language conditions for replying in a
 	// selective group to messages that neither @mention nor reply to the
 	// assistant. Pointer so older clients that omit it keep the stored value.
-	SelectiveConditions *string `json:"selective_conditions"`
+	SelectiveConditions   *string `json:"selective_conditions"`
+	SamplingMode          *string `json:"sampling_mode"`
+	SamplingIntervalMin   *int    `json:"sampling_interval_min"`
+	DebounceSec           *int    `json:"debounce_sec"`
+	LookbackCount         *int    `json:"lookback_count"`
+	MaxConcurrentSessions *int    `json:"max_concurrent_sessions"`
+}
+
+func validatePolicySampling(in *policyIn) string {
+	if in.SamplingMode != nil {
+		m := strings.ToLower(strings.TrimSpace(*in.SamplingMode))
+		switch m {
+		case "", "realtime", "interval", "mention_only":
+			*in.SamplingMode = m
+		default:
+			return "sampling_mode must be '', realtime, interval, or mention_only"
+		}
+	}
+	if in.SamplingIntervalMin != nil && (*in.SamplingIntervalMin < 0 || *in.SamplingIntervalMin > 1440) {
+		return "sampling_interval_min must be between 0 and 1440"
+	}
+	if in.DebounceSec != nil && (*in.DebounceSec < 0 || *in.DebounceSec > 60) {
+		return "debounce_sec must be between 0 and 60"
+	}
+	if in.LookbackCount != nil && (*in.LookbackCount < 0 || *in.LookbackCount > 200) {
+		return "lookback_count must be between 0 and 200"
+	}
+	if in.MaxConcurrentSessions != nil && (*in.MaxConcurrentSessions < 0 || *in.MaxConcurrentSessions > 10) {
+		return "max_concurrent_sessions must be between 0 and 10"
+	}
+	return ""
 }
 
 func (s *Server) listPolicies(w http.ResponseWriter, r *http.Request) {
 	s.listByAccount(w, r, "chat_policies",
-		"id,account_id,chat_id,chat_type,title,accepted,full_access,selective,rules,selective_conditions,created_at")
+		"id,account_id,chat_id,chat_type,title,accepted,full_access,selective,rules,selective_conditions,"+
+			"sampling_mode,sampling_interval_min,debounce_sec,lookback_count,max_concurrent_sessions,last_processed_msg_id,created_at")
 }
 func (s *Server) createPolicy(w http.ResponseWriter, r *http.Request) {
 	var in policyIn
 	if !readJSON(w, r, &in) {
+		return
+	}
+	if msg := validatePolicySampling(&in); msg != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": msg})
 		return
 	}
 	id := secrets.NewID()
@@ -615,16 +650,50 @@ func (s *Server) createPolicy(w http.ResponseWriter, r *http.Request) {
 	if in.SelectiveConditions != nil {
 		conds = *in.SelectiveConditions
 	}
-	q := `INSERT INTO chat_policies(id,account_id,chat_id,chat_type,title,accepted,full_access,selective,rules,selective_conditions,created_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(account_id,chat_id) DO UPDATE SET
+	sm := ""
+	if in.SamplingMode != nil {
+		sm = *in.SamplingMode
+	}
+	intMin, debSec, lbCnt, maxSess := 0, 0, 0, 0
+	if in.SamplingIntervalMin != nil {
+		intMin = *in.SamplingIntervalMin
+	}
+	if in.DebounceSec != nil {
+		debSec = *in.DebounceSec
+	}
+	if in.LookbackCount != nil {
+		lbCnt = *in.LookbackCount
+	}
+	if in.MaxConcurrentSessions != nil {
+		maxSess = *in.MaxConcurrentSessions
+	}
+	q := `INSERT INTO chat_policies(id,account_id,chat_id,chat_type,title,accepted,full_access,selective,rules,selective_conditions,
+		sampling_mode,sampling_interval_min,debounce_sec,lookback_count,max_concurrent_sessions,created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(account_id,chat_id) DO UPDATE SET
 		chat_type=excluded.chat_type,title=excluded.title,accepted=excluded.accepted,
 		full_access=excluded.full_access,selective=excluded.selective,rules=excluded.rules`
 	if in.SelectiveConditions != nil {
 		q += `,selective_conditions=excluded.selective_conditions`
 	}
+	if in.SamplingMode != nil {
+		q += `,sampling_mode=excluded.sampling_mode`
+	}
+	if in.SamplingIntervalMin != nil {
+		q += `,sampling_interval_min=excluded.sampling_interval_min`
+	}
+	if in.DebounceSec != nil {
+		q += `,debounce_sec=excluded.debounce_sec`
+	}
+	if in.LookbackCount != nil {
+		q += `,lookback_count=excluded.lookback_count`
+	}
+	if in.MaxConcurrentSessions != nil {
+		q += `,max_concurrent_sessions=excluded.max_concurrent_sessions`
+	}
 	_, err := s.Store.DB().Exec(q,
 		id, in.AccountID, in.ChatID, in.ChatType, in.Title, boolInt(in.Accepted, 1),
-		boolInt(in.FullAccess, 0), boolInt(in.Selective, 1), in.Rules, conds, store.Now())
+		boolInt(in.FullAccess, 0), boolInt(in.Selective, 1), in.Rules, conds,
+		sm, intMin, debSec, lbCnt, maxSess, store.Now())
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -636,16 +705,38 @@ func (s *Server) updatePolicy(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
-	var err error
-	if in.SelectiveConditions != nil {
-		_, err = s.Store.DB().Exec(`UPDATE chat_policies SET chat_type=?,title=?,accepted=?,full_access=?,selective=?,rules=?,selective_conditions=? WHERE id=?`,
-			in.ChatType, in.Title, boolInt(in.Accepted, 1), boolInt(in.FullAccess, 0),
-			boolInt(in.Selective, 1), in.Rules, *in.SelectiveConditions, r.PathValue("id"))
-	} else {
-		_, err = s.Store.DB().Exec(`UPDATE chat_policies SET chat_type=?,title=?,accepted=?,full_access=?,selective=?,rules=? WHERE id=?`,
-			in.ChatType, in.Title, boolInt(in.Accepted, 1), boolInt(in.FullAccess, 0),
-			boolInt(in.Selective, 1), in.Rules, r.PathValue("id"))
+	if msg := validatePolicySampling(&in); msg != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": msg})
+		return
 	}
+	sets := []string{"chat_type=?", "title=?", "accepted=?", "full_access=?", "selective=?", "rules=?"}
+	args := []any{in.ChatType, in.Title, boolInt(in.Accepted, 1), boolInt(in.FullAccess, 0), boolInt(in.Selective, 1), in.Rules}
+	if in.SelectiveConditions != nil {
+		sets = append(sets, "selective_conditions=?")
+		args = append(args, *in.SelectiveConditions)
+	}
+	if in.SamplingMode != nil {
+		sets = append(sets, "sampling_mode=?")
+		args = append(args, *in.SamplingMode)
+	}
+	if in.SamplingIntervalMin != nil {
+		sets = append(sets, "sampling_interval_min=?")
+		args = append(args, *in.SamplingIntervalMin)
+	}
+	if in.DebounceSec != nil {
+		sets = append(sets, "debounce_sec=?")
+		args = append(args, *in.DebounceSec)
+	}
+	if in.LookbackCount != nil {
+		sets = append(sets, "lookback_count=?")
+		args = append(args, *in.LookbackCount)
+	}
+	if in.MaxConcurrentSessions != nil {
+		sets = append(sets, "max_concurrent_sessions=?")
+		args = append(args, *in.MaxConcurrentSessions)
+	}
+	args = append(args, r.PathValue("id"))
+	_, err := s.Store.DB().Exec("UPDATE chat_policies SET "+strings.Join(sets, ",")+" WHERE id=?", args...)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -1065,6 +1156,13 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 		"decision_reply_threshold":   s.Store.GetSetting("decision_reply_threshold"),
 		"decision_memory_threshold":  s.Store.GetSetting("decision_memory_threshold"),
 		"decision_memory_candidates": s.Store.GetSetting("decision_memory_candidates"),
+
+		"chat_default_sampling_mode":           s.Store.GetSetting("chat_default_sampling_mode"),
+		"chat_default_sampling_interval_min":   s.Store.GetSetting("chat_default_sampling_interval_min"),
+		"chat_default_debounce_sec":            s.Store.GetSetting("chat_default_debounce_sec"),
+		"chat_default_lookback_count":          s.Store.GetSetting("chat_default_lookback_count"),
+		"chat_default_max_concurrent_sessions": s.Store.GetSetting("chat_default_max_concurrent_sessions"),
+		"chat_default_reply_strategy":          s.Store.GetSetting("chat_default_reply_strategy"),
 	})
 }
 
@@ -1186,6 +1284,40 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		_ = s.Store.SetSetting("decision_memory_candidates", v)
+	}
+	if v, ok := in["chat_default_sampling_mode"]; ok {
+		v = strings.ToLower(strings.TrimSpace(v))
+		switch v {
+		case "", "realtime", "interval", "mention_only":
+			_ = s.Store.SetSetting("chat_default_sampling_mode", v)
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "chat_default_sampling_mode must be '', realtime, interval, or mention_only"})
+			return
+		}
+	}
+	for _, spec := range []struct {
+		key      string
+		min, max int
+	}{
+		{"chat_default_sampling_interval_min", 1, 1440},
+		{"chat_default_debounce_sec", 1, 60},
+		{"chat_default_lookback_count", 1, 200},
+		{"chat_default_max_concurrent_sessions", 1, 10},
+	} {
+		if v, ok := in[spec.key]; ok {
+			v = strings.TrimSpace(v)
+			if v != "" {
+				n, err := strconv.Atoi(v)
+				if err != nil || n < spec.min || n > spec.max {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("%s must be between %d and %d", spec.key, spec.min, spec.max)})
+					return
+				}
+			}
+			_ = s.Store.SetSetting(spec.key, v)
+		}
+	}
+	if v, ok := in["chat_default_reply_strategy"]; ok {
+		_ = s.Store.SetSetting("chat_default_reply_strategy", strings.TrimSpace(v))
 	}
 	for _, pair := range [][2]string{
 		{"gemini_api_key", "gemini_api_key_enc"},

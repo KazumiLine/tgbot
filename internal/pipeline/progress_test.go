@@ -155,17 +155,17 @@ func TestProgressEditLifecycleAndHistory(t *testing.T) {
 				t.Fatalf("unexpected progress edit: %+v", spy.edits)
 			}
 
-			// 3. Final reply edits the SAME progress message into the final result.
+			// 3. Final reply marks the progress message complete and sends the final result as a NEW message.
 			finalText := "剛才是 watchdog 觸發重啟，現在恢復了。"
 			sentID := pf.deliverFinal(context.Background(), finalText, false)
-			if sentID != progressMsgID {
-				t.Fatalf("deliverFinal returned msgID=%d, want %d", sentID, progressMsgID)
+			if sentID == progressMsgID || sentID == 0 {
+				t.Fatalf("deliverFinal should send a NEW message (not %d), got %d", progressMsgID, sentID)
 			}
-			if len(spy.sends) != 1 {
-				t.Fatalf("final reply must edit progress message, not send a second message; sends=%+v", spy.sends)
+			if len(spy.sends) != 2 || spy.sends[1].text != finalText {
+				t.Fatalf("expected 2 sends (progress + new final message), got %+v", spy.sends)
 			}
-			if len(spy.edits) != 2 || spy.edits[1].msgID != progressMsgID || spy.edits[1].text != finalText {
-				t.Fatalf("unexpected final edit: %+v", spy.edits)
+			if len(spy.edits) != 2 || spy.edits[1].msgID != progressMsgID || !strings.Contains(spy.edits[1].text, "完成") {
+				t.Fatalf("unexpected progress completion edit: %+v", spy.edits)
 			}
 
 			// 4. Intermediate progress lines were NOT recorded in memory.
@@ -264,12 +264,15 @@ func TestPipelineEndToEndProgressEditAndPlanExecWiring(t *testing.T) {
 	if capturedPlan.UserQuery != msg.Text {
 		t.Fatalf("PlanExec.UserQuery = %q, want %q", capturedPlan.UserQuery, msg.Text)
 	}
-	// Exactly 1 SendText (progress) + 1 EditText (replaced with final reply).
-	if len(spy.sends) != 1 || len(spy.edits) != 1 {
-		t.Fatalf("expected 1 send + 1 edit, got sends=%+v edits=%+v", spy.sends, spy.edits)
+	// 1 SendText (progress) + 1 EditText (marked complete) + 1 SendText (NEW final reply).
+	if len(spy.sends) != 2 || len(spy.edits) != 1 {
+		t.Fatalf("expected 2 sends + 1 edit, got sends=%+v edits=%+v", spy.sends, spy.edits)
 	}
-	if spy.edits[0].msgID != spy.sends[0].msgID || spy.edits[0].text != "已查完，是設定問題。" {
-		t.Fatalf("final edit mismatch: %+v", spy.edits[0])
+	if spy.edits[0].msgID != spy.sends[0].msgID || !strings.Contains(spy.edits[0].text, "完成") {
+		t.Fatalf("progress completion edit mismatch: %+v", spy.edits[0])
+	}
+	if spy.sends[1].text != "已查完，是設定問題。" {
+		t.Fatalf("final new message mismatch: %+v", spy.sends[1])
 	}
 	// Memory has only the final reply as assistant message.
 	entries, _ := env.svc.Memory.After("a1", 1001, 0)

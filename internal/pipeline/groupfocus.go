@@ -119,7 +119,7 @@ func (s *Service) enqueuePendingLocked(key string, q *chatQueue, pol chatPolicy,
 	} else if q.fast && q.timer != nil && !q.running {
 		return // keep the fast-track timer
 	}
-	delay := s.debounceDelay()
+	delay := s.policyDebounceDelay(pol)
 	if q.fast {
 		delay = s.fastTrackDelay()
 	}

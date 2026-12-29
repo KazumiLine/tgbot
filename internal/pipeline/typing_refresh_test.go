@@ -221,7 +221,7 @@ func TestTypingContinuesUntilProgressEditedIntoFinal(t *testing.T) {
 		switch {
 		case e == "send:我幫你看一下 log":
 			progIdx = i
-		case e == "edit:查完了，服務正常。":
+		case e == "send:查完了，服務正常。":
 			finalIdx = i
 		case e == "typing" && progIdx >= 0 && finalIdx < 0:
 			typingAfterProgress++
