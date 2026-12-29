@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { api, asArray, errMsg } from '../api';
 import type { ApprovalGrant, AuditEntry, LogEntry, Memory, ModelProfile, Routine, Settings, UsageRow } from '../types';
 import type { ScopedProps } from './AccountScoped';
+import { ChatDefaultSettings } from './ChatSampling';
 import {
   Badge,
   Empty,
@@ -1128,6 +1129,8 @@ export function SettingsPage() {
           </button>
         </div>
       ) : null}
+
+      {data && <ChatDefaultSettings data={data} />}
 
       <div className="card">
         <h3>變更後台密碼</h3>

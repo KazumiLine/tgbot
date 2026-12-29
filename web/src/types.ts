@@ -81,6 +81,12 @@ export interface ChatPolicy {
   selective: boolean;
   rules: string;
   selective_conditions?: string;
+  sampling_mode?: string;
+  sampling_interval_min?: number;
+  debounce_sec?: number;
+  lookback_count?: number;
+  max_concurrent_sessions?: number;
+  last_processed_msg_id?: number;
 }
 
 export interface ToolPermission {
@@ -255,6 +261,12 @@ export interface Settings {
   decision_reply_threshold?: string;
   decision_memory_threshold?: string;
   decision_memory_candidates?: string;
+  chat_default_sampling_mode?: string;
+  chat_default_sampling_interval_min?: string;
+  chat_default_debounce_sec?: string;
+  chat_default_lookback_count?: string;
+  chat_default_max_concurrent_sessions?: string;
+  chat_default_reply_strategy?: string;
 }
 
 export interface Dashboard {
