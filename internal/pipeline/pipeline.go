@@ -571,6 +571,10 @@ func (s *Service) processSession(msgs []core.IncomingMessage, pol chatPolicy, se
 	s.advanceWatermark(last.AccountID, last.ChatID, maxID)
 
 	directlyAddressed := s.isDirectlyAddressed(acct.ID, last.ChatID, msgs)
+	// A reply after a browser handoff continues the original task: always handle it.
+	if !directlyAddressed && tools.HasBrowserHandoffPending(s.Store, acct.ID, last.ChatID, browserHandoffContinuationTTL) {
+		directlyAddressed = true
+	}
 	var sel *ContextSelectionResult
 	var candidates []memory.Entry
 
@@ -624,11 +628,13 @@ func (s *Service) processSession(msgs []core.IncomingMessage, pol chatPolicy, se
 
 	sessionMode := ""
 	taskSummary := ""
+	ackText := ""
 	contextHint := ""
 	if sel != nil {
 		if !sel.Fallback {
 			sessionMode = sel.Mode
 			taskSummary = sel.TaskSummary
+			ackText = sel.AckText
 			contextHint = s.formatSelectedContextHint(acct, sel, candidates)
 		} else {
 			sessionMode = SessionModeReact
@@ -656,6 +662,7 @@ func (s *Service) processSession(msgs []core.IncomingMessage, pol chatPolicy, se
 		sessionID:           sessionID,
 		sessionMode:         sessionMode,
 		taskSummary:         taskSummary,
+		ackText:             ackText,
 		selectedContextHint: contextHint,
 	})
 	s.markTurn(last.AccountID, last.ChatID, batchIDs, "silent")
@@ -822,6 +829,7 @@ type runOptions struct {
 	sessionID           string
 	sessionMode         string // "react" | "plan_execute" | ""
 	taskSummary         string
+	ackText             string
 	selectedContextHint string
 }
 
@@ -901,6 +909,7 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		if chatTitle == "" {
 			chatTitle = strings.TrimSpace(msg.SenderName)
 		}
+		trigger = s.resumedTriggerSource(acct.ID, msg.ChatID, msg.MsgID, trigger)
 		ctx, _ = s.Jobs.StartJob(ctx, store.AgentJob{
 			ID:            runID,
 			AccountID:     acct.ID,
@@ -943,6 +952,9 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 			}
 			if opts.selectedContextHint != "" {
 				history = append(history, agent.UserMessage(opts.selectedContextHint))
+			}
+			if hint := s.browserHandoffContinuationHint(acct.ID, msg, initiator, opts); hint != "" {
+				history = append(history, agent.UserMessage(hint))
 			}
 		}
 		return history
@@ -1081,7 +1093,7 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		case SessionModeReact:
 			progress.startReaction(ctx)
 		case SessionModePlanExecute:
-			progress.startProgressMessage(ctx, opts.taskSummary)
+			progress.startProgressMessage(ctx, opts.ackText, opts.taskSummary)
 		}
 	}
 	hooks := &agent.RunHooks{
@@ -1222,6 +1234,30 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 			res = res2
 			if t := strings.TrimSpace(res2.Text); t != "" {
 				text = t
+			}
+		}
+	}
+
+	// Safety net: a browser run that stopped on a captcha / human-only step
+	// without calling browser_handoff gets the remote browser button sent
+	// into this chat automatically, so the user can take over directly.
+	if !isUnattended(initiator) && !opts.suppressSend && msg.MsgID > 0 && deps != nil {
+		used, captcha, retryStopped, called := deps.BrowserHandoffState(runID)
+		if used && !called && (captcha != "" || retryStopped) {
+			reason := "captcha"
+			if captcha == "" {
+				reason = "verification"
+			}
+			hctx, hcancel := context.WithTimeout(context.Background(), 20*time.Second)
+			out, herr := tools.SendBrowserHandoff(hctx, deps, tc, reason, "")
+			hcancel()
+			if herr != nil || strings.Contains(out, "unavailable") || strings.Contains(out, "尚未能") {
+				s.Store.LogChat("warn", acct.ID, msg.ChatID, fmt.Sprintf("auto browser_handoff not delivered: err=%v out=%s", herr, truncateRunes(out, 200)))
+			} else {
+				s.Store.LogChat("info", acct.ID, msg.ChatID, "auto browser_handoff sent after human-only browser step (captcha="+captcha+")")
+				if !strings.Contains(text, "按鈕") {
+					text = strings.TrimSpace(text) + "\n\n這邊有一步我自己過不了，你點上面那個開啟機器人瀏覽器的按鈕接手一下，弄好跟我說，我再接著處理。"
+				}
 			}
 		}
 	}

@@ -27,7 +27,10 @@ type ContextSelectionResult struct {
 	AttachmentsToInspect []int  `json:"attachments_to_inspect"`
 	Mode                 string `json:"mode"`
 	TaskSummary          string `json:"task_summary"`
-	Reason               string `json:"reason,omitempty"`
+	// AckText is a short casual first-person opener (in the chat's language
+	// and tone) used as the start message of longer sessions.
+	AckText  string `json:"ack_text,omitempty"`
+	Reason   string `json:"reason,omitempty"`
 	Fallback             bool   `json:"-"`
 }
 
@@ -177,6 +180,7 @@ func parseContextSelectionJSON(raw string, validIDs, attachmentIDs map[int]bool)
 		AttachmentsToInspect []int  `json:"attachments_to_inspect"`
 		Mode                 string `json:"mode"`
 		TaskSummary          string `json:"task_summary"`
+		AckText              string `json:"ack_text"`
 		Reason               string `json:"reason"`
 	}
 	if err := json.Unmarshal([]byte(obj), &probe); err != nil {
@@ -222,6 +226,7 @@ func parseContextSelectionJSON(raw string, validIDs, attachmentIDs map[int]bool)
 		AttachmentsToInspect: attIDs,
 		Mode:                 mode,
 		TaskSummary:          strings.TrimSpace(probe.TaskSummary),
+		AckText:              sanitizeAckText(probe.AckText),
 		Reason:               strings.TrimSpace(probe.Reason),
 	}, true
 }
@@ -288,7 +293,7 @@ func (s *Service) selectContextAndDecide(ctx context.Context, acct *Account, pol
 	var sys strings.Builder
 	sys.WriteString("You are the chat trigger & context-selection decision model for a Telegram AI assistant.\n")
 	sys.WriteString("Given the chat's reply strategy, recent message history (including reply chains and attachment metadata only), long-term memory, and the newly arrived message batch, return ONE strict JSON object with no extra text:\n")
-	sys.WriteString(`{"should_handle":true,"selected_message_ids":[1,2],"attachments_to_inspect":[],"mode":"react","task_summary":"簡短任務摘要","reason":"簡短原因"}` + "\n\n")
+	sys.WriteString(`{"should_handle":true,"selected_message_ids":[1,2],"attachments_to_inspect":[],"mode":"react","task_summary":"簡短任務摘要","ack_text":"好，我看一下","reason":"簡短原因"}` + "\n\n")
 	sys.WriteString("Rules:\n")
 	sys.WriteString("- should_handle: true only if this batch is relevant to the assistant and requires handling; false for unrelated human chatter.\n")
 	if directlyAddressed {
@@ -309,6 +314,7 @@ func (s *Service) selectContextAndDecide(ctx context.Context, acct *Account, pol
 	sys.WriteString("- attachments_to_inspect: list msg_ids of attachments (files/images) that the session may need to download and read (do NOT assume their contents).\n")
 	sys.WriteString("- mode: choose \"react\" for quick/simple questions or single-step lookups; choose \"plan_execute\" for multi-step investigations, debugging, cross-checking multiple sources, or tasks expected to take a while.\n")
 	sys.WriteString("- task_summary: short Traditional Chinese (Taiwan) summary (<= 30 chars) of what needs to be done.\n")
+	sys.WriteString("- ack_text: a short casual first-person sentence (<= 25 chars) the assistant would type to acknowledge the request before starting a longer task, in the same language and tone the chat uses (usually Traditional Chinese, Taiwan), like a real person typing in Telegram. Examples: 「好，我重開一下 SurferCloud 的登入頁」「好，我看一下」「等我一下，我來弄」. No emoji, no status symbols, no prefixes like 「開始處理：」, no markdown.\n")
 
 	var user strings.Builder
 	user.WriteString("[聊天室資訊]\n")

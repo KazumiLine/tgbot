@@ -165,7 +165,7 @@ func TestBrowserHandoffPushesWebAppButton(t *testing.T) {
 	if b.Label != "🌐 開啟機器人瀏覽器" || b.WebAppURL != "https://agent.kzm.pw/miniapp/browser" || b.URL != "" {
 		t.Fatalf("button = %+v", b)
 	}
-	if !strings.Contains(fi.lastText, "captcha") || !strings.Contains(fi.lastText, "Cloudflare 真人驗證") {
+	if !strings.Contains(fi.lastText, "Cloudflare 真人驗證") || strings.Contains(fi.lastText, "原因：") {
 		t.Fatalf("prompt = %q", fi.lastText)
 	}
 	for _, want := range []string{"@cogc_choice_helper_bot", "🌐 開啟機器人瀏覽器", "等管理員回覆完成"} {
@@ -271,7 +271,7 @@ func TestBrowserHandoffPrefersSameChatInline(t *testing.T) {
 		if b.Label != "🌐 開啟機器人瀏覽器" || b.URL != "https://t.me/cogc_choice_helper_bot/browser" || b.WebAppURL != "" {
 			t.Fatalf("button = %+v", b)
 		}
-		if !strings.Contains(fi.prepText, "captcha") || !strings.Contains(fi.prepText, "https://t.me/cogc_choice_helper_bot/browser") {
+		if !strings.Contains(fi.prepText, "請完成驗證") || !strings.Contains(fi.prepText, "https://t.me/cogc_choice_helper_bot/browser") {
 			t.Fatalf("inline text = %q", fi.prepText)
 		}
 		if fi.calls != 0 {

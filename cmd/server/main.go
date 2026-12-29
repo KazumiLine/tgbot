@@ -406,6 +406,7 @@ func run() error {
 
 	// Start enabled accounts with stored sessions.
 	go startAccounts(api, st)
+	pipe.StartInterruptedJobResume()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /hooks/{accountID}/{routineID}", webhookHandler(st, sched))

@@ -426,7 +426,7 @@ func TestProgressReactionForReactVsEditAndNewMessageForPlanExecute(t *testing.T)
 		now: func() time.Time { return now },
 	}
 	defer pf.close()
-	pf.startProgressMessage(context.Background(), "調查服務異常")
+	pf.startProgressMessage(context.Background(), "", "調查服務異常")
 	if len(spy2.sends) != 1 || !strings.Contains(spy2.sends[0].text, "調查服務異常") {
 		t.Fatalf("expected start progress message, got %+v", spy2.sends)
 	}

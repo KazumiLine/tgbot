@@ -164,7 +164,7 @@ func TestProgressEditLifecycleAndHistory(t *testing.T) {
 			if len(spy.sends) != 2 || spy.sends[1].text != finalText {
 				t.Fatalf("expected 2 sends (progress + new final message), got %+v", spy.sends)
 			}
-			if len(spy.edits) != 2 || spy.edits[1].msgID != progressMsgID || !strings.Contains(spy.edits[1].text, "完成") {
+			if len(spy.edits) != 2 || spy.edits[1].msgID != progressMsgID || spy.edits[1].text != progressDoneText {
 				t.Fatalf("unexpected progress completion edit: %+v", spy.edits)
 			}
 
@@ -268,7 +268,7 @@ func TestPipelineEndToEndProgressEditAndPlanExecWiring(t *testing.T) {
 	if len(spy.sends) != 2 || len(spy.edits) != 1 {
 		t.Fatalf("expected 2 sends + 1 edit, got sends=%+v edits=%+v", spy.sends, spy.edits)
 	}
-	if spy.edits[0].msgID != spy.sends[0].msgID || !strings.Contains(spy.edits[0].text, "完成") {
+	if spy.edits[0].msgID != spy.sends[0].msgID || spy.edits[0].text != progressDoneText {
 		t.Fatalf("progress completion edit mismatch: %+v", spy.edits[0])
 	}
 	if spy.sends[1].text != "已查完，是設定問題。" {

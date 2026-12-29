@@ -132,6 +132,7 @@ func runBrowserHandoff(ctx context.Context, d *Deps, tc core.ToolContext, args j
 				inlineErr = serr.Error()
 			} else {
 				logf("info", "sent same-chat inline Mini App button via %s into chat %d (reason=%s)", botLabel, tc.ChatID, in.Reason)
+				recordBrowserHandoffPending(d, tc, in.Reason, in.Message)
 				var sb strings.Builder
 				fmt.Fprintf(&sb, "browser_handoff：已在這個聊天室透過 %s（Inline Mode）送出「%s」按鈕，點了會直接開啟遠端瀏覽器 Mini App（%s），不需要先私聊 %s 或輸入 /start。", botLabel, browserHandoffButtonLabel, directLink, botLabel)
 				sb.WriteString(pageInfo)
@@ -178,6 +179,7 @@ func runBrowserHandoff(ctx context.Context, d *Deps, tc core.ToolContext, args j
 		return fallback(err.Error())
 	}
 	logf("info", "pushed Mini App button to operator %d via %s (reason=%s)", operatorID, botLabel, in.Reason)
+	recordBrowserHandoffPending(d, tc, in.Reason, in.Message)
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "browser_handoff：已透過 %s 把「%s」Mini App 按鈕推播到管理員與 %s 的私聊。", botLabel, browserHandoffButtonLabel, botLabel)
@@ -191,18 +193,32 @@ func runBrowserHandoff(ctx context.Context, d *Deps, tc core.ToolContext, args j
 	return sb.String(), nil
 }
 
+// browserHandoffPrompt is the text shown above the handoff button: one or two
+// casual sentences, like a person asking for help, without status symbols.
 func browserHandoffPrompt(reason, message, pageURL, pageTitle string) string {
 	var sb strings.Builder
-	sb.WriteString("🌐 需要你接手操作機器人的瀏覽器")
-	sb.WriteString("\n原因：" + reason)
 	if message != "" {
-		sb.WriteString("\n" + message)
+		sb.WriteString(message)
+	} else {
+		sb.WriteString(browserHandoffCasualAsk(reason))
 	}
-	if pageURL != "" || pageTitle != "" {
-		sb.WriteString("\n目前頁面：" + strings.TrimSpace(pageTitle+" "+pageURL))
-	}
-	sb.WriteString("\n點下方按鈕開啟遠端瀏覽器（與機器人共用同一個登入狀態與 Cookie），完成後回到對話回覆即可繼續。")
+	sb.WriteString("\n點下面的按鈕就能直接接手我這邊的瀏覽器，弄好回來跟我說一聲，我再接著處理。")
 	return sb.String()
+}
+
+func browserHandoffCasualAsk(reason string) string {
+	r := strings.ToLower(strings.TrimSpace(reason))
+	switch {
+	case strings.Contains(r, "captcha") || strings.Contains(r, "驗證碼") || strings.Contains(r, "verification") || strings.Contains(r, "verify"):
+		return "這邊卡在驗證，我自己過不了，可以麻煩你幫我處理一下嗎？"
+	case strings.Contains(r, "2fa") || strings.Contains(r, "otp") || strings.Contains(r, "sms"):
+		return "這邊要輸入驗證碼，可以麻煩你幫我填一下嗎？"
+	case strings.Contains(r, "login") || strings.Contains(r, "password") || strings.Contains(r, "登入"):
+		return "這邊卡在登入，可以麻煩你幫我登入一下嗎？"
+	case strings.Contains(r, "user_requested"):
+		return "瀏覽器交給你操作。"
+	}
+	return "這邊有一步我自己弄不了，可以麻煩你接手一下嗎？"
 }
 
 func browserHandoffPageInfo(pageURL, pageTitle string) string {
@@ -210,6 +226,13 @@ func browserHandoffPageInfo(pageURL, pageTitle string) string {
 		return "\n目前瀏覽器：尚未開啟任何頁面（管理員開啟後可自行輸入網址）。"
 	}
 	return "\n目前瀏覽器頁面：" + strings.TrimSpace(pageTitle+" "+pageURL)
+}
+
+// SendBrowserHandoff lets the pipeline send the handoff button itself when a
+// run stopped on a human-only browser step without calling browser_handoff.
+func SendBrowserHandoff(ctx context.Context, d *Deps, tc core.ToolContext, reason, message string) (string, error) {
+	b, _ := json.Marshal(map[string]string{"reason": reason, "message": message})
+	return runBrowserHandoff(ctx, d, tc, b)
 }
 
 // browserHandoffDirectLink returns a t.me Mini App direct link only when the

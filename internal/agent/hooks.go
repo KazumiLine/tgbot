@@ -277,17 +277,34 @@ func (mw *loopMiddleware) BeforeModelRewriteState(
 		wrapReason = "step_limit"
 	}
 	if wrapReason != "" {
-		state.ToolInfos = nil
+		if wrapReason == "browser_retry_limit" {
+			// Keep browser_handoff available so the model can hand the
+			// browser to the human instead of only reporting that it stopped.
+			var keep []*schema.ToolInfo
+			for _, ti := range state.ToolInfos {
+				if ti != nil && ti.Name == "browser_handoff" {
+					keep = append(keep, ti)
+				}
+			}
+			state.ToolInfos = keep
+		} else {
+			state.ToolInfos = nil
+		}
 		reminder := fmt.Sprintf("<system-reminder>Stop calling tools (reason: %s). "+
 			"Do NOT request any more tool calls. Summarize what you have already found and answer the user directly. "+
 			"If a venue, table, operator, or entity name could not be matched in the database or logs, "+
 			"clearly state what you checked and ask the user to clarify which venue/table/target they mean.</system-reminder>", wrapReason)
-		if wrapReason == "browser_retry_limit" || wrapReason == "same_tool_failures" {
+		if wrapReason == "browser_retry_limit" {
+			reminder = "<system-reminder>Stop retrying browser actions (reason: browser_retry_limit). " +
+				"The same browser step / CAPTCHA made no progress after repeated attempts. " +
+				"If browser_handoff is available and you have not called it yet in this run, call browser_handoff NOW " +
+				"(reason: captcha or verification) so the user gets the remote browser button in this chat and can take over; " +
+				"then reply with one casual sentence saying what is blocked and asking them to tap the button and tell you when done. " +
+				"Do not tell the user to open the website themselves. Only if browser_handoff is unavailable, reply with what you tried and what blocked you.</system-reminder>"
+		} else if wrapReason == "same_tool_failures" {
 			reminder = fmt.Sprintf("<system-reminder>Stop calling tools (reason: %s). "+
-				"Do NOT request any more tool calls. The same browser step / CAPTCHA or the same tool kept failing or "+
-				"made no progress after repeated attempts. Reply to the user now: say clearly what you tried, "+
-				"what blocked you (e.g. the CAPTCHA or error), what you already found, and the next options "+
-				"(for example asking the user to complete the verification or choosing another approach).</system-reminder>", wrapReason)
+				"Do NOT request any more tool calls. The same tool kept failing after repeated attempts. Reply to the user now: say clearly what you tried, "+
+				"what blocked you, what you already found, and the next options.</system-reminder>", wrapReason)
 		}
 		state.Messages = append(state.Messages, schema.UserMessage(reminder))
 		mw.mu.Lock()

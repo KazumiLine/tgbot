@@ -164,6 +164,12 @@ type runState struct {
 	bRounds        int    // screenshot rounds preceded by >= 2 interactions
 	failTool       string // tool of the current consecutive failure streak
 	failStreak     int
+
+	// Human-only browser step tracking (browser_captcha_hint.go).
+	captchaSeen          string
+	captchaHinted        bool
+	browserHandoffCalled bool
+	browserUsed          bool
 }
 
 func (d *Deps) runStateFor(runID string) *runState {
@@ -598,6 +604,9 @@ func executeMultiInner(ctx context.Context, d *Deps, tc core.ToolContext, spec S
 	if bw := d.recordBrowserRetryGuard(rs, spec.Name, args, summary, err); bw != "" && res != nil {
 		res.Parts = append(res.Parts, schema.ToolOutputPart{Type: schema.ToolPartTypeText, Text: strings.TrimPrefix(bw, "\n")})
 	}
+	if hint := d.browserHandoffHintFor(rs, tc, spec.Name, string(args), summary); hint != "" && res != nil {
+		res.Parts = append(res.Parts, schema.ToolOutputPart{Type: schema.ToolPartTypeText, Text: strings.TrimPrefix(hint, "\n")})
+	}
 	return res, err
 }
 
@@ -712,6 +721,9 @@ func executeInner(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, 
 		d.probeBrowserURLAfter(tc.RunID, spec.Name)
 		if bw := d.recordBrowserRetryGuard(rs, spec.Name, args, out, err); bw != "" {
 			warn += bw
+		}
+		if hint := d.browserHandoffHintFor(rs, tc, spec.Name, string(args), out); hint != "" {
+			warn += hint
 		}
 	}
 	// Observation masking: long results are stored in tool_results

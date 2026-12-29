@@ -2,11 +2,12 @@ package pipeline
 
 import (
 	"context"
-	"fmt"
+	"math/rand"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"tgagent/internal/core"
 )
@@ -19,6 +20,10 @@ import (
 //     one edit per ~2.5s with trailing coalescing), and on completion send
 //     the final result as a NEW message so Telegram triggers a notification.
 const (
+	progressDoneText    = "弄好了，結果在下面"
+	progressFailedText  = "這個我卡住了，剛剛沒弄成功"
+	progressTimeoutText = "這個我弄太久了，先停下來"
+
 	progressMaxUpdates = 12
 	progressMinGap     = 2500 * time.Millisecond
 	progressMaxRunes   = 400
@@ -80,15 +85,115 @@ func (p *progressForwarder) startReaction(ctx context.Context) {
 	}
 }
 
+// casualAckFallbacks are short, casual first-person openers used when the
+// decision model did not provide a usable ack_text.
+var casualAckFallbacks = []string{
+	"好，我看一下",
+	"等我一下，我來弄",
+	"好，我來處理",
+	"收到，我先弄一下",
+	"OK，我來看看",
+}
+
+func fallbackAckText() string {
+	return casualAckFallbacks[rand.Intn(len(casualAckFallbacks))]
+}
+
+// isDecorativeSymbol reports emoji, pictographs, dingbats and similar
+// symbols that a person would not type in a casual chat status line.
+func isDecorativeSymbol(r rune) bool {
+	switch {
+	case r >= 0x1F000 && r <= 0x1FAFF:
+		return true
+	case r >= 0x2600 && r <= 0x27BF:
+		return true
+	case r >= 0x2B00 && r <= 0x2BFF:
+		return true
+	case r >= 0x2300 && r <= 0x23FF:
+		return true
+	case r == 0xFE0F || r == 0x200D || r == 0x20E3:
+		return true
+	case r >= 0x2190 && r <= 0x21FF:
+		return true
+	}
+	return false
+}
+
+// stripDecorativeSymbols removes emoji / status symbols and markdown
+// decoration (leading bullets, bold markers, headings) from a short
+// bot-sent status line.
+func stripDecorativeSymbols(t string) string {
+	var sb strings.Builder
+	for _, r := range t {
+		if isDecorativeSymbol(r) {
+			continue
+		}
+		sb.WriteRune(r)
+	}
+	out := sb.String()
+	out = strings.ReplaceAll(out, "**", "")
+	out = strings.ReplaceAll(out, "__", "")
+	lines := strings.Split(out, "\n")
+	for i, l := range lines {
+		l = strings.TrimSpace(l)
+		for _, pfx := range []string{"- ", "* ", "• ", "# ", "## ", "### "} {
+			if strings.HasPrefix(l, pfx) {
+				l = strings.TrimSpace(strings.TrimPrefix(l, pfx))
+			}
+		}
+		lines[i] = l
+	}
+	var keep []string
+	for _, l := range lines {
+		if l != "" {
+			keep = append(keep, l)
+		}
+	}
+	return strings.TrimSpace(strings.Join(keep, "，"))
+}
+
+// sanitizeAckText validates the decision model's ack_text: strips emoji and
+// symbols, keeps it short and single-line. Returns "" when unusable.
+func sanitizeAckText(t string) string {
+	t = stripDecorativeSymbols(t)
+	t = strings.Join(strings.Fields(t), " ")
+	t = strings.Trim(t, "\"'「」")
+	if t == "" {
+		return ""
+	}
+	n := len([]rune(t))
+	if n < 2 || n > 40 {
+		return ""
+	}
+	letters := 0
+	for _, r := range t {
+		if unicode.IsLetter(r) {
+			letters++
+		}
+	}
+	if letters < 2 {
+		return ""
+	}
+	return t
+}
+
 // startProgressMessage sends the opening progress message for a Plan-Execute
-// or long-running session.
-func (p *progressForwarder) startProgressMessage(ctx context.Context, taskSummary string) {
+// or long-running session: one natural colloquial sentence, no symbols.
+func (p *progressForwarder) startProgressMessage(ctx context.Context, ackText, taskSummary string) {
 	if p == nil {
 		return
 	}
-	text := "⏳ 開始處理中…"
-	if sum := strings.TrimSpace(taskSummary); sum != "" {
-		text = "⏳ 開始處理：" + truncateRunes(sum, 60)
+	text := sanitizeAckText(ackText)
+	if text == "" {
+		if sum := sanitizeAckText(taskSummary); sum != "" {
+			text = "好，我來處理" + sum
+			if len([]rune(text)) > 40 {
+				text = ""
+			}
+		}
+	}
+	if text == "" {
+		text = fallbackAckText()
 	}
 	p.sendOrEdit(ctx, text, true)
 }
@@ -182,22 +287,45 @@ func (p *progressForwarder) formatPlanCard(header string) string {
 	return p.formatPlanCardLocked(header)
 }
 
+// formatPlanCardLocked renders plan progress as one plain sentence a person
+// would type, e.g. 「剛弄好查日誌，接著處理查資料庫」. No checklist, symbols or counters.
 func (p *progressForwarder) formatPlanCardLocked(header string) string {
 	if len(p.planSteps) == 0 {
 		return ""
 	}
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "⏳ %s（%d/%d）", header, p.completedStep, len(p.planSteps))
-	for i, st := range p.planSteps {
-		mark := "⬜"
-		if i < p.completedStep {
-			mark = "✅"
-		} else if i == p.completedStep {
-			mark = "🔄"
+	step := func(i int) string {
+		if i < 0 || i >= len(p.planSteps) {
+			return ""
 		}
-		fmt.Fprintf(&sb, "\n%s %d. %s", mark, i+1, truncateRunes(st, 42))
+		return truncateRunes(stripDecorativeSymbols(p.planSteps[i]), 30)
 	}
-	return sb.String()
+	done := p.completedStep
+	if header == "調整步驟中" {
+		next := step(done)
+		if next == "" {
+			return "我調整一下做法，接著弄"
+		}
+		return "我調整一下做法，接著處理" + next
+	}
+	if done <= 0 {
+		first := step(0)
+		if first == "" {
+			return ""
+		}
+		return "我先從" + first + "開始"
+	}
+	prev := step(done - 1)
+	if done >= len(p.planSteps) {
+		if prev == "" {
+			return "都弄好了，我整理一下結果"
+		}
+		return "剛弄好" + prev + "，我整理一下結果"
+	}
+	next := step(done)
+	if prev == "" {
+		return "接著處理" + next
+	}
+	return "剛弄好" + prev + "，接著處理" + next
 }
 
 func (p *progressForwarder) onText(ctx context.Context, text string) {
@@ -208,7 +336,13 @@ func (p *progressForwarder) onText(ctx context.Context, text string) {
 	if p.sessionMode == SessionModeReact && !p.hasMessage() {
 		return
 	}
-	p.sendOrEdit(ctx, text, false)
+	p.sendOrEdit(ctx, humanizeProgressText(text), false)
+}
+
+// humanizeProgressText cleans intermediate model narration before it is
+// shown as a progress edit: no emoji, status symbols or bullet markers.
+func humanizeProgressText(text string) string {
+	return stripDecorativeSymbols(text)
 }
 
 // sendOrEdit sends the opening progress message or edits it in-place.
@@ -395,16 +529,13 @@ func (p *progressForwarder) deliverFinal(ctx context.Context, text string, paced
 
 	if msgID > 0 && p.s.BridgeFor != nil {
 		if b, ok := p.s.BridgeFor(p.acct.ID); ok && b != nil {
-			doneText := "✅ 處理完成"
-			if len(steps) > 0 {
-				var sb strings.Builder
-				fmt.Fprintf(&sb, "✅ 處理完成（%d/%d）", len(steps), len(steps))
-				for i, st := range steps {
-					fmt.Fprintf(&sb, "\n✅ %d. %s", i+1, truncateRunes(st, 42))
-				}
-				doneText = sb.String()
-			}
-			_ = b.EditText(ctx, p.msg.ChatID, msgID, doneText)
+			// Edit (rather than delete) the progress message into a short
+			// human line: deleting can fail in groups where the bot lacks
+			// delete rights and would leave the stale progress text behind,
+			// while an edit reliably replaces it. The result itself is sent
+			// as a NEW message below so Telegram notifies the user.
+			_ = steps
+			_ = b.EditText(ctx, p.msg.ChatID, msgID, progressDoneText)
 		}
 	}
 	return p.s.sendBubblesPaced(ctx, p.acct.ID, p.msg.ChatID, text, p.replyTo, paced)
@@ -423,9 +554,9 @@ func (p *progressForwarder) deliverFailure(ctx context.Context, notice string, i
 
 	if msgID > 0 && p.s.BridgeFor != nil {
 		if b, ok := p.s.BridgeFor(p.acct.ID); ok && b != nil {
-			status := "❌ 處理失敗"
+			status := progressFailedText
 			if isTimeout {
-				status = "⚠️ 處理逾時"
+				status = progressTimeoutText
 			}
 			_ = b.EditText(ctx, p.msg.ChatID, msgID, status)
 		}
