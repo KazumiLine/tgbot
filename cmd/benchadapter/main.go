@@ -11,7 +11,8 @@
 //	stdout per line:   {"text":...,"bubbles":[...],"prompt_tokens":N,
 //	                    "completion_tokens":N,"calls":N,
 //	                    "generate_calls":N,"tool_calls":N,
-//	                    "latency_ms":N,"error":""}
+//	                    "tool_log":[{"tool":...,"args":{...},
+//	                    "result":"..."}],"latency_ms":N,"error":""}
 //
 // "text" is every bubble the pipeline sent for that prompt, joined
 // with "\n" (SplitBubbles split the reply on newlines, so this
@@ -22,12 +23,17 @@
 // compiled in): BENCH_BASE_URL, BENCH_API_KEY, BENCH_MODEL are
 // required; BENCH_TEMPERATURE (default 0), BENCH_MAX_TOKENS
 // (default 1024) and BENCH_DATA_DIR (default: temp dir, removed on
-// exit) are optional.
+// exit) are optional. BENCH_MOCK_TOOLS=1 enables the deterministic
+// mock tool world (mocktools.go) instead of the text-only track:
+// the model is offered exactly the seven mock tools via
+// pipeline.BenchTools, state persists across prompts in-process,
+// and each response's tool_log lists that prompt's mock calls.
 //
 // Safety/fairness choices for benchmark sessions:
-//   - tools are disabled entirely (pipeline.DisableTools): the
-//     model is offered no bash/payment/messaging tools, matching a
-//     text-only benchmark track;
+//   - tools are disabled entirely (pipeline.DisableTools), or, with
+//     BENCH_MOCK_TOOLS=1, replaced by the mock tool world
+//     (pipeline.BenchTools): either way the model is offered no
+//     real bash/payment/messaging tools;
 //   - auto-learning is off (learning_enabled=0): proposals are
 //     pending-review and never affect replies, but their operator
 //     notifications would pollute bubble capture and the async
@@ -77,14 +83,20 @@ type benchConfig struct {
 	Temperature float64
 	MaxTokens   int
 	DataDir     string // empty = temp dir
+	MockTools   bool   // BENCH_MOCK_TOOLS=1: mock tool world track
 }
 
 type bench struct {
-	pipe    *pipeline.Service
-	bridge  *fakeBridge
-	counter *countingRunner
-	store   *store.Store
-	cleanup func()
+	pipe *pipeline.Service
+	// formatRepairs collects G2 format-guard events for the
+	// current prompt (reset per prompt, like counter/bridge).
+	formatMu      sync.Mutex
+	formatRepairs []pipeline.FormatRepairEvent
+	bridge        *fakeBridge
+	counter       *countingRunner
+	store         *store.Store
+	world         *mockWorld // non-nil only in mock-tools mode
+	cleanup       func()
 }
 
 // newBench builds the seeded store + pipeline around inner (the
@@ -161,6 +173,48 @@ func newBench(cfg benchConfig, inner pipeline.RunnerIface) (*bench, error) {
 		Scheduler:    scheduler.New(st), // never Started: no routines fire
 		DisableTools: true,
 	}
+	var world *mockWorld
+	if cfg.MockTools {
+		world = newMockWorld()
+		pipe.DisableTools = false
+		pipe.BenchTools = world.tools()
+	}
+	b := &bench{pipe: pipe, bridge: bridge, counter: counter, store: st, world: world,
+		cleanup: func() { _ = st.Close(); cleanup() }}
+	pipe.OnFormatRepair = func(ev pipeline.FormatRepairEvent) {
+		b.formatMu.Lock()
+		b.formatRepairs = append(b.formatRepairs, ev)
+		b.formatMu.Unlock()
+		// Optional JSON-lines side log for CTRB analysis (the
+		// harness response schema has no field for this).
+		if path := os.Getenv("BENCH_FORMAT_REPAIR_LOG"); path != "" {
+			if f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+				_ = json.NewEncoder(f).Encode(ev)
+				_ = f.Close()
+			}
+		}
+	}
+	// G4 elision/recite events -> optional JSON-lines side log
+	// (counts/sizes only; harness schema has no field for this).
+	pipe.OnHistoryElision = func(ev pipeline.HistoryElisionEvent) {
+		if path := os.Getenv("BENCH_HISTORY_ELISION_LOG"); path != "" {
+			if f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+				_ = json.NewEncoder(f).Encode(ev)
+				_ = f.Close()
+			}
+		}
+	}
+	// G5 dynamic-injection events -> optional JSON-lines side log
+	// (classification + omitted counts/runes; harness schema has
+	// no field for this).
+	pipe.OnDynamicInjection = func(ev pipeline.DynamicInjectionEvent) {
+		if path := os.Getenv("BENCH_DYNAMIC_INJECTION_LOG"); path != "" {
+			if f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+				_ = json.NewEncoder(f).Encode(ev)
+				_ = f.Close()
+			}
+		}
+	}
 	pipe.BridgeFor = func(id string) (core.Bridge, bool) {
 		if id != accountID {
 			return nil, false
@@ -175,8 +229,7 @@ func newBench(cfg benchConfig, inner pipeline.RunnerIface) (*bench, error) {
 			Workspace: filepath.Join(dataDir, "workspace"),
 		}
 	}
-	return &bench{pipe: pipe, bridge: bridge, counter: counter, store: st,
-		cleanup: func() { _ = st.Close(); cleanup() }}, nil
+	return b, nil
 }
 
 type promptRequest struct {
@@ -184,15 +237,17 @@ type promptRequest struct {
 }
 
 type promptResponse struct {
-	Text             string   `json:"text"`
-	Bubbles          []string `json:"bubbles"`
-	PromptTokens     int      `json:"prompt_tokens"`
-	CompletionTokens int      `json:"completion_tokens"`
-	Calls            int      `json:"calls"`
-	GenerateCalls    int      `json:"generate_calls"`
-	ToolCalls        int      `json:"tool_calls"`
-	LatencyMS        int64    `json:"latency_ms"`
-	Error            string   `json:"error"`
+	Text             string                       `json:"text"`
+	Bubbles          []string                     `json:"bubbles"`
+	PromptTokens     int                          `json:"prompt_tokens"`
+	CompletionTokens int                          `json:"completion_tokens"`
+	Calls            int                          `json:"calls"`
+	GenerateCalls    int                          `json:"generate_calls"`
+	ToolCalls        int                          `json:"tool_calls"`
+	ToolLog          []toolLogEntry               `json:"tool_log"`
+	FormatRepairs    []pipeline.FormatRepairEvent `json:"format_repairs,omitempty"`
+	LatencyMS        int64                        `json:"latency_ms"`
+	Error            string                       `json:"error"`
 }
 
 // handlePrompt runs one prompt through the full pipeline in the
@@ -200,6 +255,12 @@ type promptResponse struct {
 func (b *bench) handlePrompt(ctx context.Context, prompt string) promptResponse {
 	b.bridge.reset()
 	b.counter.reset()
+	b.formatMu.Lock()
+	b.formatRepairs = nil
+	b.formatMu.Unlock()
+	if b.world != nil {
+		b.world.beginTurn()
+	}
 	start := time.Now()
 	text, err := b.pipe.ProcessMessageSync(ctx, core.IncomingMessage{
 		AccountID: accountID, ChatID: chatID, ChatType: "private",
@@ -212,12 +273,19 @@ func (b *bench) handlePrompt(ctx context.Context, prompt string) promptResponse 
 		joined = text
 	}
 	stats := b.counter.snapshot()
+	b.formatMu.Lock()
+	formatRepairs := append([]pipeline.FormatRepairEvent(nil), b.formatRepairs...)
+	b.formatMu.Unlock()
 	resp := promptResponse{
 		Text: joined, Bubbles: bubbles,
 		PromptTokens: stats.promptTokens, CompletionTokens: stats.completionTokens,
 		Calls: stats.calls, GenerateCalls: stats.generateCalls,
 		ToolCalls: stats.toolCalls,
+		ToolLog:   []toolLogEntry{}, FormatRepairs: formatRepairs,
 		LatencyMS: time.Since(start).Milliseconds(),
+	}
+	if b.world != nil {
+		resp.ToolLog = b.world.turnLog()
 	}
 	if resp.Bubbles == nil {
 		resp.Bubbles = []string{}
@@ -232,7 +300,8 @@ func (b *bench) handlePrompt(ctx context.Context, prompt string) promptResponse 
 func (b *bench) serve(stdin io.Reader, stdout io.Writer, model string) error {
 	enc := json.NewEncoder(stdout)
 	if err := enc.Encode(map[string]any{
-		"ready": true, "model": model, "tools_disabled": true,
+		"ready": true, "model": model, "tools_disabled": b.world == nil,
+		"mock_tools": b.world != nil,
 		"account_id": accountID, "chat_id": chatID,
 	}); err != nil {
 		return err
@@ -247,7 +316,8 @@ func (b *bench) serve(stdin io.Reader, stdout io.Writer, model string) error {
 		var req promptRequest
 		if err := json.Unmarshal([]byte(line), &req); err != nil {
 			if err := enc.Encode(promptResponse{Bubbles: []string{},
-				Error: "bad request json: " + err.Error()}); err != nil {
+				ToolLog: []toolLogEntry{},
+				Error:   "bad request json: " + err.Error()}); err != nil {
 				return err
 			}
 			continue
@@ -403,10 +473,11 @@ func (f *fakeBridge) Stop() {}
 
 func configFromEnv() (benchConfig, error) {
 	cfg := benchConfig{
-		BaseURL: os.Getenv("BENCH_BASE_URL"),
-		APIKey:  os.Getenv("BENCH_API_KEY"),
-		Model:   os.Getenv("BENCH_MODEL"),
-		DataDir: os.Getenv("BENCH_DATA_DIR"),
+		BaseURL:   os.Getenv("BENCH_BASE_URL"),
+		APIKey:    os.Getenv("BENCH_API_KEY"),
+		Model:     os.Getenv("BENCH_MODEL"),
+		DataDir:   os.Getenv("BENCH_DATA_DIR"),
+		MockTools: os.Getenv("BENCH_MOCK_TOOLS") == "1",
 	}
 	if cfg.BaseURL == "" || cfg.APIKey == "" || cfg.Model == "" {
 		return cfg, fmt.Errorf("BENCH_BASE_URL, BENCH_API_KEY and BENCH_MODEL are required")
@@ -448,9 +519,35 @@ func run() error {
 	}
 	defer b.cleanup()
 	// Usage attribution + usage_logs rows, same as cmd/server.
+	// G3 tool-degradation events -> optional JSON-lines side log
+	// for CTRB analysis (classification/retry/block counts; the
+	// harness response schema has no field for this).
+	if path := os.Getenv("BENCH_TOOL_DEGRADE_LOG"); path != "" {
+		runner.Sink = toolDegradeSink{path: path}
+	}
 	runner.OnUsage = func(accountID string, p agent.Profile, u agent.Usage) {
 		b.counter.addUsage(u)
 		b.store.Usage(accountID, p.ID, p.Model, u.Prompt, u.Completion)
 	}
 	return b.serve(os.Stdin, os.Stdout, cfg.Model)
+}
+
+// toolDegradeSink appends tool_degrade / tool_error_recovery events
+// to a JSON-lines side log; all other run events are dropped.
+type toolDegradeSink struct{ path string }
+
+func (s toolDegradeSink) OnEvent(accountID, kind, detail string) {
+	if kind != "tool_degrade" && kind != "tool_error_recovery" &&
+		kind != "tool_error_recovery_exhausted" {
+		return
+	}
+	f, err := os.OpenFile(s.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_ = json.NewEncoder(f).Encode(map[string]string{
+		"account": accountID, "kind": kind, "detail": detail,
+		"at": time.Now().UTC().Format(time.RFC3339),
+	})
 }
