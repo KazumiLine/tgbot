@@ -156,9 +156,13 @@ func (s *Service) OnButtonClick(msg core.IncomingMessage) {
 			_ = s.Memory.TouchPersonSeen(msg.AccountID, msg.SenderID, msg.SenderName, msg.SenderUsername)
 		}
 	}
-	if msg.IsOperator && s.handleRemember(msg) {
-		s.markConsumed(msg)
-		return
+	if msg.IsOperator {
+		if consumed, rest := s.handleOperatorMemory(msg); consumed {
+			s.markConsumed(msg)
+			return
+		} else if rest != "" {
+			msg.Text = rest
+		}
 	}
 	if msg.IsOperator && msg.ChatType == "private" {
 		if handled := s.handleOperatorCommand(msg); handled {

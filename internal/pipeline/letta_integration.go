@@ -3,8 +3,12 @@ package pipeline
 import (
 	"context"
 	"fmt"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"tgagent/internal/agent"
 	"tgagent/internal/letta"
@@ -167,6 +171,11 @@ func (s *Service) preEvictionMemorySave(ctx context.Context, acct *Account, chat
 	if s.Memory == nil || acct == nil || chatID == 0 || len(toEvict) == 0 {
 		return
 	}
+	// Deterministic pinning first, on the full eviction set: the LLM
+	// consolidation below may be skipped (already consolidated) or may
+	// paraphrase away exact task/document state, and the rolling
+	// summary is not guaranteed to keep it either.
+	s.pinEvictedState(acct, chatID, toEvict)
 	var pending []memory.Entry
 	var lastConsolidated int64
 	if s.LettaSleepTime != nil {
@@ -218,6 +227,7 @@ func (s *Service) preEvictionSaveMessages(ctx context.Context, acct *Account, ch
 	if len(entries) == 0 {
 		return
 	}
+	s.pinEvictedState(acct, chatID, entries)
 	edits, err := s.consolidateEntries(ctx, acct, chatID, chatType, entries, "preevict",
 		"【記憶壓力提醒】本輪對話脈絡已達上限，以下訊息即將被壓縮移出視窗，請先將重要事實存入記憶。")
 	if err != nil {
@@ -413,4 +423,222 @@ func (s *Service) consolidateEntries(ctx context.Context, acct *Account, chatID 
 		}
 	}
 	return edits, nil
+}
+
+// --- Pinned task/document state (compaction survival) ---
+//
+// Sliding-window compaction folds evicted messages into an LLM-written
+// rolling summary. That summary is lossy: in CTRB formal1 it kept one
+// task's chapter list but silently dropped another task's list and a
+// document's exact lines, so later turns answered "no record of that
+// task/document". Ongoing task state and user-delivered documents must
+// not depend on summarizer discretion, so state-bearing messages are
+// pinned verbatim (deterministically, no LLM) into a chat-scoped core
+// memory block before eviction. Mutable blocks ride in the volatile
+// turn tail, so pinned state is present every turn after compaction.
+//
+// Pinning is bounded so it cannot inflate context without limit: only
+// messages matching task-lifecycle / document-state patterns (or
+// document-like key:value line blocks) are pinned, each item is
+// truncated, and the block keeps at most pinnedMaxItems items within
+// pinnedMaxTotalRunes, dropping the oldest items first. Ordinary chat
+// is never pinned.
+const (
+	pinnedStateBlockLabel = "pinned_state"
+	pinnedMaxItems        = 16
+	pinnedMaxItemRunes    = 320
+	pinnedMaxTotalRunes   = 2600
+	// Messages longer than this are bulk material (logs, records), not
+	// state definitions; only a document-like excerpt pattern can pin
+	// them, and even then only the truncated head is kept.
+	pinnedMaxSourceRunes = 1200
+	pinnedStateHeader    = "【釘選狀態】以下為對話壓縮前保留的進行中任務／文件原文，依時間順序排列，後者更新前者；回答相關任務或文件時以此為準，不要說沒有紀錄："
+	pinnedStateSep       = "\n---PIN---\n"
+)
+
+var (
+	// Task lifecycle: opening / resuming / pausing / completing /
+	// cancelling / changing a named task, or asking its status.
+	pinnedTaskRe = regexp.MustCompile(`(?i)(開啟|建立|新增|開始|回到|恢復|繼續|暫停|擱置|完成|取消|變更|修改|更新)任務|任務\s*[A-Za-z0-9_-]*\s*(先|目前|恢復|變更|已|：|:|清單|章節)|任務.{0,16}(進行中|暫停|擱置|已完成|已取消|標記為|狀態)|(open|start|resume|pause|complete|cancel|update)\s+(the\s+)?task|task\s+\S+\s+(is\s+)?(in progress|paused|completed|cancelled|canceled)`)
+	// List / chapter / document state: current contents, versioned
+	// document delivery or edit instructions referencing exact lines.
+	pinnedDocRe = regexp.MustCompile(`(?i)(清單|章節|文件|報告|版本).{0,14}(目前|完整|初版|最終版|定稿|原樣|加入|改成|修改|取消|插入|狀態|進行中)|(修改|變更|更新|輸出|回到).{0,12}(清單|章節|文件|報告)|(目前|完整|最終版).{0,10}(清單|章節|文件|報告|版本)|狀態為(進行中|暫停|已完成|已取消)|current\s+(list|document|version|chapters?)`)
+	// Document-like body: short "key：value" / "key: value" lines.
+	pinnedKVLineRe = regexp.MustCompile(`^[^：:\s][^：:]{0,15}[：:]\s*\S`)
+)
+
+// isDocumentLike reports whether content is a small structured document
+// (>= 3 short key:value lines), e.g. a delivered report draft whose
+// exact lines later edits refer to.
+func isDocumentLike(content string) bool {
+	kv := 0
+	for _, l := range strings.Split(content, "\n") {
+		l = strings.TrimSpace(l)
+		if l == "" || utf8.RuneCountInString(l) > 60 {
+			continue
+		}
+		if pinnedKVLineRe.MatchString(l) {
+			kv++
+		}
+	}
+	return kv >= 3
+}
+
+// isStateBearingMessage reports whether an evicted message defines or
+// updates ongoing task/document state that must survive compaction
+// verbatim. User messages carry the seeds and the edit instructions;
+// assistant messages are pinned only when they deliver a document-like
+// body (their task restatements are derivable from the user seed +
+// updates, and pinning both would double the block).
+func isStateBearingMessage(role, content string) bool {
+	content = strings.TrimSpace(content)
+	if content == "" {
+		return false
+	}
+	if isDocumentLike(content) {
+		return true
+	}
+	if role != "user" {
+		return false
+	}
+	if utf8.RuneCountInString(content) > pinnedMaxSourceRunes {
+		return false
+	}
+	return pinnedTaskRe.MatchString(content) || pinnedDocRe.MatchString(content)
+}
+
+// pinnedItem is one pinned state excerpt. ID is the memory entry ID
+// (0 for in-turn messages without one); it keeps merge order stable
+// and makes re-pinning the same eviction set (compaction retry after
+// a summarizer failure) idempotent instead of churning the block.
+type pinnedItem struct {
+	id   int64
+	text string
+}
+
+func (it pinnedItem) render() string {
+	if it.id > 0 {
+		return fmt.Sprintf("[#%d] %s", it.id, it.text)
+	}
+	return it.text
+}
+
+var pinnedItemIDRe = regexp.MustCompile(`^\[#(\d+)\] `)
+
+// pinEvictedState merges state-bearing messages from an eviction set
+// into the chat's pinned_state core block. No-op when nothing matches
+// or blocks are unavailable; failures are logged, never fatal to the
+// compaction that triggered the pin.
+func (s *Service) pinEvictedState(acct *Account, chatID int64, entries []memory.Entry) {
+	s.ensureLetta()
+	if s.LettaBlocks == nil || !s.LettaBlocks.Enabled() || acct == nil || chatID == 0 {
+		return
+	}
+	var fresh []pinnedItem
+	for _, e := range entries {
+		if !isStateBearingMessage(e.Role, e.Content) {
+			continue
+		}
+		item := strings.TrimSpace(e.Content)
+		if r := []rune(item); len(r) > pinnedMaxItemRunes {
+			item = string(r[:pinnedMaxItemRunes]) + "…"
+		}
+		fresh = append(fresh, pinnedItem{id: e.ID, text: item})
+	}
+	if len(fresh) == 0 {
+		return
+	}
+	scopeID := fmt.Sprintf("%s:%d", acct.ID, chatID)
+	var items []pinnedItem
+	existing, err := s.LettaBlocks.GetByLabel("chat", scopeID, pinnedStateBlockLabel)
+	if err == nil && existing != nil {
+		items = parsePinnedStateItems(existing.Value)
+	}
+	seenID := map[int64]bool{}
+	seenText := map[string]bool{}
+	for _, it := range items {
+		if it.id > 0 {
+			seenID[it.id] = true
+		}
+		seenText[it.text] = true
+	}
+	for _, it := range fresh {
+		if (it.id > 0 && seenID[it.id]) || seenText[it.text] {
+			continue
+		}
+		if it.id > 0 {
+			seenID[it.id] = true
+		}
+		seenText[it.text] = true
+		items = append(items, it)
+	}
+	// Chronological order by entry ID; ID-less items keep their
+	// relative order after ID-tagged ones.
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].id == 0 || items[j].id == 0 {
+			return items[i].id != 0 && items[j].id == 0
+		}
+		return items[i].id < items[j].id
+	})
+	// Bounded: drop oldest first until both caps hold.
+	for len(items) > 1 && (len(items) > pinnedMaxItems || pinnedStateRunes(items) > pinnedMaxTotalRunes) {
+		items = items[1:]
+	}
+	rendered := make([]string, len(items))
+	for i, it := range items {
+		rendered[i] = it.render()
+	}
+	value := pinnedStateHeader + pinnedStateSep + strings.Join(rendered, pinnedStateSep)
+	if existing != nil && existing.Value == value {
+		return
+	}
+	if existing == nil {
+		_, err = s.LettaBlocks.CreateBy(letta.Block{
+			Label:       pinnedStateBlockLabel,
+			Description: "系統在對話壓縮前自動釘選的進行中任務／文件原文（有界、依時間順序）。由系統維護，不要自行改寫或刪除。",
+			Value:       value,
+			Limit:       pinnedMaxTotalRunes + 200,
+			ReadOnly:    false,
+		}, "chat", scopeID, "pinned_state")
+	} else {
+		_, err = s.LettaBlocks.RethinkInScopes(
+			[]letta.ScopeRef{{Type: "chat", ID: scopeID}},
+			pinnedStateBlockLabel, value, "pinned_state")
+	}
+	if err != nil && s.Store != nil {
+		s.Store.LogChat("warn", acct.ID, chatID, "pin evicted state failed: "+err.Error())
+	}
+}
+
+func pinnedStateRunes(items []pinnedItem) int {
+	n := utf8.RuneCountInString(pinnedStateHeader)
+	for _, it := range items {
+		n += utf8.RuneCountInString(pinnedStateSep) + utf8.RuneCountInString(it.render())
+	}
+	return n
+}
+
+func parsePinnedStateItems(value string) []pinnedItem {
+	value = strings.TrimSpace(value)
+	value = strings.TrimPrefix(value, pinnedStateHeader)
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil
+	}
+	var out []pinnedItem
+	for _, part := range strings.Split(value, strings.TrimSpace(pinnedStateSep)) {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		it := pinnedItem{text: part}
+		if m := pinnedItemIDRe.FindStringSubmatch(part); m != nil {
+			if id, err := strconv.ParseInt(m[1], 10, 64); err == nil {
+				it.id = id
+				it.text = strings.TrimSpace(part[len(m[0]):])
+			}
+		}
+		out = append(out, it)
+	}
+	return out
 }

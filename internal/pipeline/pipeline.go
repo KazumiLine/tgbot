@@ -78,6 +78,31 @@ type Service struct {
 	RejectPayment  func(ctx context.Context, accountID, intentID string) (string, error)
 	// ToolsDeps builds tool dependencies for an account (bridge filled by pipeline).
 	ToolsDeps func(accountID string) *tools.Deps
+	// DisableTools offers no tools to the model at all (text-only
+	// runs, e.g. cmd/benchadapter benchmark sessions). Default false:
+	// production behavior is unchanged.
+	DisableTools bool
+	// BenchTools, when non-nil, replaces the tool registry entirely:
+	// the model is offered exactly these tools and nothing else (no
+	// real bash/payment/messaging tools), e.g. cmd/benchadapter's
+	// deterministic mock tool world. Priority: BenchTools (non-nil)
+	// > DisableTools > tool registry. Default nil: production
+	// behavior is unchanged.
+	BenchTools []agent.Tool
+	// OnFormatRepair, when set, receives one event per format-guard
+	// trigger (explicit format request violated, repair attempted
+	// or skipped as unbounded). Nil in production; cmd/benchadapter
+	// uses it for CTRB instrumentation.
+	OnFormatRepair func(FormatRepairEvent)
+	// OnHistoryElision, when set, receives assembly-layer elision
+	// and recite events (counts/sizes only, never values). Nil in
+	// production; cmd/benchadapter uses it for CTRB instrumentation.
+	OnHistoryElision func(HistoryElisionEvent)
+	// OnDynamicInjection, when set, receives one G5 classification/
+	// injection event per assembled turn (kind, whether the format
+	// section injected, omitted counts/runes; never values). Nil
+	// in production; cmd/benchadapter uses it for CTRB stats.
+	OnDynamicInjection func(DynamicInjectionEvent)
 
 	mu        sync.Mutex
 	queues    map[string]*chatQueue
@@ -295,10 +320,17 @@ func (s *Service) OnMessage(msg core.IncomingMessage) {
 	}
 
 	// Operator explicitly saying 「記住 X」: approved memory, no review.
-	if msg.IsOperator && s.handleRemember(msg) {
-		s.markConsumed(msg)
-		s.advanceWatermark(msg.AccountID, msg.ChatID, msg.MsgID)
-		return
+	// A message that also carries an immediate request (or an explicit
+	// change of an approved memory) is not consumed: the memory side
+	// is handled here and the request part flows to the agent below.
+	if msg.IsOperator {
+		if consumed, rest := s.handleOperatorMemory(msg); consumed {
+			s.markConsumed(msg)
+			s.advanceWatermark(msg.AccountID, msg.ChatID, msg.MsgID)
+			return
+		} else if rest != "" {
+			msg.Text = rest
+		}
 	}
 	// Operator approval commands in private chat.
 	if msg.IsOperator && msg.ChatType == "private" {
@@ -939,71 +971,12 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	if subagentScopeID == "" && initiator == "subagent" {
 		subagentScopeID = runID
 	}
-	instruction := s.buildInstruction(acct, msg, pol, cursorHandoffAvailable(core.ToolContext{
-		Initiator: initiator, FullAccess: opts.fullAccess || msg.IsOperator, ReadOnly: opts.readOnly}), subagentScopeID)
 	// Compress before building history so a chat that already reached the
 	// threshold (e.g. one summarized under the old rules) starts this turn
 	// from the compressed, stable prefix.
 	if opts.historyOverride == nil {
 		s.maybeCompact(ctx, acct, msg.ChatID)
 	}
-	buildHist := func() []*agent.Message {
-		var history []*agent.Message
-		if opts.historyOverride != nil {
-			history = append(history, opts.historyOverride...)
-		} else {
-			history = s.buildHistoryBatch(ctx, acct, msg, opts.batch, subagentScopeID)
-			if opts.overridePrompt != "" {
-				history = append(history, agent.UserMessage(opts.overridePrompt))
-			}
-			if opts.selectedContextHint != "" {
-				history = append(history, agent.UserMessage(opts.selectedContextHint))
-			}
-			if hint := s.browserHandoffContinuationHint(acct.ID, msg, initiator, opts); hint != "" {
-				history = append(history, agent.UserMessage(hint))
-			}
-		}
-		return history
-	}
-	history := buildHist()
-	// Carry the previous job's investigation (final reply, file paths,
-	// tool digest) into this follow-up turn in the same chat.
-	prevJobReply := ""
-	if opts.historyOverride == nil && initiator != "subagent" && !opts.independentSession {
-		if _, pr, _, ok := s.previousChatJob(acct.ID, msg.ChatID, runID); ok {
-			prevJobReply = pr
-		}
-		if f := s.previousJobFindings(acct.ID, msg.ChatID, runID); f != "" {
-			history = append(history, agent.UserMessage(f))
-		}
-	}
-	delegateImmediate, delegateCandidate := false, false
-	if opts.overridePrompt == "" && opts.historyOverride == nil {
-		delegateImmediate, delegateCandidate = delegationIntent(turnUserText(msg, opts), prevJobReply)
-	}
-	// Compaction thrash guard: unified model context threshold (single source of truth).
-	// If estimated context exceeds the limit, run Letta self-summarizer compaction
-	// (with pre-eviction memory save) once and re-check; still over means stop and report.
-	th := s.contextThreshold(acct)
-	limit := th.ContextWindow
-	if est := estimateContext(instruction, history); est > limit {
-		s.compactWithSelfSummarizer(ctx, acct, msg.ChatID, msg.ChatType, historyKeepVerbatim, historyKeepVerbatim)
-		history = buildHist()
-		if est2 := estimateContext(instruction, history); est2 > limit {
-			reason := fmt.Sprintf(
-				"context compaction thrash: estimated %d tokens > limit %d after compaction (estimate=runes/2); run stopped",
-				est2, limit)
-			s.Store.LogChat("error", acct.ID, msg.ChatID, "run stopped: "+reason+" (not sent to chat)")
-			s.Store.Audit(acct.ID, initiator, "compaction_thrash", "", "", reason)
-			jobStatus = "failed"
-			jobErrText = reason
-			if s.Jobs != nil {
-				s.Jobs.RecordStep(runID, 0, "error", "", reason, 0, true)
-			}
-			return "", fmt.Errorf("%s", reason)
-		}
-	}
-
 	var deps *tools.Deps
 	if s.ToolsDeps != nil {
 		deps = s.ToolsDeps(acct.ID)
@@ -1077,7 +1050,95 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 			toolQuery = bt
 		}
 	}
-	toolList := toolRegistry{deps: deps, tc: tc}.ToolsForQuery(toolQuery)
+	var toolList []agent.Tool
+	switch {
+	case s.BenchTools != nil:
+		// BenchTools wins over DisableTools and the registry: the
+		// model sees exactly the injected (mock) tools, never the
+		// real tool catalog.
+		toolList = s.BenchTools
+	case !s.DisableTools:
+		toolList = toolRegistry{deps: deps, tc: tc}.ToolsForQuery(toolQuery)
+	}
+
+	// G6 resident slimming: standing tool guidance renders only for
+	// tools this run can call or discover (loaded set, plus the
+	// visible catalog when search_tools/call_tool discovery is
+	// loaded). Restricted runs (bench/mock, tools disabled,
+	// read-only) no longer pay for absent-tool procedures.
+	avail := toolAvailability{}
+	for _, t := range toolList {
+		if t == nil {
+			continue
+		}
+		if info, err := t.Info(ctx); err == nil && info != nil {
+			avail[info.Name] = true
+		}
+	}
+	if avail["search_tools"] {
+		for _, name := range tools.VisibleToolNames(deps, tc) {
+			avail[name] = true
+		}
+	}
+	ctx = withToolAvailability(ctx, avail)
+	instruction := s.buildInstructionForTools(acct, msg, pol, cursorHandoffAvailable(core.ToolContext{
+		Initiator: initiator, FullAccess: opts.fullAccess || msg.IsOperator, ReadOnly: opts.readOnly}), avail, subagentScopeID)
+	buildHist := func() []*agent.Message {
+		var history []*agent.Message
+		if opts.historyOverride != nil {
+			history = append(history, opts.historyOverride...)
+		} else {
+			history = s.buildHistoryBatch(ctx, acct, msg, opts.batch, subagentScopeID)
+			if opts.overridePrompt != "" {
+				history = append(history, agent.UserMessage(opts.overridePrompt))
+			}
+			if opts.selectedContextHint != "" {
+				history = append(history, agent.UserMessage(opts.selectedContextHint))
+			}
+			if hint := s.browserHandoffContinuationHint(acct.ID, msg, initiator, opts); hint != "" {
+				history = append(history, agent.UserMessage(hint))
+			}
+		}
+		return history
+	}
+	history := buildHist()
+	// Carry the previous job's investigation (final reply, file paths,
+	// tool digest) into this follow-up turn in the same chat.
+	prevJobReply := ""
+	if opts.historyOverride == nil && initiator != "subagent" && !opts.independentSession {
+		if _, pr, _, ok := s.previousChatJob(acct.ID, msg.ChatID, runID); ok {
+			prevJobReply = pr
+		}
+		if f := s.previousJobFindings(acct.ID, msg.ChatID, runID); f != "" {
+			history = append(history, agent.UserMessage(f))
+		}
+	}
+	delegateImmediate, delegateCandidate := false, false
+	if opts.overridePrompt == "" && opts.historyOverride == nil {
+		delegateImmediate, delegateCandidate = delegationIntent(turnUserText(msg, opts), prevJobReply)
+	}
+	// Compaction thrash guard: unified model context threshold (single source of truth).
+	// If estimated context exceeds the limit, run Letta self-summarizer compaction
+	// (with pre-eviction memory save) once and re-check; still over means stop and report.
+	th := s.contextThreshold(acct)
+	limit := th.ContextWindow
+	if est := estimateContext(instruction, history); est > limit {
+		s.compactWithSelfSummarizer(ctx, acct, msg.ChatID, msg.ChatType, historyKeepVerbatim, historyKeepVerbatim)
+		history = buildHist()
+		if est2 := estimateContext(instruction, history); est2 > limit {
+			reason := fmt.Sprintf(
+				"context compaction thrash: estimated %d tokens > limit %d after compaction (estimate=runes/2); run stopped",
+				est2, limit)
+			s.Store.LogChat("error", acct.ID, msg.ChatID, "run stopped: "+reason+" (not sent to chat)")
+			s.Store.Audit(acct.ID, initiator, "compaction_thrash", "", "", reason)
+			jobStatus = "failed"
+			jobErrText = reason
+			if s.Jobs != nil {
+				s.Jobs.RecordStep(runID, 0, "error", "", reason, 0, true)
+			}
+			return "", fmt.Errorf("%s", reason)
+		}
+	}
 
 	s.setActive(acct.ID, activeRun{ChatID: msg.ChatID, Initiator: initiator, RunID: runID})
 	defer s.clearActive(acct.ID, runID)
@@ -1430,6 +1491,40 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		}
 	}
 
+	// Format guard (G2): if the user's message carried an explicit,
+	// mechanically checkable format request and the merged reply
+	// violates it, run at most one bounded form-only repair turn
+	// before multi-bubble splitting. Cursor summaries are exempt
+	// (their content is a summary, not the requested form), as are
+	// empty/heartbeat replies. Chat without an explicit format
+	// request never triggers.
+	if !cursorRan && text != "" && text != "HEARTBEAT_OK" {
+		userText := turnUserText(msg, opts)
+		if strings.TrimSpace(userText) == "" {
+			userText = query
+		}
+		var ev *FormatRepairEvent
+		text, ev = formatGuardValidateAndRepair(ctx, userText, text,
+			func(gctx context.Context, system, user string) (string, error) {
+				return s.Runner.Generate(gctx, acct.ID, *profile, system, user)
+			})
+		if ev != nil {
+			s.Store.LogChat("info", acct.ID, msg.ChatID, fmt.Sprintf(
+				"format guard: spec=%q violations=%q repaired=%v content_changed=%v still_violating=%v est_tokens=%d/%d err=%q",
+				ev.Spec, strings.Join(ev.Violations, "; "), ev.Repaired,
+				ev.ContentChanged, ev.StillViolating, ev.EstInputTokens, ev.EstOutputTokens, ev.Err))
+			if s.Jobs != nil {
+				s.Jobs.RecordStep(runID, int(currentIter.Load()), "format_repair", "",
+					fmt.Sprintf("spec=%s violations=%s repaired=%v content_changed=%v est_tokens=%d/%d",
+						ev.Spec, strings.Join(ev.Violations, "; "), ev.Repaired,
+						ev.ContentChanged, ev.EstInputTokens, ev.EstOutputTokens), 0, false)
+			}
+			if s.OnFormatRepair != nil {
+				s.OnFormatRepair(*ev)
+			}
+		}
+	}
+
 	jobStatus = "done"
 	jobReply = text
 	if promiseUnfulfilled {
@@ -1603,12 +1698,32 @@ func (s *Service) buildHistoryCtx(ctx context.Context, acct *Account, msg core.I
 
 func (s *Service) buildHistoryBatch(ctx context.Context, acct *Account, msg core.IncomingMessage, batch []core.IncomingMessage, subagentRunID ...string) []*agent.Message {
 	var out []*agent.Message
+	// G5 dynamic injection: classify this turn once; the same plan
+	// governs the current-rules format section, the recite format
+	// values and retrieved format memories, so no path re-injects
+	// what another path omitted.
+	plan := classifyTask(turnQueryText(msg, batch))
+	dynEvent := DynamicInjectionEvent{
+		Kind: string(plan.kind), InjectFormat: plan.injectFormat, Reason: plan.reason,
+		PerTaskContract: detectFormatSpec(turnQueryText(msg, batch)).active(),
+	}
+	// Superseded statement spans still sitting in history/summary are
+	// physically elided at assembly (G4; DB originals untouched).
+	elider := s.newHistoryElider(acct.ID, msg.ChatID, msg.ChatType, "history")
 	sum, upTo := s.Memory.GetSummary(acct.ID, msg.ChatID)
 	if sum != "" {
-		out = append(out, agent.UserMessage("[先前對話摘要，僅供參考]\n"+sum))
+		out = append(out, agent.UserMessage("[先前對話摘要，僅供參考]\n"+elider.elide(sum)))
 	}
 	if mems := s.prefixMemories(acct, msg.ChatID, msg.ChatType); len(mems) > 0 {
-		out = append(out, agent.UserMessage(memoryContextMessage(mems)))
+		for _, m := range mems {
+			if classifyRule(m).format {
+				dynEvent.FormatRules++
+			}
+		}
+		block, omittedRules, omittedRunes := memoryContextMessagePlan(mems, plan)
+		dynEvent.OmittedRules = omittedRules
+		dynEvent.OmittedRunes = omittedRunes
+		out = append(out, agent.UserMessage(block))
 	}
 	// Every message after the summary point, not a sliding "latest 40":
 	// between compressions the summary point is fixed, so the prefix
@@ -1629,7 +1744,7 @@ func (s *Service) buildHistoryBatch(ctx context.Context, acct *Account, msg core
 			continue // already covered by the summary
 		}
 		if e.Role == "assistant" {
-			out = append(out, agent.AssistantMessage(e.Content))
+			out = append(out, agent.AssistantMessage(elider.elide(e.Content)))
 			continue
 		}
 		name := s.speakerName(acct.ID, e.SenderID, e.Sender)
@@ -1642,7 +1757,7 @@ func (s *Service) buildHistoryBatch(ctx context.Context, acct *Account, msg core
 		if rc := s.resolveReplyContext(ctx, acct.ID, msg.ChatID, e.ReplyToID, e.ReplyQuote, true); rc != "" {
 			prefix.WriteString(rc + " ")
 		}
-		body := fmt.Sprintf("%s[%s] %s", prefix.String(), name, e.Content)
+		body := elider.elide(fmt.Sprintf("%s[%s] %s", prefix.String(), name, e.Content))
 		if e.MediaPath != "" {
 			body += fmt.Sprintf(" [附帶圖片: %s]", e.MediaPath)
 			if mediaIndices[i] {
@@ -1666,11 +1781,12 @@ func (s *Service) buildHistoryBatch(ctx context.Context, acct *Account, msg core
 	// so the prefix [system, summary, memories, history incl. the
 	// previous turns] stays byte-identical across turns and providers'
 	// automatic prefix caches keep hitting.
-	tail := s.turnTailContext(acct, msg, batch, subagentRunID...)
+	tail, reciteOmitted := s.turnTailContextPlan(ctx, acct, msg, batch, plan, subagentRunID...)
+	dynEvent.ReciteOmitted = reciteOmitted
 	// Retrieval mode: Top-K relevant memories go into the volatile tail,
 	// AFTER all history (and after an override prompt such as a routine
 	// task, see runAgent), so the stable prefix is unchanged by retrieval.
-	if rb := s.retrievedMemoryBlock(ctx, acct, msg.ChatID, msg.ChatType, turnQueryText(msg, batch)); rb != "" {
+	if rb := s.retrievedMemoryBlockPlan(ctx, acct, msg.ChatID, msg.ChatType, turnQueryText(msg, batch), plan); rb != "" {
 		if tail != "" {
 			tail += "\n"
 		}
@@ -1679,12 +1795,21 @@ func (s *Service) buildHistoryBatch(ctx context.Context, acct *Account, msg core
 	if tail != "" {
 		out = append(out, agent.UserMessage(tail))
 	}
+	if s.OnDynamicInjection != nil {
+		s.OnDynamicInjection(dynEvent)
+	}
 	return out
 }
 
 // turnTailContext renders the per-turn volatile context: mention markers
 // for the current batch followed by the speaker identity block.
 func (s *Service) turnTailContext(acct *Account, msg core.IncomingMessage, batch []core.IncomingMessage, subagentRunID ...string) string {
+	tail, _ := s.turnTailContextPlan(context.Background(), acct, msg, batch,
+		classifyTask(turnQueryText(msg, batch)), subagentRunID...)
+	return tail
+}
+
+func (s *Service) turnTailContextPlan(ctx context.Context, acct *Account, msg core.IncomingMessage, batch []core.IncomingMessage, plan injectionPlan, subagentRunID ...string) (string, int) {
 	var parts []string
 	cur := batch
 	if len(cur) == 0 {
@@ -1707,16 +1832,30 @@ func (s *Service) turnTailContext(acct *Account, msg core.IncomingMessage, batch
 	// Mutable Letta core memory blocks (including persona, working_notes, shared blocks)
 	// live in the volatile tail so edits never invalidate the cached prompt prefix.
 	if _, mutable := s.lettaBlocksSplit(acct, msg.ChatID, subagentRunID...); len(mutable) > 0 {
-		if xml := letta.CompileBlocks(mutable, true); xml != "" {
+		// G6: without memory-edit tools the block XML affordances
+		// (description/metadata/line numbers) are dead weight;
+		// render label+value only. Nil availability (legacy
+		// callers) keeps the full Letta rendering.
+		xml := letta.CompileBlocks(mutable, true)
+		if avail := toolAvailabilityFrom(ctx); avail != nil && !avail.has(memoryEditTools...) {
+			xml = letta.CompileBlocksPlain(mutable)
+		}
+		if xml != "" {
 			parts = append(parts, xml)
 		}
 	}
-	// Focus block goes last so the tail still starts with the identity
-	// block (prompt-cache tests and layout rely on that marker).
 	if focus := s.groupTurnFocus(msg, batch); focus != "" {
 		parts = append(parts, focus)
 	}
-	return strings.Join(parts, "\n")
+	// Internal recite (G4) goes last, tight against generation:
+	// live values + this turn's format contract + pinned digest.
+	// It replaces the former current-value reminder (no duplication).
+	// Under a G5 omission plan its format values are omitted too.
+	recite, reciteOmitted := s.reciteBlockPlan(acct, msg, batch, plan)
+	if recite != "" {
+		parts = append(parts, recite)
+	}
+	return strings.Join(parts, "\n"), reciteOmitted
 }
 
 // History compression thresholds (same for groups and private chats).
@@ -1760,9 +1899,10 @@ func (s *Service) maybeCompact(ctx context.Context, acct *Account, chatID int64)
 	// chance to persist important facts before these messages are evicted.
 	s.preEvictionMemorySave(ctx, acct, chatID, chatType, toSummarize)
 
+	elider := s.newHistoryElider(acct.ID, chatID, chatType, "compaction")
 	var transcript strings.Builder
 	for _, e := range toSummarize {
-		fmt.Fprintf(&transcript, "%s: %s\n", e.Sender, e.Content)
+		fmt.Fprintf(&transcript, "%s: %s\n", e.Sender, elider.elide(e.Content))
 	}
 	payload := letta.FormatSelfSummaryInput(prev, transcript.String())
 	out, err := s.generateUtility(ctx, acct, letta.SelfSummarizerSystemPrompt, payload)
@@ -1785,9 +1925,10 @@ func (s *Service) compactWithSelfSummarizer(ctx context.Context, acct *Account, 
 	}
 	toSummarize := old[:len(old)-keepRecent]
 	s.preEvictionMemorySave(ctx, acct, chatID, chatType, toSummarize)
+	elider := s.newHistoryElider(acct.ID, chatID, chatType, "compaction")
 	var transcript strings.Builder
 	for _, e := range toSummarize {
-		fmt.Fprintf(&transcript, "%s: %s\n", e.Sender, e.Content)
+		fmt.Fprintf(&transcript, "%s: %s\n", e.Sender, elider.elide(e.Content))
 	}
 	payload := letta.FormatSelfSummaryInput(prev, transcript.String())
 	out, err := s.generateUtility(ctx, acct, letta.SelfSummarizerSystemPrompt, payload)

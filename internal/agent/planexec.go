@@ -762,16 +762,19 @@ func (r *Runner) runPlanExecute(ctx context.Context, accountID string, p Profile
 	}
 	finalText, synthOut, su, serr = r.callPlanModel(ctx, accountID, synthProfile, synthModel, synthMsgs, synthOpts...)
 	addUsage(su)
-	if serr == nil && strings.TrimSpace(finalText) == "" && ctx.Err() == nil {
-		// Tool calls instead of text (or an empty reply): retry once
+	if serr == nil && (strings.TrimSpace(finalText) == "" || isProviderToolErrorText(finalText)) && ctx.Err() == nil {
+		// Tool calls instead of text (an empty reply, or a provider
+		// tool rejection returned as message content): retry once
 		// asking for text only. Tool calls are not executed. If still
 		// empty, fall back to the last step result below.
 		emitPlan("plan_synth_retry", fmt.Sprintf("tool_calls=%d", replyToolCalls(synthOut)))
 		retryMsgs := append(append([]*Message{}, synthMsgs...), UserMessage(synthTextOnlyRetry))
 		text2, _, u2, err2 := r.callPlanModel(ctx, accountID, synthProfile, synthModel, retryMsgs, synthOpts...)
 		addUsage(u2)
-		if err2 == nil {
+		if err2 == nil && !isProviderToolErrorText(text2) {
 			finalText = text2
+		} else if isProviderToolErrorText(finalText) {
+			finalText = ""
 		}
 	}
 	if serr != nil || strings.TrimSpace(finalText) == "" {

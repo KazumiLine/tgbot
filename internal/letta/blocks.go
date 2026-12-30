@@ -1041,6 +1041,35 @@ func CompileBlocks(blocks []Block, lineNumbered bool) string {
 	return sb.String()
 }
 
+// CompileBlocksPlain renders blocks as label+value only (G6
+// resident slimming): for runs without memory-edit tools, the
+// description (edit routing), metadata (char counts/limit), line
+// numbers and the line-number warning are affordances for edits
+// the model cannot make, so they are omitted. The values — the
+// actual persona/pinned content — render verbatim.
+func CompileBlocksPlain(blocks []Block) string {
+	var renderable []Block
+	for _, b := range blocks {
+		if !b.Hidden && strings.TrimSpace(b.Value) != "" {
+			renderable = append(renderable, b)
+		}
+	}
+	if len(renderable) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	sb.WriteString("<memory_blocks>\n")
+	for _, b := range renderable {
+		label := b.Label
+		if label == "" {
+			label = "block"
+		}
+		fmt.Fprintf(&sb, "<%s>\n%s\n</%s>\n", label, b.Value, label)
+	}
+	sb.WriteString("</memory_blocks>")
+	return sb.String()
+}
+
 // SerializeMarkdown mirrors letta/services/memory_repo/block_markdown.py.
 func SerializeMarkdown(b Block) string {
 	var fm []string

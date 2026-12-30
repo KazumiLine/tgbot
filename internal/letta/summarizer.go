@@ -138,8 +138,10 @@ func MemoryPressureWarning(currentTokens, limitTokens int) string {
 const SelfSummarizerSystemPrompt = `你是對話記憶壓縮器。請把「既有摘要」與「即將移出視窗的較舊對話」整合成一份精簡、高密度、可直接接續工作的滾動摘要。
 規則：
 1. 保留關鍵事實、使用者偏好、已做的決定、未完成的待辦與卡關點、人名、路徑、ID、數字與指令結果。
-2. 若新對話與舊摘要矛盾，以新對話為準並移除過時資訊。
-3. 不要編造未出現的細節，不要加入前言或客套話，直接輸出精簡摘要本身。`
+2. 進行中／暫停中的任務（名稱、狀態、目前完整清單或章節順序）與使用者交付的文件內容必須逐項、逐行原樣保留，不得改寫、合併或省略任何一行與數字；後續修改指令也要保留，使讀者能還原目前版本。已完成／已取消的任務只需保留結論。
+3. 若新對話與舊摘要矛盾，以新對話為準並移除過時資訊；但規則 2 的任務／文件原文在任務未結束前不得因「過時」被刪除。
+4. 不要編造未出現的細節，不要加入前言或客套話，直接輸出精簡摘要本身。
+5. 對話中若出現「[舊規則已失效，現行值見現行規則]」，代表該處舊規則/舊值已被取代且原文已剔除：摘要只保留新值並註明舊值失效，不得還原或編造舊值，也不得把舊值寫成現行規則。`
 
 // FormatSelfSummaryInput builds the user payload for the self-summarizer model.
 func FormatSelfSummaryInput(prevSummary, evictedTranscript string) string {

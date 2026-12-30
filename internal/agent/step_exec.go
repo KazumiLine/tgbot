@@ -9,6 +9,8 @@ import (
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
+
+	"tgagent/internal/core"
 )
 
 // ReadOnlyTool may be implemented by tool.BaseTool wrappers to indicate
@@ -171,11 +173,75 @@ func isToolFailureOutput(out string, err error) bool {
 	if err != nil {
 		return true
 	}
-	return strings.Contains(out, "[tool error:") || strings.HasPrefix(strings.TrimSpace(out), "InputValidationError:")
+	return strings.Contains(out, "[tool error") || strings.Contains(out, "[failed-action]") ||
+		strings.HasPrefix(strings.TrimSpace(out), "InputValidationError:")
 }
 
 const bashShortCircuitMsg = "Not run: the command before it in this step failed"
 
+// toolLedger returns the per-run G3 ledger, creating it on first
+// use (middleware built outside newAgent in tests).
+func (mw *loopMiddleware) toolLedger() *toolCallLedger {
+	mw.mu.Lock()
+	defer mw.mu.Unlock()
+	if mw.ledger == nil {
+		mw.ledger = newToolCallLedger()
+	}
+	return mw.ledger
+}
+
+// degradeEmitter returns the observability callback for G3 events:
+// one runner event per classification/retry/block, carrying only
+// tool/class/action/attempts (never argument values). The CTRB
+// benchadapter turns these into its side log.
+func (mw *loopMiddleware) degradeEmitter(ctx context.Context, toolName string) func(string, toolErrorClass, int) {
+	if mw.runner == nil {
+		return nil
+	}
+	acct := accountIDFromContext(ctx)
+	return func(action string, class toolErrorClass, attempts int) {
+		mw.runner.emit(acct, "tool_degrade",
+			"tool="+toolName+" action="+action+" class="+string(class)+
+				" attempts="+itoa(attempts))
+	}
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	var b [12]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		b[i] = '-'
+	}
+	return string(b[i:])
+}
+
+// currentIteration is the model-step index used by the ledger's
+// same-step duplicate-mutation allowance.
+func (mw *loopMiddleware) currentIteration() int {
+	mw.mu.Lock()
+	defer mw.mu.Unlock()
+	return mw.iteration
+}
+
+// WrapInvokableToolCall wraps every tool execution in the run:
+// step ordering, argument normalization (provider value-tag
+// stripping + schema type coercion, see core.NormalizeToolArgsJSON),
+// and conversion of tool execution errors into model-readable tool
+// results so one failed call never aborts the whole run — the model
+// sees the error and can fix its arguments and retry.
 func (mw *loopMiddleware) WrapInvokableToolCall(
 	ctx context.Context,
 	endpoint adk.InvokableToolCallEndpoint,
@@ -186,29 +252,41 @@ func (mw *loopMiddleware) WrapInvokableToolCall(
 	}
 	mw.mu.Lock()
 	sc := mw.currentStep
+	schemaJSON := mw.toolSchemas[tCtx.Name]
 	mw.mu.Unlock()
-	if sc == nil {
-		return endpoint, nil
-	}
 	return func(callCtx context.Context, argumentsInJSON string, opts ...tool.Option) (string, error) {
-		slot := sc.waitTurn(callCtx, tCtx.CallID)
-		if slot != nil {
-			defer slot.finish()
+		if sc != nil {
+			slot := sc.waitTurn(callCtx, tCtx.CallID)
+			if slot != nil {
+				defer slot.finish()
+			}
 		}
 		if callCtx.Err() != nil {
 			return "", callCtx.Err()
 		}
-		if tCtx.Name == "bash" && sc.bashFailed.Load() {
+		if tCtx.Name == "bash" && sc != nil && sc.bashFailed.Load() {
 			return bashShortCircuitMsg, nil
 		}
-		out, err := endpoint(callCtx, argumentsInJSON, opts...)
-		if tCtx.Name == "bash" && isToolFailureOutput(out, err) {
+		argumentsInJSON = core.NormalizeToolArgsJSON(argumentsInJSON, schemaJSON)
+		// G3 degradation: classification, bounded transient retry
+		// (read-only only), structured failed-action results,
+		// identical-repeat and duplicate side-effect guards.
+		out, err := executeWithDegradation(callCtx, mw.toolLedger(),
+			tCtx.Name, argumentsInJSON, schemaJSON,
+			mw.readOnlyMap[tCtx.Name], mw.currentIteration(),
+			mw.degradeEmitter(callCtx, tCtx.Name),
+			func(c context.Context, args string) (string, error) {
+				return endpoint(c, args, opts...)
+			})
+		if tCtx.Name == "bash" && sc != nil && isToolFailureOutput(out, err) {
 			sc.bashFailed.Store(true)
 		}
 		return out, err
 	}, nil
 }
 
+// WrapEnhancedInvokableToolCall is WrapInvokableToolCall for
+// multimodal (enhanced) tools.
 func (mw *loopMiddleware) WrapEnhancedInvokableToolCall(
 	ctx context.Context,
 	endpoint adk.EnhancedInvokableToolCallEndpoint,
@@ -219,18 +297,48 @@ func (mw *loopMiddleware) WrapEnhancedInvokableToolCall(
 	}
 	mw.mu.Lock()
 	sc := mw.currentStep
+	schemaJSON := mw.toolSchemas[tCtx.Name]
 	mw.mu.Unlock()
-	if sc == nil {
-		return endpoint, nil
-	}
 	return func(callCtx context.Context, toolArgument *schema.ToolArgument, opts ...tool.Option) (*schema.ToolResult, error) {
-		slot := sc.waitTurn(callCtx, tCtx.CallID)
-		if slot != nil {
-			defer slot.finish()
+		if sc != nil {
+			slot := sc.waitTurn(callCtx, tCtx.CallID)
+			if slot != nil {
+				defer slot.finish()
+			}
 		}
 		if callCtx.Err() != nil {
 			return nil, callCtx.Err()
 		}
-		return endpoint(callCtx, toolArgument, opts...)
+		if toolArgument != nil && toolArgument.Text != "" {
+			normalized := core.NormalizeToolArgsJSON(toolArgument.Text, schemaJSON)
+			if normalized != toolArgument.Text {
+				cp := *toolArgument
+				cp.Text = normalized
+				toolArgument = &cp
+			}
+		}
+		res, err := endpoint(callCtx, toolArgument, opts...)
+		if err == nil || callCtx.Err() != nil {
+			return res, err
+		}
+		// G3: classify + structured failed-action record (enhanced
+		// tools get no auto-retry: results are multimodal and the
+		// side-effect profile is unknown here).
+		class, detail, _ := detectToolFailure("", err)
+		argsText := ""
+		if toolArgument != nil {
+			argsText = toolArgument.Text
+		}
+		mw.toolLedger().recordFailure(tCtx.Name, argsText, !mw.readOnlyMap[tCtx.Name], class, detail, 1)
+		if emit := mw.degradeEmitter(callCtx, tCtx.Name); emit != nil {
+			emit("classified", class, 1)
+		}
+		text := structuredToolFailure(tCtx.Name, argsText, class, 1, detail, !mw.readOnlyMap[tCtx.Name])
+		parts := []schema.ToolOutputPart{}
+		if res != nil {
+			parts = append(parts, res.Parts...)
+		}
+		parts = append(parts, schema.ToolOutputPart{Type: schema.ToolPartTypeText, Text: text})
+		return &schema.ToolResult{Parts: parts}, nil
 	}, nil
 }

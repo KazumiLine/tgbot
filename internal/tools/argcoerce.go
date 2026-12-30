@@ -2,131 +2,28 @@ package tools
 
 import (
 	"encoding/json"
-	"strconv"
 	"strings"
+
+	"tgagent/internal/core"
 )
 
 // normalizeToolArgs makes model-produced tool arguments lenient before
-// validation and execution:
-//   - arguments delivered as a JSON string (possibly double-encoded) that
-//     contains an object are unwrapped into that object;
-//   - for each property declared in the tool schema, numeric strings are
-//     coerced to integers/numbers, numbers/bools are coerced to strings,
-//     and "true"/"false" strings are coerced to booleans.
+// validation and execution. It delegates to the single normalization
+// path, core.NormalizeToolArgsJSON, which:
+//   - unwraps arguments delivered as a JSON string (possibly
+//     double-encoded) that contains an object;
+//   - strips provider value-tag artifacts from string values;
+//   - for each property declared in the tool schema, coerces numeric
+//     strings to integers/numbers, numbers/bools to strings, and
+//     "true"/"false" strings to booleans.
 //
 // It returns the normalized JSON and whether anything changed.
 func normalizeToolArgs(spec Spec, raw json.RawMessage) (json.RawMessage, bool) {
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" {
+	norm := core.NormalizeToolArgsJSON(string(raw), spec.Schema)
+	if norm == string(raw) {
 		return raw, false
 	}
-	changed := false
-	// Unwrap string-encoded arguments, up to 3 layers.
-	for i := 0; i < 3 && strings.HasPrefix(trimmed, "\""); i++ {
-		var inner string
-		if json.Unmarshal([]byte(trimmed), &inner) != nil {
-			break
-		}
-		inner = strings.TrimSpace(inner)
-		if !strings.HasPrefix(inner, "{") && !strings.HasPrefix(inner, "\"") {
-			break
-		}
-		trimmed = inner
-		changed = true
-	}
-	var obj map[string]any
-	if !strings.HasPrefix(trimmed, "{") || json.Unmarshal([]byte(trimmed), &obj) != nil || obj == nil {
-		if changed {
-			return json.RawMessage(trimmed), true
-		}
-		return raw, false
-	}
-	types := schemaPropertyTypes(spec.Schema)
-	for k, want := range types {
-		v, ok := obj[k]
-		if !ok || v == nil {
-			continue
-		}
-		if nv, did := coerceValue(v, want); did {
-			obj[k] = nv
-			changed = true
-		}
-	}
-	if !changed {
-		return raw, false
-	}
-	b, err := json.Marshal(obj)
-	if err != nil {
-		return raw, false
-	}
-	return b, true
-}
-
-func schemaPropertyTypes(schemaJSON string) map[string]string {
-	out := map[string]string{}
-	if strings.TrimSpace(schemaJSON) == "" {
-		return out
-	}
-	var s struct {
-		Properties map[string]struct {
-			Type any `json:"type"`
-		} `json:"properties"`
-	}
-	if json.Unmarshal([]byte(schemaJSON), &s) != nil {
-		return out
-	}
-	for k, p := range s.Properties {
-		switch t := p.Type.(type) {
-		case string:
-			out[k] = t
-		case []any:
-			for _, x := range t {
-				if xs, ok := x.(string); ok && xs != "null" {
-					out[k] = xs
-					break
-				}
-			}
-		}
-	}
-	return out
-}
-
-func coerceValue(v any, want string) (any, bool) {
-	switch want {
-	case "integer":
-		if s, ok := v.(string); ok {
-			t := strings.TrimSpace(s)
-			if n, err := strconv.ParseInt(t, 10, 64); err == nil {
-				return n, true
-			}
-			if f, err := strconv.ParseFloat(t, 64); err == nil && f == float64(int64(f)) {
-				return int64(f), true
-			}
-		}
-	case "number":
-		if s, ok := v.(string); ok {
-			if f, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil {
-				return f, true
-			}
-		}
-	case "string":
-		switch x := v.(type) {
-		case float64:
-			return strconv.FormatFloat(x, 'f', -1, 64), true
-		case bool:
-			return strconv.FormatBool(x), true
-		}
-	case "boolean":
-		if s, ok := v.(string); ok {
-			switch strings.ToLower(strings.TrimSpace(s)) {
-			case "true":
-				return true, true
-			case "false":
-				return false, true
-			}
-		}
-	}
-	return v, false
+	return json.RawMessage(norm), true
 }
 
 // lenientAdvertisedSchema returns the tool schema as advertised to the model
@@ -186,4 +83,33 @@ func relaxSchemaTypes(node any) bool {
 		}
 	}
 	return changed
+}
+
+func schemaPropertyTypes(schemaJSON string) map[string]string {
+	out := map[string]string{}
+	if strings.TrimSpace(schemaJSON) == "" {
+		return out
+	}
+	var s struct {
+		Properties map[string]struct {
+			Type any `json:"type"`
+		} `json:"properties"`
+	}
+	if json.Unmarshal([]byte(schemaJSON), &s) != nil {
+		return out
+	}
+	for k, p := range s.Properties {
+		switch t := p.Type.(type) {
+		case string:
+			out[k] = t
+		case []any:
+			for _, x := range t {
+				if xs, ok := x.(string); ok && xs != "null" {
+					out[k] = xs
+					break
+				}
+			}
+		}
+	}
+	return out
 }

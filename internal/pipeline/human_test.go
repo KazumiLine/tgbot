@@ -222,3 +222,33 @@ func TestDefaultPacingZeroInTests(t *testing.T) {
 		}
 	}
 }
+
+func TestSplitBubblesBareCodeKeepsIndentation(t *testing.T) {
+	// Unfenced Python (CTRB f4-code-2 shape): <= 8 lines, no fence,
+	// indented return lines must survive verbatim in a single bubble.
+	clamp := "def clamp(x, lo, hi):\n    if x < lo:\n        return lo\n    if x > hi:\n        return hi\n    return x"
+	if got := SplitBubbles(clamp); len(got) != 1 || got[0] != clamp {
+		t.Fatalf("bare python should stay one bubble verbatim: %q", got)
+	}
+	oneLiner := "def clamp(x, lo, hi):\n    return max(lo, min(x, hi))"
+	if got := SplitBubbles(oneLiner); len(got) != 1 || got[0] != oneLiner {
+		t.Fatalf("bare python one-liner: %q", got)
+	}
+	snippet := "if x > 10:\n    print(x)"
+	if got := SplitBubbles(snippet); len(got) != 1 || got[0] != snippet {
+		t.Fatalf("bare if/print snippet: %q", got)
+	}
+	// Casual chat still splits into bubbles.
+	if got := SplitBubbles("今天有點忙\n晚點再跟你說"); len(got) != 2 {
+		t.Fatalf("casual lines should still split: %q", got)
+	}
+	// Indented prose is not code: no strong code line, still casual.
+	prose := "重點如下\n    明天要交報告\n    後天要開會"
+	if got := SplitBubbles(prose); len(got) != 3 {
+		t.Fatalf("indented prose should stay casual bubbles: %q", got)
+	}
+	proseEN := "please remember\n    return the book tomorrow\n    call me when you are free"
+	if got := SplitBubbles(proseEN); len(got) != 3 {
+		t.Fatalf("indented english prose should stay casual bubbles: %q", got)
+	}
+}

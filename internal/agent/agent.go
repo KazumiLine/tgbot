@@ -3,6 +3,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -85,12 +86,12 @@ type ToolRegistry interface {
 
 // Profile is a model provider configuration (API key already decrypted).
 type Profile struct {
-	ID          string
-	Name        string
-	Provider    string // openai | anthropic | gemini | ollama
-	BaseURL     string
-	Model       string
-	APIKey      string
+	ID              string
+	Name            string
+	Provider        string // openai | anthropic | gemini | ollama
+	BaseURL         string
+	Model           string
+	APIKey          string
 	Temperature     float32
 	MaxTokens       int
 	FallbackProfile *Profile
@@ -265,82 +266,140 @@ func (a *chatAgent) Run(ctx context.Context, accountID string, history []*Messag
 	r := a.runner
 	ctx = withAccountID(ctx, accountID)
 	r.emit(accountID, "run_start", fmt.Sprintf("model=%s history=%d", a.profile.Model, len(history)))
-	runner := adk.NewRunner(ctx, adk.RunnerConfig{Agent: a.adk, EnableStreaming: false})
-	iter := runner.Run(ctx, history)
 	var last string
 	var usage Usage
 	toolCalls := 0
 	var stopReason string
-	for {
-		ev, ok := iter.Next()
-		if !ok {
-			break
-		}
-		if ev.Err != nil {
-			if isMaxIterationsErr(ev.Err) && a.baseModel != nil {
-				// Belt-and-suspenders graceful finish: never fail silently on
-				// max iterations. Run one final tool-less model call over the
-				// captured trace so the user gets a direct answer.
-				trace, _ := a.mw.snapshot()
-				if len(trace) == 0 {
-					trace = make([]*schema.Message, 0, len(history)+1)
-					if strings.TrimSpace(a.instruction) != "" {
-						trace = append(trace, schema.SystemMessage(a.instruction))
+	attemptHistory := history
+	for attempt := 0; ; attempt++ {
+		runner := adk.NewRunner(ctx, adk.RunnerConfig{Agent: a.adk, EnableStreaming: false})
+		iter := runner.Run(ctx, attemptHistory)
+		attemptLast := ""
+		var rejection string // provider tool-call rejection detail, if this attempt hit one
+		wrappedUp := false
+		for {
+			ev, ok := iter.Next()
+			if !ok {
+				break
+			}
+			if ev.Err != nil {
+				if isMaxIterationsErr(ev.Err) && a.baseModel != nil {
+					// Belt-and-suspenders graceful finish: never fail silently on
+					// max iterations. Run one final tool-less model call over the
+					// captured trace so the user gets a direct answer.
+					trace, _ := a.mw.snapshot()
+					if len(trace) == 0 {
+						trace = make([]*schema.Message, 0, len(attemptHistory)+1)
+						if strings.TrimSpace(a.instruction) != "" {
+							trace = append(trace, schema.SystemMessage(a.instruction))
+						}
+						trace = append(trace, attemptHistory...)
 					}
-					trace = append(trace, history...)
+					trace = append(trace, schema.UserMessage(
+						"[escaped: system-reminder>You have reached the maximum tool-call iterations for this turn. "+
+							"Do NOT call any tools. Summarize what you have already found and answer the user directly. "+
+							"If a venue, table, operator, or entity name could not be matched in the DB or logs, "+
+							"tell the user what you searched and ask them to clarify which target they mean.[escaped: /system-reminder>"))
+					r.emit(accountID, "graceful_wrapup", "reason=step_limit fallback=final_generate")
+					out, ferr := a.baseModel.Generate(ctx, trace)
+					if ferr == nil && out != nil {
+						if out.ResponseMeta != nil && out.ResponseMeta.Usage != nil {
+							usage.Prompt += out.ResponseMeta.Usage.PromptTokens
+							usage.Completion += out.ResponseMeta.Usage.CompletionTokens
+							usage.Cached += out.ResponseMeta.Usage.PromptTokenDetails.CachedTokens
+						}
+						// Detect a provider tool rejection before outgoing
+						// sanitizing, which strips tool-error lines.
+						if _, raw := core.ExtractInnerThoughts(out.Content, ""); isProviderToolErrorText(raw) {
+							attemptLast = strings.TrimSpace(raw)
+						} else if cleaned := core.SanitizeOutgoingText(out.Content); cleaned != "" {
+							attemptLast = cleaned
+						}
+						stopReason = "step_limit"
+						wrappedUp = true
+						break
+					}
 				}
-				trace = append(trace, schema.UserMessage(
-					"<system-reminder>You have reached the maximum tool-call iterations for this turn. "+
-						"Do NOT call any tools. Summarize what you have already found and answer the user directly. "+
-						"If a venue, table, operator, or entity name could not be matched in the DB or logs, "+
-						"tell the user what you searched and ask them to clarify which target they mean.</system-reminder>"))
-				r.emit(accountID, "graceful_wrapup", "reason=step_limit fallback=final_generate")
-				out, ferr := a.baseModel.Generate(ctx, trace)
-				if ferr == nil && out != nil {
-					if out.ResponseMeta != nil && out.ResponseMeta.Usage != nil {
-						usage.Prompt += out.ResponseMeta.Usage.PromptTokens
-						usage.Completion += out.ResponseMeta.Usage.CompletionTokens
-						usage.Cached += out.ResponseMeta.Usage.PromptTokenDetails.CachedTokens
-					}
-					if cleaned := core.SanitizeOutgoingText(out.Content); cleaned != "" {
-						last = cleaned
-					}
-					stopReason = "step_limit"
+				if ctx.Err() == nil && isToolCallRejectionErr(ev.Err) {
+					// Provider rejected a tool call's arguments: feed the
+					// rejection back to the model and re-run (bounded below)
+					// instead of aborting the turn.
+					rejection = ev.Err.Error()
 					break
 				}
+				r.emit(accountID, "run_error", ev.Err.Error())
+				return nil, ev.Err
 			}
-			r.emit(accountID, "run_error", ev.Err.Error())
-			return nil, ev.Err
-		}
-		if ev.Output == nil || ev.Output.MessageOutput == nil {
-			continue
-		}
-		msg, err := ev.Output.MessageOutput.GetMessage()
-		if err != nil || msg == nil {
-			continue
-		}
-		if msg.ResponseMeta != nil && msg.ResponseMeta.Usage != nil {
-			usage.Prompt += msg.ResponseMeta.Usage.PromptTokens
-			usage.Completion += msg.ResponseMeta.Usage.CompletionTokens
-			usage.Cached += msg.ResponseMeta.Usage.PromptTokenDetails.CachedTokens
-		}
-		if msg.Role == schema.Tool {
-			toolCalls++
-		}
-		if msg.Role == schema.Assistant && strings.TrimSpace(msg.Content) != "" {
-			cleaned := core.SanitizeOutgoingText(msg.Content)
-			if cleaned != "" {
-				last = cleaned
-				if len(msg.ToolCalls) > 0 {
-					if h := runHooksFromContext(ctx); h != nil && h.OnProgressText != nil && !h.Background {
-						h.OnProgressText(ctx, cleaned)
+			if ev.Output == nil || ev.Output.MessageOutput == nil {
+				continue
+			}
+			msg, err := ev.Output.MessageOutput.GetMessage()
+			if err != nil || msg == nil {
+				continue
+			}
+			if msg.ResponseMeta != nil && msg.ResponseMeta.Usage != nil {
+				usage.Prompt += msg.ResponseMeta.Usage.PromptTokens
+				usage.Completion += msg.ResponseMeta.Usage.CompletionTokens
+				usage.Cached += msg.ResponseMeta.Usage.PromptTokenDetails.CachedTokens
+			}
+			if msg.Role == schema.Tool {
+				toolCalls++
+			}
+			if msg.Role == schema.Assistant && strings.TrimSpace(msg.Content) != "" {
+				// Detect a provider tool rejection before outgoing
+				// sanitizing, which strips tool-error lines; otherwise
+				// the rejection would vanish and recovery never runs.
+				_, raw := core.ExtractInnerThoughts(msg.Content, "")
+				cleaned := core.SanitizeOutgoingText(msg.Content)
+				if isProviderToolErrorText(raw) {
+					attemptLast = strings.TrimSpace(raw)
+				} else if cleaned != "" {
+					attemptLast = cleaned
+					if len(msg.ToolCalls) > 0 && !isProviderToolErrorText(cleaned) {
+						if h := runHooksFromContext(ctx); h != nil && h.OnProgressText != nil && !h.Background {
+							h.OnProgressText(ctx, cleaned)
+						}
 					}
 				}
 			}
 		}
+		if rejection == "" && !wrappedUp && isProviderToolErrorText(attemptLast) {
+			// The provider returned its tool rejection as the assistant
+			// message itself; that text must never become the reply.
+			rejection = attemptLast
+		}
+		if rejection == "" {
+			last = attemptLast
+			break
+		}
+		if attempt >= maxToolErrorRecoveries || ctx.Err() != nil {
+			r.emit(accountID, "tool_error_recovery_exhausted",
+				fmt.Sprintf("attempts=%d class=%s", attempt+1, classifyToolErrorText(rejection)))
+			var trace []*Message
+			if a.mw != nil {
+				trace, _ = a.mw.snapshot()
+			}
+			last = toolErrorExhaustedText(trace)
+			stopReason = "tool_error_recovery_exhausted"
+			break
+		}
+		r.emit(accountID, "tool_error_recovery",
+			fmt.Sprintf("attempt=%d class=%s", attempt+1, classifyToolErrorText(rejection)))
+		var trace []*Message
+		if a.mw != nil {
+			trace, _ = a.mw.snapshot()
+		}
+		attemptHistory = toolErrorRetryHistory(trace, attemptHistory, rejection)
 	}
 	if stopReason == "" && a.mw != nil {
 		_, stopReason = a.mw.snapshot()
+	}
+	if isProviderToolErrorText(last) {
+		// Safety net: no path may surface the provider error verbatim.
+		last = toolErrorFallbackText
+		if stopReason == "" {
+			stopReason = "tool_error_recovery_exhausted"
+		}
 	}
 	if r.OnUsage != nil {
 		r.OnUsage(accountID, a.profile, usage)
@@ -401,6 +460,34 @@ func buildKnownToolNames(tools []Tool) map[string]bool {
 	return m
 }
 
+// buildToolSchemas caches each tool's parameter JSON schema by name
+// for argument normalization before execution. Tools without a
+// schema (or whose schema cannot be rendered) are simply absent:
+// tag stripping still applies, type coercion does not.
+func buildToolSchemas(tools []Tool) map[string]string {
+	m := make(map[string]string, len(tools))
+	ctx := context.Background()
+	for _, t := range tools {
+		if t == nil {
+			continue
+		}
+		info, err := t.Info(ctx)
+		if err != nil || info == nil || info.ParamsOneOf == nil {
+			continue
+		}
+		js, err := info.ParamsOneOf.ToJSONSchema()
+		if err != nil || js == nil {
+			continue
+		}
+		raw, err := json.Marshal(js)
+		if err != nil {
+			continue
+		}
+		m[info.Name] = string(raw)
+	}
+	return m
+}
+
 func buildToolNameMap(tools []Tool) map[string]tool.BaseTool {
 	m := make(map[string]tool.BaseTool, len(tools))
 	ctx := context.Background()
@@ -446,7 +533,17 @@ func makeUnknownToolHandler(mw *loopMiddleware) func(context.Context, string, st
 					if args == "" {
 						args = "{}"
 					}
-					out, err := inv.InvokableRun(ctx, args)
+					// The unknown handler bypasses the tool-call
+					// middleware, so argument normalization and G3
+					// degradation happen here too.
+					args = core.NormalizeToolArgsJSON(args, mw.toolSchemas[target])
+					out, err := executeWithDegradation(ctx, mw.toolLedger(),
+						target, args, mw.toolSchemas[target],
+						mw.readOnlyMap[target], mw.currentIteration(),
+						mw.degradeEmitter(ctx, target),
+						func(c context.Context, a string) (string, error) {
+							return inv.InvokableRun(c, a)
+						})
 					if err != nil {
 						return out, err
 					}
@@ -454,7 +551,13 @@ func makeUnknownToolHandler(mw *loopMiddleware) func(context.Context, string, st
 				}
 			}
 		}
-		return unknownToolRefusal(name)
+		// G3 unavailable: explicit do-not-retry + switch-path record.
+		refusal, _ := unknownToolRefusal(name)
+		mw.toolLedger().recordFailure(name, input, true, toolErrUnavailable, refusal, 1)
+		if emit := mw.degradeEmitter(ctx, name); emit != nil {
+			emit("classified", toolErrUnavailable, 1)
+		}
+		return refusal + "\n" + structuredToolFailure(name, input, toolErrUnavailable, 1, refusal, true), nil
 	}
 }
 
@@ -488,6 +591,8 @@ func (r *Runner) newAgent(ctx context.Context, p Profile, instruction string,
 		readOnlyMap:                  buildReadOnlyMap(tools),
 		knownTools:                   buildKnownToolNames(tools),
 		toolsByName:                  buildToolNameMap(tools),
+		toolSchemas:                  buildToolSchemas(tools),
+		ledger:                       newToolCallLedger(),
 	}
 	ag, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
 		Name: "tgagent", Description: "Telegram agent",

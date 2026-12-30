@@ -145,6 +145,13 @@ type loopMiddleware struct {
 	readOnlyMap   map[string]bool
 	knownTools    map[string]bool
 	toolsByName   map[string]tool.BaseTool
+	// toolSchemas caches each tool's parameter JSON schema, used to
+	// normalize argument types before execution (toolrecovery.go).
+	toolSchemas map[string]string
+	// ledger is the per-run tool call ledger for G3 degradation
+	// (tooldegrade.go): failed-action records, identical-repeat and
+	// duplicate side-effect guards. Lazily created via toolLedger().
+	ledger *toolCallLedger
 
 	mu                   sync.Mutex
 	iteration            int
