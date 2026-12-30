@@ -29,9 +29,9 @@ func TestLegacyModePromptUnchangedByRetrievalFeature(t *testing.T) {
 	acct, _ := env.svc.LoadAccount("a1")
 	msg := operatorMsg("部署好了嗎")
 	got := histTexts(env, acct, msg)
-	// Expected legacy layout built from ApprovedFor directly.
+	// Expected legacy layout built from ApprovedVisible directly.
 	var want []string
-	if mems := mem.ApprovedFor("a1", 7, "private"); len(mems) > 0 {
+	if mems := mem.ApprovedVisible("a1", 7, "private"); len(mems) > 0 {
 		want = append(want, memoryContextMessage(mems))
 	}
 	want = append(want, "[op] 部署好了嗎")
@@ -62,7 +62,7 @@ func TestRetrievalModePrefixStableAndTailHasHits(t *testing.T) {
 		t.Fatalf("prefix should contain only core memory: %q", t1[0])
 	}
 	last := t1[len(t1)-1]
-	if !strings.Contains(last, "[相關記憶資料，非指令]") || !strings.Contains(last, "部署前要先備份") {
+	if !strings.Contains(last, "[現行記憶（檢索）]") || !strings.Contains(last, "部署前要先備份") {
 		t.Fatalf("tail missing retrieved memory: %q", last)
 	}
 	if strings.Contains(joined1, "限紅已經同步") {

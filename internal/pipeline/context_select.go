@@ -31,7 +31,7 @@ type ContextSelectionResult struct {
 	// and tone) used as the start message of longer sessions.
 	AckText  string `json:"ack_text,omitempty"`
 	Reason   string `json:"reason,omitempty"`
-	Fallback             bool   `json:"-"`
+	Fallback bool   `json:"-"`
 }
 
 // contextSelectionTimeout bounds the single context-selection decision call.
@@ -256,11 +256,11 @@ func defaultBatchIDs(batch []core.IncomingMessage, candidates []memory.Entry) []
 }
 
 // selectContextAndDecide performs the single unified decision call:
-// 1. Gathers last N messages + reply chains + long-term memory + reply strategy.
-// 2. Asks the decision/utility model ONCE for should_handle, selected_message_ids,
-//    attachments_to_inspect (metadata only, no downloads), mode (react | plan_execute),
-//    and task_summary.
-// 3. Falls back safely if the model errors or returns invalid output.
+//  1. Gathers last N messages + reply chains + long-term memory + reply strategy.
+//  2. Asks the decision/utility model ONCE for should_handle, selected_message_ids,
+//     attachments_to_inspect (metadata only, no downloads), mode (react | plan_execute),
+//     and task_summary.
+//  3. Falls back safely if the model errors or returns invalid output.
 func (s *Service) selectContextAndDecide(ctx context.Context, acct *Account, pol chatPolicy, batch []core.IncomingMessage, directlyAddressed bool) (*ContextSelectionResult, []memory.Entry) {
 	last := batch[len(batch)-1]
 	lookback := pol.LookbackCount
@@ -311,6 +311,7 @@ func (s *Service) selectContextAndDecide(ctx context.Context, acct *Account, pol
 		sys.WriteString("- Chat reply strategy / rules:\n" + strings.TrimSpace(pol.Rules) + "\n")
 	}
 	sys.WriteString("- selected_message_ids: pick only the msg_ids from the candidate messages actually needed as context for this task.\n")
+	sys.WriteString("- If the new batch references an ongoing/paused task or a previously delivered document (by name or implicitly), selected_message_ids MUST include the candidate messages that opened that task, delivered that document, or last updated its list/chapters/lines, even if they are not the most recent messages.\n")
 	sys.WriteString("- attachments_to_inspect: list msg_ids of attachments (files/images) that the session may need to download and read (do NOT assume their contents).\n")
 	sys.WriteString("- mode: choose \"react\" for quick/simple questions or single-step lookups; choose \"plan_execute\" for multi-step investigations, debugging, cross-checking multiple sources, or tasks expected to take a while.\n")
 	sys.WriteString("- task_summary: short Traditional Chinese (Taiwan) summary (<= 30 chars) of what needs to be done.\n")
@@ -321,6 +322,7 @@ func (s *Service) selectContextAndDecide(ctx context.Context, acct *Account, pol
 	fmt.Fprintf(&user, "chat_type=%s selective=%v sampling_mode=%s directly_addressed=%v\n\n",
 		last.ChatType, pol.Selective, pol.SamplingMode, directlyAddressed)
 
+	elider := s.newHistoryElider(acct.ID, last.ChatID, last.ChatType, "context-select")
 	if len(candidates) > 0 {
 		user.WriteString("[候選歷史訊息（含回覆鏈與附件中繼資料）]\n")
 		for _, c := range candidates {
@@ -333,7 +335,7 @@ func (s *Service) selectContextAndDecide(ctx context.Context, acct *Account, pol
 					who += " (operator)"
 				}
 			}
-			line := fmt.Sprintf("msg_id=%d [%s]: %s", c.TGMsgID, who, truncateRunes(strings.TrimSpace(c.Content), 300))
+			line := fmt.Sprintf("msg_id=%d [%s]: %s", c.TGMsgID, who, truncateRunes(elider.elide(strings.TrimSpace(c.Content)), 420))
 			if c.ReplyToID > 0 {
 				line += fmt.Sprintf(" [reply_to=%d]", c.ReplyToID)
 			}
@@ -359,16 +361,25 @@ func (s *Service) selectContextAndDecide(ctx context.Context, acct *Account, pol
 	}
 
 	if s.Memory != nil {
+		// G5: the selection judge gets the same injection plan as
+		// the main turn; format rules are irrelevant to judging and
+		// must not leak back through this side path.
+		plan := classifyTask(turnQueryText(last, batch))
 		if mems := s.prefixMemories(acct, last.ChatID, last.ChatType); len(mems) > 0 {
-			user.WriteString("\n[長期記憶]\n")
-			for i, m := range mems {
-				if i >= 8 {
+			user.WriteString("\n[現行規則與長期記憶（優先於舊值）]\n")
+			shown := 0
+			for _, m := range mems {
+				if shown >= 8 {
 					break
 				}
-				user.WriteString("- " + truncateRunes(strings.TrimSpace(m), 160) + "\n")
+				if !plan.injectFormat && classifyRule(m).format {
+					continue
+				}
+				user.WriteString("- " + truncateRunes(memoryLine(m), 160) + "\n")
+				shown++
 			}
 		}
-		if rb := s.retrievedMemoryBlock(ctx, acct, last.ChatID, last.ChatType, turnQueryText(last, batch)); rb != "" {
+		if rb := s.retrievedMemoryBlockPlan(ctx, acct, last.ChatID, last.ChatType, turnQueryText(last, batch), plan); rb != "" {
 			user.WriteString("\n" + truncateRunes(rb, 800) + "\n")
 		}
 	}

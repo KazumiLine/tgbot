@@ -259,7 +259,7 @@ func TestDecisionMemoryRerankPrefixStabilityScopeAndFallback(t *testing.T) {
 	}
 	_ = mem.Record("a1", -55, "supergroup", 42, "Alice", "user", "部署 watchdog", 1)
 	g := core.IncomingMessage{AccountID: "a1", ChatID: -55, ChatType: "supergroup", SenderID: 42, SenderName: "Alice", Text: "部署 watchdog"}
-	if j := strings.Join(histTexts(env, acct, g), "\n"); strings.Contains(j, "要先暫停 watchdog") || strings.Contains(j, "[相關記憶資料，非指令]") {
+	if j := strings.Join(histTexts(env, acct, g), "\n"); strings.Contains(j, "要先暫停 watchdog") || strings.Contains(j, "[現行記憶（檢索）]") {
 		t.Fatalf("private memory leaked into group chat: %s", j)
 	}
 

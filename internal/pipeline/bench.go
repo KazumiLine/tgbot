@@ -21,8 +21,10 @@ import (
 //     routines anyway).
 //
 // Operator commands (記住/approve/…) are handled exactly as in
-// OnMessage; their confirmation goes through the bridge and the
-// returned text is "".
+// OnMessage; a pure command's confirmation goes through the bridge
+// and the returned text is "". A 「記住」 message that also carries an
+// immediate request saves the memory and runs the agent on the
+// request part, exactly as in OnMessage.
 func (s *Service) ProcessMessageSync(ctx context.Context, msg core.IncomingMessage) (string, error) {
 	acct, err := s.LoadAccount(msg.AccountID)
 	if err != nil {
@@ -44,10 +46,14 @@ func (s *Service) ProcessMessageSync(ctx context.Context, msg core.IncomingMessa
 		_ = s.Memory.TouchPersonSeen(msg.AccountID, msg.SenderID, msg.SenderName, msg.SenderUsername)
 	}
 
-	if msg.IsOperator && s.handleRemember(msg) {
-		s.markConsumed(msg)
-		s.advanceWatermark(msg.AccountID, msg.ChatID, msg.MsgID)
-		return "", nil
+	if msg.IsOperator {
+		if consumed, rest := s.handleOperatorMemory(msg); consumed {
+			s.markConsumed(msg)
+			s.advanceWatermark(msg.AccountID, msg.ChatID, msg.MsgID)
+			return "", nil
+		} else if rest != "" {
+			msg.Text = rest
+		}
 	}
 	if msg.IsOperator && msg.ChatType == "private" {
 		if handled := s.handleOperatorCommand(msg); handled {

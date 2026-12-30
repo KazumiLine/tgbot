@@ -174,10 +174,48 @@ func typingDuration(p PacingConfig, n int) time.Duration {
 
 var listLineRe = regexp.MustCompile(`^\s*(?:[-*•]|\d+[.)、]|#|>|\||` + "```" + `)`)
 
+// Bare (unfenced) code detection: a short snippet such as a Python
+// function has no code fence and may be <= 8 lines, so the list/long
+// checks below miss it and per-line trimming would eat its indentation.
+// A snippet counts as bare code only when it has at least one indented
+// line (the thing trimming would destroy) AND at least one strong code
+// line (def/func/class/import header, assignment/call, or a line ending
+// in ':'/'{'/';' with code symbols), so indented prose stays casual.
+var (
+	bareCodeHeaderRe = regexp.MustCompile(`^(def|func|function|class|import|from|package|public|private|protected|static|async|fn|impl|struct|interface|enum)\b`)
+	bareCodeAssignRe = regexp.MustCompile(`^[A-Za-z_$][\w$.]*(\(|\s*(:=|\+=|-=|\*=|/=|=))`)
+	bareCodeCtrlRe   = regexp.MustCompile(`^(if|elif|else|for|while|try|except|finally|with|switch|case|do)\b.*[:{]\s*$`)
+)
+
+func looksLikeBareCode(text string) bool {
+	indented, strong := 0, 0
+	for _, l := range strings.Split(text, "\n") {
+		trimmed := strings.TrimSpace(l)
+		if trimmed == "" {
+			continue
+		}
+		if l[0] == ' ' || l[0] == '\t' {
+			indented++
+		}
+		switch {
+		case bareCodeHeaderRe.MatchString(trimmed),
+			bareCodeAssignRe.MatchString(trimmed),
+			bareCodeCtrlRe.MatchString(trimmed),
+			strings.HasSuffix(trimmed, "{") || strings.HasSuffix(trimmed, "}"),
+			strings.Contains(trimmed, "=>") || strings.Contains(trimmed, "->"):
+			strong++
+		}
+	}
+	return indented >= 1 && strong >= 1
+}
+
 // looksStructured reports whether text is a report/list/code rather
 // than casual chat; structured text is sent as one message.
 func looksStructured(text string) bool {
 	if strings.Contains(text, ""+"```") || strings.Contains(text, "**") {
+		return true
+	}
+	if looksLikeBareCode(text) {
 		return true
 	}
 	n := 0

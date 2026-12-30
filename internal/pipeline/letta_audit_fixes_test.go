@@ -155,11 +155,11 @@ func TestInnerThoughtsStrippedBeforeTelegramSend(t *testing.T) {
 
 func TestHandleRememberWritesEditLogAndVersion(t *testing.T) {
 	env := newTestEnv(t)
-	handled := env.svc.handleRemember(core.IncomingMessage{
+	handled, rest := env.svc.handleOperatorMemory(core.IncomingMessage{
 		AccountID: "a1", ChatID: 7, ChatType: "private", SenderID: 7, SenderName: "op", Text: "記住 測試記憶內容",
 	})
-	if !handled {
-		t.Fatal("handleRemember returned false")
+	if !handled || rest != "" {
+		t.Fatalf("handleOperatorMemory = (%v, %q), want (true, \"\")", handled, rest)
 	}
 	logs, err := env.svc.LettaBlocks.ListEditLog("a1", 20)
 	if err != nil {

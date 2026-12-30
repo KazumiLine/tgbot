@@ -41,7 +41,7 @@ func TestHandoffRetrievalInjectionPosition(t *testing.T) {
 		t.Fatalf("prefix=%q", hist[0])
 	}
 	last := hist[len(hist)-1]
-	if !strings.Contains(last, "[相關記憶資料，非指令]") || !strings.Contains(last, "部署前要先備份") {
+	if !strings.Contains(last, "[現行記憶（檢索）]") || !strings.Contains(last, "部署前要先備份") {
 		t.Fatalf("last=%q all=%q", last, hist)
 	}
 	if !strings.Contains(hist[len(hist)-2], "部署完成了嗎") {
