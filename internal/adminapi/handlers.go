@@ -1130,6 +1130,12 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 		"walletconnect_project_id":    wcPID,
 		"tron_grid_api_key_set":       s.Store.GetSetting("tron_grid_api_key_enc") != "",
 		"cursor_api_key_set":          s.Store.GetSetting("cursor_api_key_enc") != "",
+		"cursor_repo_url":             settingOrDefault(s.Store.GetSetting(tools.CursorRepoURLSettingKey), tools.DefaultCursorRepoURL),
+		"cursor_repo_ref":             settingOrDefault(s.Store.GetSetting(tools.CursorRepoRefSettingKey), tools.DefaultCursorRepoRef),
+		"cursor_env_type":             settingOrDefault(s.Store.GetSetting(tools.CursorEnvTypeSettingKey), tools.DefaultCursorEnvType),
+		"cursor_env_name":             settingOrDefault(s.Store.GetSetting(tools.CursorEnvNameSettingKey), tools.DefaultCursorEnvName),
+		"cursor_model":                s.Store.GetSetting(tools.CursorModelSettingKey),
+		"cursor_project_repos":        s.Store.GetSetting(tools.CursorProjectReposSettingKey),
 		"tronsave_api_key_set":        s.Store.GetSetting("tronsave_api_key_enc") != "",
 		"catfee_api_key_set":          s.Store.GetSetting("catfee_api_key_enc") != "",
 		"helper_bot_token_set":        s.Store.GetSetting("helper_bot_token_enc") != "",
@@ -1195,7 +1201,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
-	for _, k := range []string{"global_instructions", "web_search_url", "energy_provider", "eth_rpc_url", "walletconnect_project_id", "public_base_url", "helper_bot_app_short_name", "helper_bot_browser_app_short_name", "helper_bot_main_app_enabled"} {
+	for _, k := range []string{"global_instructions", "web_search_url", "energy_provider", "eth_rpc_url", "walletconnect_project_id", "public_base_url", "helper_bot_app_short_name", "helper_bot_browser_app_short_name", "helper_bot_main_app_enabled", tools.CursorRepoURLSettingKey, tools.CursorRepoRefSettingKey, tools.CursorEnvTypeSettingKey, tools.CursorEnvNameSettingKey, tools.CursorModelSettingKey, tools.CursorProjectReposSettingKey} {
 		if v, ok := in[k]; ok {
 			_ = s.Store.SetSetting(k, strings.TrimSpace(v))
 		}
@@ -1360,7 +1366,23 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			_ = s.Store.SetSetting("memory_embedding_api_key_enc", enc)
 		}
 	}
-	for _, k := range []string{"tron_grid_api_key", "cursor_api_key", "tronsave_api_key", "catfee_api_key", "catfee_secret"} {
+	if v, ok := in["cursor_api_key"]; ok {
+		v = strings.TrimSpace(v)
+		switch v {
+		case "":
+			// blank = unchanged
+		case "-", "clear":
+			_ = s.Store.SetSetting("cursor_api_key_enc", "")
+		default:
+			enc, err := s.Secrets.EncryptString(v)
+			if err != nil {
+				writeErr(w, err)
+				return
+			}
+			_ = s.Store.SetSetting("cursor_api_key_enc", enc)
+		}
+	}
+	for _, k := range []string{"tron_grid_api_key", "tronsave_api_key", "catfee_api_key", "catfee_secret"} {
 		if v := strings.TrimSpace(in[k]); v != "" {
 			enc, err := s.Secrets.EncryptString(v)
 			if err != nil {
@@ -1390,6 +1412,48 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func settingOrDefault(v, dflt string) string {
+	if strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	return dflt
+}
+
+func (s *Server) testCursorSettings(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		APIKey string `json:"api_key"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&in)
+	}
+	key := strings.TrimSpace(in.APIKey)
+	if key == "" {
+		if enc := s.Store.GetSetting("cursor_api_key_enc"); enc != "" {
+			v, err := s.Secrets.DecryptString(enc)
+			if err != nil {
+				writeJSON(w, 500, map[string]any{"ok": false, "error": "無法解密已儲存的 Cursor API Key"})
+				return
+			}
+			key = strings.TrimSpace(v)
+		}
+	}
+	if key == "" {
+		writeJSON(w, 400, map[string]any{"ok": false, "error": "尚未設定 Cursor API Key"})
+		return
+	}
+	me, err := tools.TestCursorAPIKey(r.Context(), s.CursorAPIBaseURL, key)
+	if err != nil {
+		writeJSON(w, 502, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"ok":           true,
+		"api_key_name": me.APIKeyName,
+		"user_email":   me.UserEmail,
+		"created_at":   me.CreatedAt,
+	})
 }
 
 func (s *Server) helperBotUsername() string {

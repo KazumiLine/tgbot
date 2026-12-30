@@ -1016,11 +1016,22 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 			deps.Bridge = b
 		}
 	}
+	var batchMsgIDs []int
+	for _, bm := range opts.batch {
+		if bm.MsgID > 0 {
+			batchMsgIDs = append(batchMsgIDs, bm.MsgID)
+		}
+	}
 	tc := core.ToolContext{AccountID: acct.ID, ChatID: msg.ChatID, ChatType: msg.ChatType,
 		Initiator: initiator, SenderID: msg.SenderID, SenderName: msg.SenderName,
 		FullAccess: opts.fullAccess || msg.IsOperator,
 		ReadOnly:   opts.readOnly, RunID: runID,
-		UserText: s.cursorUserText(msg, opts)}
+		UserText:     s.cursorUserText(msg, opts),
+		TriggerMsgID: msg.MsgID,
+		ReplyToID:    msg.ReplyToID,
+		MediaPath:    msg.MediaPath,
+		MediaMIME:    msg.MediaMIME,
+		BatchMsgIDs:  batchMsgIDs}
 	// Handoff execution + tool narrowing selector injection.
 	depth := opts.handoffDepth
 	deps.HandoffDepth = depth
@@ -1150,6 +1161,21 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		case SessionModePlanExecute:
 			progress.startProgressMessage(ctx, opts.ackText, opts.taskSummary)
 		}
+	}
+	deps.OnCursorAgentLaunched = func(jobID, agentID, cursorRunID, agentURL string) {
+		if s.Jobs != nil && jobID == runID {
+			s.Jobs.SetCursorAgent(jobID, agentID, cursorRunID, agentURL)
+		}
+	}
+	deps.OnCursorNotice = func(nctx context.Context, rID, noticeText string) int {
+		if rID != runID || strings.TrimSpace(noticeText) == "" {
+			return 0
+		}
+		if progress != nil {
+			progress.sendOrEdit(nctx, noticeText, true)
+			return progress.currentMsgID()
+		}
+		return 0
 	}
 	hooks := &agent.RunHooks{
 		DrainSteering: opts.drainSteering,
@@ -1453,6 +1479,9 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 			_ = s.Memory.Record(acct.ID, msg.ChatID, msg.ChatType, 0, acct.Name, "assistant", text, sentID)
 			if sentID != 0 {
 				s.noteTurnReplied(acct.ID, msg.ChatID)
+				if s.Store != nil {
+					_ = s.Store.UpdateCursorAgentFinalMsgByJob(runID, sentID)
+				}
 			}
 		} else if progress.alreadySent(text) {
 			s.Store.LogChat("info", acct.ID, msg.ChatID, "final reply identical to progress line already sent; not resent")

@@ -168,6 +168,23 @@ CREATE TABLE IF NOT EXISTS agent_job_steps(
  is_error INTEGER NOT NULL DEFAULT 0,
  created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_agent_job_steps_job_seq ON agent_job_steps(job_id, seq);
+CREATE TABLE IF NOT EXISTS cursor_agents(
+ agent_id TEXT PRIMARY KEY,
+ job_id TEXT NOT NULL DEFAULT '',
+ account_id TEXT NOT NULL,
+ chat_id INTEGER NOT NULL DEFAULT 0,
+ run_id TEXT NOT NULL DEFAULT '',
+ agent_url TEXT NOT NULL DEFAULT '',
+ workspace TEXT NOT NULL DEFAULT '',
+ repo_url TEXT NOT NULL DEFAULT '',
+ status TEXT NOT NULL DEFAULT 'running',
+ trigger_msg_id INTEGER NOT NULL DEFAULT 0,
+ progress_msg_id INTEGER NOT NULL DEFAULT 0,
+ final_msg_id INTEGER NOT NULL DEFAULT 0,
+ prompt_preview TEXT NOT NULL DEFAULT '',
+ created_at TEXT NOT NULL,
+ updated_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_cursor_agents_chat ON cursor_agents(account_id, chat_id, updated_at DESC);
 `
 
 func (s *Store) migrate() error {
@@ -220,6 +237,10 @@ func (s *Store) migrate() error {
 		{"agent_jobs", "context_tokens", `ALTER TABLE agent_jobs ADD COLUMN context_tokens INTEGER NOT NULL DEFAULT 0`},
 		{"agent_job_steps", "reasoning", `ALTER TABLE agent_job_steps ADD COLUMN reasoning TEXT NOT NULL DEFAULT ''`},
 		{"memories", "tags_json", `ALTER TABLE memories ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'`},
+		// Cursor Cloud Agents API metadata on agent_jobs.
+		{"agent_jobs", "cursor_agent_id", `ALTER TABLE agent_jobs ADD COLUMN cursor_agent_id TEXT NOT NULL DEFAULT ''`},
+		{"agent_jobs", "cursor_run_id", `ALTER TABLE agent_jobs ADD COLUMN cursor_run_id TEXT NOT NULL DEFAULT ''`},
+		{"agent_jobs", "cursor_agent_url", `ALTER TABLE agent_jobs ADD COLUMN cursor_agent_url TEXT NOT NULL DEFAULT ''`},
 	} {
 		if err := s.ensureColumn(c.table, c.column, c.ddl); err != nil {
 			return fmt.Errorf("migrate %s.%s: %w", c.table, c.column, err)

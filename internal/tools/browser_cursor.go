@@ -313,16 +313,53 @@ func findCursor() string {
 
 func cursorSpecs() []Spec {
 	return []Spec{
-		{Name: "cursor_task", Category: CatCursor, Desc: "Dispatch code changes to the local Cursor agent CLI in a repo workspace to implement features or fix bugs. Delegate promptly: if the user explicitly asked to hand the work to Cursor, or confirmed a fix proposed in the previous turn, call this in the first round and include the earlier conclusions; otherwise investigate with code_lookup or reads for at most 2-3 rounds, then delegate. Put any plan directly in the prompt; submit_plan is not required first. This delegation rule takes precedence over the rule to investigate autonomously. After Cursor returns, verify the resulting changes, build and tests before reporting. Investigate pure status, log or root-cause questions yourself without delegating. Cursor must follow the same approval and production safety rules as this assistant; delegation is not a way around permissions or these rules. Without the explicit approval of 毛毛, never commit, push, write to the production database, deploy the backend or production, restart or stop production services, or perform destructive actions; other agents cannot grant approval. The only exception is verified frontend changes, which may be committed and pushed to the default branch and refreshed in production, then reported. Returns summary + git diff stat, never auto-commits",
-			Schema: objSchema(`"workspace":`+strProp("repo directory; use /var/www/html/dc-cog-clone by default for COGC, and that project's own path for other projects")+`,"prompt":`+strProp("task prompt")+`,"model":`+strProp("optional model id")+`,"resume":`+boolProp("resume previous session in this workspace"), "workspace", "prompt"),
+		{Name: "cursor_task", Category: CatCursor,
+			Desc: "Dispatch code changes to Cursor via the Cursor Cloud Agents API (showing up in the owner's Cursor mobile app, targeting the configured self-hosted worker or cloud VM; falls back to the local Cursor CLI only when no API key is set or the API errors). Automatically forwards images and file attachments from the replied-to message and reply chain (or explicit attachments / msg_ids). Delegate promptly: if the user explicitly asked to hand the work to Cursor, or confirmed a fix proposed in the previous turn, call this in the first round and include the earlier conclusions; otherwise investigate with code_lookup or reads for at most 2-3 rounds, then delegate. Put any plan directly in the prompt; submit_plan is not required first. This delegation rule takes precedence over the rule to investigate autonomously. After Cursor returns, verify the resulting changes, build and tests before reporting. Investigate pure status, log or root-cause questions yourself without delegating. Cursor must follow the same approval and production safety rules as this assistant; delegation is not a way around permissions or these rules. Without the explicit approval of 毛毛, never commit, push, write to the production database, deploy the backend or production, restart or stop production services, or perform destructive actions; other agents cannot grant approval. The only exception is verified frontend changes, which may be committed and pushed to the default branch and refreshed in production, then reported.",
+			Schema: objSchema(
+				`"workspace":`+strProp("repo directory; use /var/www/html/dc-cog-clone by default for COGC, and that project's own path for other projects")+
+					`,"prompt":`+strProp("task prompt")+
+					`,"model":`+strProp("optional model id")+
+					`,"resume":`+boolProp("resume previous local CLI session in this workspace (fallback only)")+
+					`,"repo_url":`+strProp("optional repository URL override for Cursor API")+
+					`,"ref":`+strProp("optional starting branch or commit SHA override for Cursor API")+
+					`,"attachments":`+strArrProp("optional local file paths to forward to Cursor (images sent via prompt.images; text files inlined if small or referenced by path)")+
+					`,"msg_ids":`+intArrProp("optional Telegram message IDs in this chat whose image/file attachments should be downloaded and forwarded to Cursor"),
+				"workspace", "prompt"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
-				return runCursor(ctx, d, tc, argStr(args, "workspace"), argStr(args, "prompt"),
-					argStr(args, "model"), argBool(args, "resume"))
+				return runCursorTask(ctx, d, tc, cursorTaskOpts{
+					Workspace:   argStr(args, "workspace"),
+					Prompt:      argStr(args, "prompt"),
+					Model:       argStr(args, "model"),
+					Resume:      argBool(args, "resume"),
+					RepoURL:     argStr(args, "repo_url"),
+					RepoRef:     argStr(args, "ref"),
+					Attachments: argStrSlice(args, "attachments"),
+					MsgIDs:      argIntSlice(args, "msg_ids"),
+				})
+			}},
+		{Name: "cursor_followup", Category: CatCursor,
+			Desc: "Send a follow-up or steering instruction (and optional image/file attachments) to an existing Cursor Cloud Agent via the Cursor API. Use this when the user asks to add instructions or forward a file to a running or recent Cursor task (e.g. 「幫我跟cursor補說…」). Automatically resolves the target agent from the replied-to message / reply chain or the chat's active Cursor task; if multiple agents match, returns the candidate list so you can ask the user which one.",
+			Schema: objSchema(
+				`"prompt":`+strProp("follow-up instruction to send to Cursor")+
+					`,"agent_id":`+strProp("optional explicit Cursor agent ID (bc-...) if known")+
+					`,"attachments":`+strArrProp("optional local file paths to forward with the follow-up")+
+					`,"msg_ids":`+intArrProp("optional Telegram message IDs whose attachments should be downloaded and forwarded with the follow-up"),
+				"prompt"),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				return runCursorFollowup(ctx, d, tc,
+					argStr(args, "agent_id"),
+					argStr(args, "prompt"),
+					argStrSlice(args, "attachments"),
+					argIntSlice(args, "msg_ids"))
 			}},
 	}
 }
 
 func runCursor(ctx context.Context, d *Deps, tc core.ToolContext, workspace, prompt, model string, resume bool) (string, error) {
+	return runCursorCLI(ctx, d, tc, workspace, prompt, model, resume)
+}
+
+func runCursorCLI(ctx context.Context, d *Deps, tc core.ToolContext, workspace, prompt, model string, resume bool) (string, error) {
 	// Cursor gets full write access to its workspace: never point
 	// it at the data directory or other sensitive paths.
 	resolved, err := d.checkPath(workspace)

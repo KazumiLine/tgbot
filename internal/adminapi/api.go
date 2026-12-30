@@ -82,6 +82,8 @@ type Server struct {
 	OnSettingsChanged func()
 	// HelperBotUsername reports the helper bot @username (optional).
 	HelperBotUsername func() string
+	// CursorAPIBaseURL overrides https://api.cursor.com for tests (optional).
+	CursorAPIBaseURL string
 	// OnSecretSubmitted is called after a Mini App secret form saves a credential.
 	OnSecretSubmitted func(req *vault.SecretInputRequest, cred *vault.Credential)
 }
@@ -203,6 +205,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/memories/{id}/supersede", s.auth(s.supersedeMemory))
 	mux.HandleFunc("GET /api/settings", s.auth(s.getSettings))
 	mux.HandleFunc("PUT /api/settings", s.auth(s.putSettings))
+	mux.HandleFunc("POST /api/settings/cursor/test", s.auth(s.testCursorSettings))
 	// Public Telegram Mini App secret input endpoints (secured by one-time
 	// token + Telegram initData HMAC or Web Admin session cookie).
 	mux.HandleFunc("GET /tg-miniapp/secret", s.miniappSecretPage)

@@ -230,6 +230,12 @@ export interface Settings {
   web_search_url: string;
   tron_grid_api_key_set: boolean;
   cursor_api_key_set: boolean;
+  cursor_repo_url?: string;
+  cursor_repo_ref?: string;
+  cursor_env_type?: string;
+  cursor_env_name?: string;
+  cursor_model?: string;
+  cursor_project_repos?: string;
   energy_provider: string;
   walletconnect_project_id?: string;
   helper_bot_token_set?: boolean;
@@ -305,6 +311,9 @@ export interface AgentJob {
   error_text: string;
   started_at: string;
   updated_at: string;
+  cursor_agent_id?: string;
+  cursor_run_id?: string;
+  cursor_agent_url?: string;
   finished_at: string;
 }
 

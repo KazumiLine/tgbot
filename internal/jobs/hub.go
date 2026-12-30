@@ -211,6 +211,30 @@ func (h *Hub) RecordContextTokens(jobID string, tokens int) {
 	}
 }
 
+// SetCursorAgent records the remote Cursor agent id, run id, and URL on an active job.
+func (h *Hub) SetCursorAgent(jobID, agentID, runID, agentURL string) {
+	if h == nil || jobID == "" {
+		return
+	}
+	var updated *store.AgentJob
+	h.mu.Lock()
+	if aj, ok := h.active[jobID]; ok {
+		aj.job.CursorAgentID = agentID
+		aj.job.CursorRunID = runID
+		aj.job.CursorAgentURL = agentURL
+		aj.job.UpdatedAt = store.Now()
+		cp := aj.job
+		updated = &cp
+	}
+	h.mu.Unlock()
+	if h.store != nil {
+		_ = h.store.UpdateAgentJobCursor(jobID, agentID, runID, agentURL)
+	}
+	if updated != nil {
+		h.broadcast(Event{Type: "job_updated", Job: updated})
+	}
+}
+
 // SetStatus transitions an active job's status (e.g. running <-> waiting_input).
 func (h *Hub) SetStatus(jobID, status, note string) {
 	if h == nil || jobID == "" {

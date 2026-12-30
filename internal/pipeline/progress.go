@@ -58,6 +58,15 @@ type progressForwarder struct {
 // markNotDone records that the turn stopped at a limit or left a promised
 // Cursor handoff undone, so the progress message is not edited to
 // 「弄好了，結果在下面」.
+func (p *progressForwarder) currentMsgID() int {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.msgID
+}
+
 func (p *progressForwarder) markNotDone() {
 	if p == nil {
 		return

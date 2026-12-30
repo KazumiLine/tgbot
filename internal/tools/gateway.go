@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
 	"fmt"
 	"regexp"
 	"sort"
@@ -72,7 +73,16 @@ type Deps struct {
 	BridgeFor      func(accountID string) (core.Bridge, bool)
 	Workspace      string
 	BrowserDir     string
-	CursorKey      string
+	CursorKey           string
+	CursorAPIBaseURL    string
+	CursorHTTPClient    *http.Client
+	CursorPollInterval  time.Duration
+	CursorAttachmentDir string
+	// OnCursorAgentLaunched is called right after a Cursor Cloud Agent is created via API.
+	OnCursorAgentLaunched func(jobID, agentID, runID, agentURL string)
+	// OnCursorNotice posts a short user-visible notice (e.g. Cursor agent link or CLI fallback)
+	// into the chat's progress message and returns the Telegram message ID (if sent/edited).
+	OnCursorNotice func(ctx context.Context, runID, text string) int
 	Memory         *memory.Service
 	LettaBlocks    *letta.BlockStore
 	LettaSources   *letta.SourceStore
@@ -908,7 +918,7 @@ var coreToolNames = []string{
 // timeouts) when the selector dropped them. They are only added when
 // visible, so non-full-access runs are unchanged.
 var fullAccessCoreToolNames = []string{
-	"bash", "cursor_task", "code_lookup", "file_read", "view_image", "tg_download_media",
+	"bash", "cursor_task", "cursor_followup", "code_lookup", "file_read", "view_image", "tg_download_media",
 	"browser_navigate", "browser_read", "browser_click", "browser_type", "browser_screenshot",
 }
 
@@ -1194,4 +1204,44 @@ func strProp(desc string) string { return fmt.Sprintf(`{"type":"string","descrip
 func intProp(desc string) string { return fmt.Sprintf(`{"type":"integer","description":%q}`, desc) }
 func boolProp(desc string) string {
 	return fmt.Sprintf(`{"type":"boolean","description":%q}`, desc)
+}
+
+func argIntSlice(args json.RawMessage, key string) []int {
+	var m map[string]any
+	_ = json.Unmarshal(args, &m)
+	raw, ok := m[key]
+	if !ok || raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case []any:
+		var out []int
+		for _, item := range v {
+			switch n := item.(type) {
+			case float64:
+				if int(n) > 0 {
+					out = append(out, int(n))
+				}
+			case string:
+				var parsed int
+				if _, err := fmt.Sscanf(strings.TrimSpace(n), "%d", &parsed); err == nil && parsed > 0 {
+					out = append(out, parsed)
+				}
+			}
+		}
+		return out
+	case float64:
+		if int(v) > 0 {
+			return []int{int(v)}
+		}
+	}
+	return nil
+}
+
+func strArrProp(desc string) string {
+	return fmt.Sprintf(`{"type":"array","items":{"type":"string"},"description":%q}`, desc)
+}
+
+func intArrProp(desc string) string {
+	return fmt.Sprintf(`{"type":"array","items":{"type":"integer"},"description":%q}`, desc)
 }

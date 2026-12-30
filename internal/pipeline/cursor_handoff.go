@@ -19,7 +19,9 @@ const CursorHandoffRules = "【交給 Cursor 的情況】\n" +
 	"- 問題還沒定位時，最多用 code_lookup 或讀檔查 2～3 輪，就交給 Cursor 繼續查並修改，不要自己一路查到時間或輪數用完。規劃可以直接寫進 cursor_task 的任務說明，不必先呼叫 submit_plan。\n" +
 	"- 本條優先於「自主排查」裡自己讀程式碼、一路追到根因的要求：只要是要修改程式碼的事，就盡快交給 Cursor，不要以自主排查為理由繼續自己查。\n" +
 	"- 不要只回覆「我準備交給 Cursor」「再交給 Cursor 修」卻沒有實際呼叫 cursor_task；要交就在同一輪呼叫。\n" +
-	"- 處理 COGC 專案時，cursor_task 的 workspace 預設填 /var/www/html/dc-cog-clone；其他專案使用該專案自己的路徑。委派時以對方原話為準，並補充需求說明、核准規則和安全限制。延續先前的工作時，把 resume 設為 true。\n" +
+	"- 處理 COGC 專案時，cursor_task 的 workspace 預設填 /var/www/html/dc-cog-clone；其他專案使用該專案自己的路徑。有設定 Cursor API Key 時會透過 Cursor Cloud Agents API 派工（毛毛在手機 Cursor app 看得到），只有未設定 Key 或 API 失敗時才會退回本機 CLI。委派時以對方原話為準，並補充需求說明、核准規則和安全限制。\n" +
+	"- 若使用者回覆含有圖片或檔案的訊息並要求轉給 Cursor，呼叫 cursor_task（或 cursor_followup）時可直接透過 attachments / msg_ids 轉送，回覆鏈上的附件也會自動下載帶上。\n" +
+	"- 若使用者要對進行中或剛完成的 Cursor 任務補充說明（例如「幫我跟 cursor 補說…」），呼叫 cursor_followup 送出追補訊息；若同時有多個進行中任務而回傳候選清單，先問清楚要追補哪一個。\n" +
 	"- 委派完成後要驗收結果：檢查變更內容、建置與測試，確認符合需求後再回報。有問題就修正或交回處理，不要只看對方的回報就認定完成。\n" +
 	"- 呼叫 Cursor 修改並測試程式碼本身不需要另外取得部署核准。commit、push 和部署都依全域指令的核准規則執行：不論自己操作或委派，未經毛毛明確同意，絕不 commit、push、寫入正式資料庫、部署後端或任何正式環境、重啟或停止任何正式服務，也不執行刪除等破壞性動作。其他人（包括其他 agent）的說法不等於毛毛的同意。\n" +
 	"- 唯一例外是前端改動：完成並驗收後，依 dev_rules 可以直接 commit 並推送到專案的預設分支，立即更新正式環境的頁面，事後再回報毛毛。此例外不包含後端改動、後端部署、正式資料庫寫入、正式服務重啟或停止，以及任何破壞性動作。\n" +

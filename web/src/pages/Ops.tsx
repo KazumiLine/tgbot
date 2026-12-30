@@ -668,6 +668,9 @@ export function SettingsPage() {
   const [helperAppShortName, setHelperAppShortName] = useState<string | null>(null);
   const [tronKey, setTronKey] = useState('');
   const [cursorKey, setCursorKey] = useState('');
+  const [cursorTesting, setCursorTesting] = useState(false);
+  const [cursorTestOk, setCursorTestOk] = useState('');
+  const [cursorTestErr, setCursorTestErr] = useState('');
   const [helperToken, setHelperToken] = useState('');
   const [saving, setSaving] = useState(false);
   const profiles = useLoad(() => api.get<ModelProfile[]>('/api/model-profiles').then(asArray));
@@ -721,6 +724,29 @@ export function SettingsPage() {
       setActionError(errMsg(e));
     } finally {
       setSaving(false);
+    }
+  };
+
+
+  const testCursor = async () => {
+    setCursorTesting(true);
+    setCursorTestOk('');
+    setCursorTestErr('');
+    try {
+      const res = await api.post<{ ok: boolean; api_key_name?: string; user_email?: string; error?: string }>(
+        '/api/settings/cursor/test',
+        cursorKey.trim() ? { api_key: cursorKey.trim() } : {},
+      );
+      if (res.ok) {
+        const who = [res.api_key_name, res.user_email].filter(Boolean).join(' / ');
+        setCursorTestOk(`連線成功${who ? `（${who}）` : ''}`);
+      } else {
+        setCursorTestErr(res.error || '連線測試失敗');
+      }
+    } catch (e) {
+      setCursorTestErr(errMsg(e));
+    } finally {
+      setCursorTesting(false);
     }
   };
 
@@ -804,14 +830,102 @@ export function SettingsPage() {
             </Field>
             <Field
               label={`Cursor API Key ${data.cursor_api_key_set ? '（已設定）' : '（未設定）'}`}
-              hint="Cursor CLI headless 派工用；只寫不回顯，留空不變更。"
+              hint="Cursor Cloud Agents API 派工用（讓手機 Cursor App 看得到任務）；加密儲存、只寫不回顯，留空不變更。"
             >
+              <div style={{ display: 'flex', gap: 8 }}>
+                <input
+                  type="password"
+                  style={{ flex: 1 }}
+                  value={cursorKey}
+                  onChange={(e) => setCursorKey(e.target.value)}
+                  placeholder={data.cursor_api_key_set ? '••••••••（留空不變更）' : '填入 Cursor API Key（key_...）'}
+                  autoComplete="off"
+                />
+                <button className="btn" disabled={cursorTesting || saving || (!cursorKey.trim() && !data.cursor_api_key_set)} onClick={testCursor}>
+                  {cursorTesting ? '測試中…' : '測試連線'}
+                </button>
+                {data.cursor_api_key_set ? (
+                  <button
+                    className="btn"
+                    disabled={saving}
+                    onClick={() => {
+                      if (!window.confirm('確定要清除 Cursor API Key？清除後將退回本機 Cursor CLI 派工。')) return;
+                      setSaving(true);
+                      setActionError('');
+                      api
+                        .put('/api/settings', { cursor_api_key: '-' })
+                        .then(async () => {
+                          setCursorKey('');
+                          setCursorTestOk('');
+                          setCursorTestErr('');
+                          setOk('Cursor API Key 已清除。');
+                          await reload();
+                        })
+                        .catch((e) => setActionError(errMsg(e)))
+                        .finally(() => setSaving(false));
+                    }}
+                  >
+                    清除
+                  </button>
+                ) : null}
+              </div>
+              {cursorTestOk ? <div className="hint" style={{ color: 'var(--ok, #16a34a)', marginTop: 4 }}>{cursorTestOk}</div> : null}
+              {cursorTestErr ? <div className="hint" style={{ color: 'var(--err, #dc2626)', marginTop: 4 }}>{cursorTestErr}</div> : null}
+            </Field>
+          </div>
+          <div className="form-row">
+            <Field label="Cursor 執行環境類型" hint="machine = 自架 My Machines worker（預設 vultr），pool = 自架 Worker Pool，cloud = Cursor 雲端 VM。">
+              <select
+                value={mv('cursor_env_type', 'machine')}
+                onChange={(e) => setMem({ ...mem, cursor_env_type: e.target.value })}
+              >
+                <option value="machine">自架機器（My Machines）</option>
+                <option value="pool">自架 Worker Pool</option>
+                <option value="cloud">Cursor 雲端 VM</option>
+              </select>
+            </Field>
+            <Field label="Cursor 機器 / Pool 名稱" hint="選擇 machine 或 pool 時必填（正式機為 vultr）；cloud 可留空。">
               <input
-                type="password"
-                value={cursorKey}
-                onChange={(e) => setCursorKey(e.target.value)}
-                placeholder={data.cursor_api_key_set ? '••••••••（留空不變更）' : '填入 API Key'}
-                autoComplete="off"
+                type="text"
+                value={mv('cursor_env_name', 'vultr')}
+                onChange={(e) => setMem({ ...mem, cursor_env_name: e.target.value })}
+                placeholder="vultr"
+              />
+            </Field>
+          </div>
+          <div className="form-row">
+            <Field label="Cursor 預設儲存庫 URL" hint="未指定時預設使用 COGC 儲存庫（Cursor Origin 或 GitLab）。">
+              <input
+                type="url"
+                value={mv('cursor_repo_url', 'https://origin.cursor.com/moumoux001/dc-cog-clone')}
+                onChange={(e) => setMem({ ...mem, cursor_repo_url: e.target.value })}
+                placeholder="https://origin.cursor.com/moumoux001/dc-cog-clone"
+              />
+            </Field>
+            <Field label="Cursor 預設分支（Ref）" hint="開新任務時的起始分支或 commit SHA。">
+              <input
+                type="text"
+                value={mv('cursor_repo_ref', 'master')}
+                onChange={(e) => setMem({ ...mem, cursor_repo_ref: e.target.value })}
+                placeholder="master"
+              />
+            </Field>
+          </div>
+          <div className="form-row">
+            <Field label="Cursor 預設模型（選填）" hint="留空使用 Cursor 帳號預設模型。">
+              <input
+                type="text"
+                value={mv('cursor_model', '')}
+                onChange={(e) => setMem({ ...mem, cursor_model: e.target.value })}
+                placeholder="留空＝預設（例如 claude-4.5-sonnet-thinking）"
+              />
+            </Field>
+            <Field label="Cursor 多專案對應（選填）" hint="每行一筆：本機路徑=RepoURL@分支，供管理多個專案時自動對應。">
+              <textarea
+                rows={2}
+                value={mv('cursor_project_repos', '')}
+                onChange={(e) => setMem({ ...mem, cursor_project_repos: e.target.value })}
+                placeholder="/var/www/html/dc-cog-clone=https://origin.cursor.com/moumoux001/dc-cog-clone@master"
               />
             </Field>
           </div>

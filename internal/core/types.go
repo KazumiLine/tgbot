@@ -114,6 +114,13 @@ type ToolContext struct {
 	// RunID identifies one agent run; loop detection and handoff
 	// quotas are scoped to it. Empty shares one bucket per Deps.
 	RunID string
+	// TriggerMsgID and ReplyToID identify the triggering Telegram message and
+	// the message it replied to (for Cursor attachment forwarding and follow-up routing).
+	TriggerMsgID int
+	ReplyToID    int
+	MediaPath    string
+	MediaMIME    string
+	BatchMsgIDs  []int
 }
 
 // EventSink receives agent run events (for logging/usage).
