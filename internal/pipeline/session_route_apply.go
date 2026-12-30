@@ -22,6 +22,19 @@ func (s *Service) routeBatchWhileRunning(key string, q *chatQueue, msgs []core.I
 	last := msgs[len(msgs)-1]
 	ids := msgIDsOf(msgs)
 	acct, _ := s.LoadAccount(last.AccountID)
+	for _, m := range msgs {
+		if s.isOperatorTakeover(m) {
+			// The operator says they took over: cancel now, no model call.
+			s.handleOperatorTakeover(m)
+			for _, other := range msgs {
+				if other.MsgID != m.MsgID {
+					s.markTurn(other.AccountID, other.ChatID, []int{other.MsgID}, "silent")
+				}
+			}
+			s.releaseHandled(last.AccountID, last.ChatID, ids)
+			return
+		}
+	}
 	decision := s.routeActiveBatch(acct, pol, msgs, snaps)
 
 	// Long-running tool: an injected message would not be read until the

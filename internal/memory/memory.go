@@ -230,6 +230,12 @@ func (s *Service) GetSummary(accountID string, chatID int64) (string, int64) {
 }
 
 func (s *Service) SetSummary(accountID string, chatID, upTo int64, summary string) error {
+	if redacted, changed := RedactSecrets(summary); changed {
+		summary = redacted
+		if s.st != nil {
+			s.st.LogChat("warn", accountID, chatID, "summary: redacted credentials before saving conversation summary")
+		}
+	}
 	_, err := s.st.DB().Exec(`INSERT INTO summaries(account_id,chat_id,summary,up_to_id,updated_at) VALUES(?,?,?,?,?)
 		ON CONFLICT(account_id,chat_id) DO UPDATE SET summary=excluded.summary,up_to_id=excluded.up_to_id,updated_at=excluded.updated_at`,
 		accountID, chatID, summary, upTo, store.Now())

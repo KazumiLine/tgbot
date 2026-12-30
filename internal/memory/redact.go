@@ -32,6 +32,12 @@ var (
 		{regexp.MustCompile("(?i)\\b(Bearer\\s+)[A-Za-z0-9._~+/-]{20,}=*"), "$" + "{1}[REDACTED:BEARER_TOKEN]"},
 	}
 
+	// Explicit password labels: 「密碼：xxx」, 「密碼是 xxx」, "password: xxx".
+	passwordLabelRe = regexp.MustCompile(`(?i)((?:密碼|密碼是|password|passwd|pwd)\s*(?:[:：=]|是|為)\s*)([^\s，。；;,、）)\x60]+)`)
+
+	// Account / password pairs written as 「測試帳號：`user` / `pass`」.
+	accountPairRe = regexp.MustCompile(`((?:帳號|帐号|賬號|帳戶|賬戶|測試|测试|account|login|登入)[^\n\x60/]{0,12}\x60?([A-Za-z0-9_.@\-]{2,})\x60?\s*/\s*\x60?)([^\s\x60，。；;,、]+)(\x60?)`)
+
 	// Candidate payment card numbers: grouped with consistent space/dash or 13-19 consecutive digits,
 	// bounded by non-alphanumeric / non-dot / non-dash / non-underscore characters so IDs, IPs, and negative numbers are skipped.
 	cardCandidateRe = regexp.MustCompile("(^|[^0-9A-Za-z_.-])((?:\\d{4}[ -]){2,4}\\d{1,4}|\\d{4}[ -]\\d{6}[ -]\\d{5}|\\d{13,19})($|[^0-9A-Za-z_.-])")
@@ -65,6 +71,22 @@ func RedactSecrets(text string) (string, bool) {
 
 	// 4. Luhn-validated payment card numbers.
 	out = redactCards(out)
+
+	// 5. Labelled passwords and account/password pairs.
+	out = passwordLabelRe.ReplaceAllStringFunc(out, func(m string) string {
+		sub := passwordLabelRe.FindStringSubmatch(m)
+		if len(sub) < 3 || strings.HasPrefix(sub[2], "[REDACTED") || !looksLikeCredential(sub[2]) {
+			return m
+		}
+		return sub[1] + "[REDACTED:PASSWORD]"
+	})
+	out = accountPairRe.ReplaceAllStringFunc(out, func(m string) string {
+		sub := accountPairRe.FindStringSubmatch(m)
+		if len(sub) < 5 || strings.HasPrefix(sub[3], "[REDACTED") {
+			return m
+		}
+		return sub[1] + "[REDACTED:PASSWORD]" + sub[4]
+	})
 
 	return out, out != text
 }
@@ -161,4 +183,15 @@ func luhnValid(digits string) bool {
 		alt = !alt
 	}
 	return sum%10 == 0
+}
+
+// looksLikeCredential avoids redacting ordinary words after 「密碼」 such as
+// 「密碼規則」: a credential contains ASCII letters or digits.
+func looksLikeCredential(v string) bool {
+	for _, c := range v {
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			return true
+		}
+	}
+	return false
 }

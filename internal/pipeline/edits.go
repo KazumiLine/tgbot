@@ -97,6 +97,11 @@ func (s *Service) OnEdit(msg core.IncomingMessage) {
 		return
 	}
 	msg.Edited = true
+	// An operator edit that now says they took over stops the job right away.
+	if s.isOperatorTakeover(msg) {
+		s.handleOperatorTakeover(msg)
+		return
+	}
 	logEdit := func(action string) {
 		s.Store.LogChat("info", msg.AccountID, msg.ChatID, fmt.Sprintf(
 			"message_edited msg=%d state=%s action=%s old=%q new=%q", msg.MsgID, state, action, truncateLog(old, 120), truncateLog(msg.Text, 120)))

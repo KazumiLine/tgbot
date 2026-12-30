@@ -317,6 +317,11 @@ func (s *Service) OnMessage(msg core.IncomingMessage) {
 	}
 	// Event-triggered routines observe every accepted message.
 	s.maybeEventRoutines(msg)
+	// Operator says they took over: stop the running job on that topic
+	// immediately, without waiting for the debounce window.
+	if s.handleOperatorTakeover(msg) {
+		return
+	}
 	s.enqueue(msg, pol)
 }
 
@@ -391,6 +396,11 @@ func (s *Service) flush(key string, q *chatQueue, pol chatPolicy) {
 	sess := s.registerSessionLocked(q, msgs)
 	q.mu.Unlock()
 
+	if s.noteTakeoverInBatch(msgs) {
+		// The operator took over this topic: do not start a job for it.
+		s.dropSessionWithoutRun(key, q, sess, msgs)
+		return
+	}
 	s.runSession(key, q, sess, msgs, pol)
 }
 
@@ -416,6 +426,12 @@ func (s *Service) dispatchTurnBatch(msgs []core.IncomingMessage, pol chatPolicy)
 	sess := s.registerSessionLocked(q, msgs)
 	q.mu.Unlock()
 
+	if (s.noteTakeoverInBatch(msgs) || s.batchTakenOver(msgs)) && !s.isDirectlyAddressed(last.AccountID, last.ChatID, msgs) {
+		s.Store.LogChat("info", last.AccountID, last.ChatID,
+			fmt.Sprintf("skip batch msgs=%v: operator took over this topic", msgIDsOf(msgs)))
+		s.dropSessionWithoutRun(key, q, sess, msgs)
+		return
+	}
 	go s.runSession(key, q, sess, msgs, pol)
 }
 
@@ -1206,6 +1222,15 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	if cursorOutcomeTestHook != nil {
 		cursorOutcomeTestHook(runID)
 	}
+	// Recheck: the operator may have taken over while this job was being
+	// prepared (sampling, context selection). Stop before reasoning.
+	if !isUnattended(initiator) && s.recheckTakeoverBeforeStart(acct, opts.batch, s.sessionByID(runID)) {
+		if s.Jobs != nil {
+			jobStatus = "canceled"
+			jobErrText = "操作者已接手，停止處理"
+		}
+		return "", nil
+	}
 	runCtx := agent.WithRunHooks(ctx, hooks)
 	res, err := s.Runner.Run(runCtx, acct.ID, *profile, instruction, history, toolList, agent.DefaultMaxIterations)
 	if err != nil {
@@ -1330,6 +1355,35 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		}
 	}
 
+	// Reply hygiene: an opener / statement of intent is not a result.
+	// Ask once for the actual findings; if it is still only an opener,
+	// say honestly that nothing was concluded.
+	if !cursorRan && isOpenerOnlyReply(text) && !isUnattended(initiator) {
+		if err := s.checkBudget(ctx, acct); err == nil {
+			nudgeHist := append(append([]*agent.Message{}, history...),
+				agent.AssistantMessage(text),
+				agent.UserMessage("你剛才的回覆只是表示準備要做（例如「我來看一下…」），沒有給出結果。請把已經查到的結果整理出來回覆；如果還沒查完或工具失敗，就直接說明查到哪裡、卡在哪裡、還缺什麼，不要只說你要去查。"))
+			nudgeHooks := *hooks
+			nudgeHooks.PlanExec = nil
+			if res2, err2 := s.Runner.Run(agent.WithRunHooks(ctx, &nudgeHooks), acct.ID, *profile, instruction, nudgeHist, toolList, agent.DefaultMaxIterations); err2 == nil && res2 != nil {
+				if t := strings.TrimSpace(res2.Text); t != "" {
+					text = t
+				}
+			}
+		}
+		if isOpenerOnlyReply(text) || strings.TrimSpace(core.StripToolErrorText(text)) == "" {
+			text = openerUnfinishedText
+		}
+		s.Store.LogChat("info", acct.ID, msg.ChatID, "final reply was only an opener; asked for findings")
+	}
+	if stripped := strings.TrimSpace(core.StripToolErrorText(text)); stripped != text {
+		if stripped == "" || isOpenerOnlyReply(stripped) {
+			text = openerUnfinishedText
+		} else {
+			text = stripped
+		}
+	}
+
 	jobStatus = "done"
 	jobReply = text
 	if promiseUnfulfilled {
@@ -1344,6 +1398,25 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	}
 	if text == "" || text == "HEARTBEAT_OK" {
 		return text, nil
+	}
+	// Recheck before replying: if the operator took over while this job
+	// ran, do not send the result.
+	if !opts.suppressSend && !isUnattended(initiator) && msg.MsgID > 0 {
+		sess := s.sessionByID(runID)
+		triggerID := maxMsgID(opts.batch)
+		if triggerID == 0 {
+			triggerID = msg.MsgID
+		}
+		if m, ok := s.operatorTakeoverSince(acct, msg.ChatID, triggerID); ok {
+			s.stopForTakeover(acct, m, opts.batch, "before_reply")
+			jobStatus = "canceled"
+			jobErrText = "操作者已接手，結果不送出"
+			return text, nil
+		} else if sess.wasTakenOver() || (ctx.Err() == context.Canceled && parentCtx.Err() == nil) {
+			jobStatus = "canceled"
+			jobErrText = "已中止"
+			return text, nil
+		}
 	}
 	if !opts.suppressSend {
 		replyTo := 0

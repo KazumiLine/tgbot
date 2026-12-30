@@ -7,6 +7,7 @@
 package letta
 
 import (
+	"tgagent/internal/memory"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
@@ -199,7 +200,11 @@ func newBlockID() string {
 }
 
 func sanitizeValue(v string) string {
-	return strings.ReplaceAll(v, "\x00", "")
+	v = strings.ReplaceAll(v, "\x00", "")
+	if redacted, changed := memory.RedactSecrets(v); changed {
+		v = redacted
+	}
+	return v
 }
 
 func (bs *BlockStore) recordVersion(b *Block, editedBy, reason string) {

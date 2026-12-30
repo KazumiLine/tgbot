@@ -63,6 +63,8 @@ type activeSession struct {
 	stale    bool
 	cancel   context.CancelFunc
 	steering []core.IncomingMessage
+	// takenOver is set when the operator said they took over this job.
+	takenOver bool
 }
 
 func (as *activeSession) appendSteering(msg core.IncomingMessage) {
@@ -206,6 +208,8 @@ func isPureCancelText(text string) bool {
 	}
 	for _, kw := range []string{
 		"不用了", "不用查", "先不用", "不用管", "不用做", "不用幫我",
+		// Operator takeover (「我看看」 is intentionally not here: ambiguous).
+		"我正在改", "我接手", "我來處理", "我處理了", "不用處理了", "交給我",
 		"停止", "取消", "算了", "停下來", "別查", "不要查", "不要做了",
 		"cancel", "stop", "nevermind", "never mind",
 	} {
@@ -429,7 +433,7 @@ func (s *Service) routeActiveBatch(acct *Account, pol chatPolicy, msgs []core.In
 						RouteActionInject:         "是針對目前正在執行中任務的補充、澄清、線索或進度詢問，應在步驟間插入現有 session",
 						RouteActionNewSession:     "是另一個獨立的新問題、新請求或新任務，需要另開一個新的 session 處理",
 						RouteActionIgnore:         "是與助理和目前任務都無關的閒聊、短回應或別人之間的對話，忽略即可",
-						RouteActionCancelOrModify: "使用者要求取消目前任務（例如不用了、算了）或大幅修改目標（例如改成查另一個）",
+						RouteActionCancelOrModify: "使用者要求取消目前任務（例如不用了、算了）、操作者表示自己已經接手或正在處理（例如我正在改、我接手、我來處理、交給我、不用處理了），或大幅修改目標（例如改成查另一個）",
 					},
 				},
 			},

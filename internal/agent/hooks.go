@@ -448,6 +448,12 @@ func (mw *loopMiddleware) AfterModelRewriteState(
 	startedAt := mw.modelStartAt
 	mw.mu.Unlock()
 	if last != nil && last.Role == schema.Assistant {
+		if extra := reasoningFromExtra(last); extra != "" && strings.TrimSpace(last.ReasoningContent) == "" {
+			cp := *last
+			cp.ReasoningContent = extra
+			state.Messages[len(state.Messages)-1] = &cp
+			last = &cp
+		}
 		if reasoning, cleaned := extractInnerThoughts(last); reasoning != "" || cleaned != last.Content || last.ReasoningContent != "" {
 			if cleaned != last.Content || last.ReasoningContent != "" {
 				cp := *last
@@ -482,4 +488,20 @@ func (mw *loopMiddleware) AfterModelRewriteState(
 		hooks.OnModelEnd(ctx, iter, durMS, last.Content, tcNames, pt, ct)
 	}
 	return ctx, state, nil
+}
+
+// reasoningFromExtra recovers provider reasoning stored in message Extra
+// under common keys when ReasoningContent was not populated.
+func reasoningFromExtra(msg *schema.Message) string {
+	if msg == nil || len(msg.Extra) == 0 {
+		return ""
+	}
+	for _, k := range []string{"reasoning_content", "reasoning", "thinking", "reasoning_text"} {
+		if v, ok := msg.Extra[k]; ok {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+	}
+	return ""
 }

@@ -1,5 +1,6 @@
 package tools
 
+
 import (
 	"bufio"
 	"context"
@@ -21,6 +22,10 @@ import (
 	"tgagent/internal/secrets"
 	"tgagent/internal/store"
 )
+
+// cursorTermGrace is how long a cancelled Cursor process group gets to exit
+// after SIGTERM before it is killed.
+const cursorTermGrace = 5 * time.Second
 
 // --- Browser (chromedp, persistent profile) ---
 
@@ -353,12 +358,23 @@ func runCursor(ctx context.Context, d *Deps, tc core.ToolContext, workspace, pro
 	cmd := exec.CommandContext(cctx, bin, argv...)
 	cmd.Dir = workspace
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// Graceful stop: SIGTERM the whole process group first so Cursor can
+	// clean up, and only SIGKILL if it is still alive after the grace period.
 	cmd.Cancel = func() error {
-		if cmd.Process != nil {
-			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if cmd.Process == nil {
+			return nil
 		}
+		pgid := cmd.Process.Pid
+		if err := syscall.Kill(-pgid, syscall.SIGTERM); err != nil {
+			return err
+		}
+		go func() {
+			time.Sleep(cursorTermGrace)
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		}()
 		return nil
 	}
+	cmd.WaitDelay = cursorTermGrace + 2*time.Second
 	env := os.Environ()
 	if d.CursorKey != "" {
 		env = append(env, "CURSOR_API_KEY="+d.CursorKey)

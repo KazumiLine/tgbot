@@ -10,6 +10,7 @@ var (
 	unclosedThinkRe = regexp.MustCompile(`(?is)<(?:think|thinking)>.*$`)
 	strayCloseRe    = regexp.MustCompile(`(?is)</(?:think|thinking)>`)
 	multiBlankRe    = regexp.MustCompile(`\n{3,}`)
+	toolErrorLineRe = regexp.MustCompile(`(?im)^[^\n]*(?:could not execute tool|not valid JSON|InputValidationError|arguments["']?\s*:\s*expected object|failed to unmarshal|invalid tool call)[^\n]*$\n?`)
 )
 
 // ExtractInnerThoughts extracts provider reasoningContent plus any paired or
@@ -50,5 +51,16 @@ func ExtractInnerThoughts(content, reasoningContent string) (reasoning string, c
 // and stray closing tags) before any text is sent or edited on Telegram.
 func SanitizeOutgoingText(text string) string {
 	_, cleaned := ExtractInnerThoughts(text, "")
-	return cleaned
+	return StripToolErrorText(cleaned)
+}
+
+// StripToolErrorText removes internal tool-execution / argument-parse error
+// lines from text that is about to be sent to a chat.
+func StripToolErrorText(text string) string {
+	if text == "" || !toolErrorLineRe.MatchString(text) {
+		return text
+	}
+	out := toolErrorLineRe.ReplaceAllString(text, "")
+	out = multiBlankRe.ReplaceAllString(out, "\n\n")
+	return strings.TrimSpace(out)
 }
