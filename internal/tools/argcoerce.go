@@ -46,6 +46,12 @@ func lenientAdvertisedSchema(schemaJSON string) string {
 	if !relaxSchemaTypes(root) {
 		return schemaJSON
 	}
+	// The root is the arguments object itself; keep it strict.
+	if m, ok := root.(map[string]any); ok {
+		if _, isArr := m["type"].([]any); isArr {
+			m["type"] = "object"
+		}
+	}
 	b, err := json.Marshal(root)
 	if err != nil {
 		return schemaJSON
@@ -64,6 +70,16 @@ func relaxSchemaTypes(node any) bool {
 				changed = true
 			case "string":
 				n["type"] = []any{"string", "number", "integer", "boolean"}
+				changed = true
+			case "array":
+				// Stringified arrays ("[1009,1010]"), and a single scalar
+				// where a list is expected, are parsed by normalization.
+				n["type"] = []any{"array", "string", "integer", "number"}
+				changed = true
+			case "object":
+				// Stringified objects (call_tool "arguments": "{...}")
+				// are parsed by normalization.
+				n["type"] = []any{"object", "string"}
 				changed = true
 			}
 		}

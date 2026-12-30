@@ -185,6 +185,12 @@ func normalizeArgValue(v any, schema *argSchema) (any, bool) {
 	case string:
 		stripped := StripProviderValueTags(val)
 		if schema != nil {
+			// A stringified JSON object/array (or a single scalar where an
+			// array is declared) is parsed into the declared container.
+			if nv, ok := coerceContainer(stripped, schema); ok {
+				nv, _ = normalizeArgValue(nv, schema)
+				return nv, true
+			}
 			if schema.hasType("integer") || schema.hasType("number") {
 				if n, ok := coerceNumber(stripped, schema.hasType("integer")); ok {
 					return n, true
@@ -230,6 +236,13 @@ func normalizeArgValue(v any, schema *argSchema) (any, bool) {
 		}
 		return val, changed
 	case json.Number, float64, bool:
+		// A single scalar where an array is declared becomes a
+		// one-element array (msg_ids: 1009 -> [1009]).
+		if schema != nil && schema.hasType("array") && !schema.hasType("integer") &&
+			!schema.hasType("number") && !schema.hasType("string") && !schema.hasType("boolean") {
+			nv, _ := normalizeArgValue([]any{val}, schema)
+			return nv, true
+		}
 		// A string-typed property that arrived as a number or boolean
 		// (the advertised schema is lenient, so providers let it
 		// through) is rendered as a string for the tool. Only when the
@@ -249,6 +262,65 @@ func normalizeArgValue(v any, schema *argSchema) (any, bool) {
 	default:
 		return v, false
 	}
+}
+
+// coerceContainer parses a string that stands for a declared array or
+// object parameter:
+//   - object parameter: a JSON object encoded as a string;
+//   - array parameter: a JSON array encoded as a string, a JSON scalar
+//     encoded as a string, or a plain scalar, which becomes a
+//     one-element array (unless the plain string is not usable as the
+//     declared item type).
+//
+// ok is false when the schema does not declare a container type or the
+// string cannot be interpreted as one.
+func coerceContainer(s string, schema *argSchema) (any, bool) {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return nil, false
+	}
+	if schema.hasType("object") && !schema.hasType("string") && strings.HasPrefix(t, "{") {
+		var obj map[string]any
+		if json.Unmarshal([]byte(t), &obj) == nil && obj != nil {
+			return obj, true
+		}
+		return nil, false
+	}
+	if !schema.hasType("array") || schema.hasType("string") {
+		return nil, false
+	}
+	if strings.HasPrefix(t, "[") {
+		var arr []any
+		if json.Unmarshal([]byte(t), &arr) == nil && arr != nil {
+			return arr, true
+		}
+		return nil, false
+	}
+	if strings.HasPrefix(t, "{") {
+		return nil, false
+	}
+	// Scalar: decode JSON scalars ("1009" as string stays string).
+	var scalar any = t
+	if json.Valid([]byte(t)) && !strings.HasPrefix(t, "\"") {
+		var v any
+		if json.Unmarshal([]byte(t), &v) == nil {
+			scalar = v
+		}
+	}
+	if schema.Items != nil {
+		if str, ok := scalar.(string); ok {
+			items := schema.Items
+			if (items.hasType("integer") || items.hasType("number")) && !items.hasType("string") {
+				if _, ok := coerceNumber(str, items.hasType("integer")); !ok {
+					return nil, false
+				}
+			}
+			if items.hasType("boolean") && !items.hasType("string") && str != "true" && str != "false" {
+				return nil, false
+			}
+		}
+	}
+	return []any{scalar}, true
 }
 
 // coerceNumber parses a (tag-stripped) string as a JSON number for a

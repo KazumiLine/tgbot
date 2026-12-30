@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -103,15 +104,93 @@ type CursorRunGit struct {
 	Branches []CursorGitBranch `json:"branches,omitempty"`
 }
 
+// CursorFlexText is a run field that the Cursor API may return either as
+// a string or as an object (e.g. {"message":..., "code":...}) or array.
+// It always decodes to text so an unexpected shape never fails the poll.
+type CursorFlexText string
+
+func (t CursorFlexText) String() string { return string(t) }
+
+func (t *CursorFlexText) UnmarshalJSON(b []byte) error {
+	b = bytes.TrimSpace(b)
+	if len(b) == 0 || string(b) == "null" {
+		*t = ""
+		return nil
+	}
+	switch b[0] {
+	case '"':
+		var s string
+		if err := json.Unmarshal(b, &s); err != nil {
+			return err
+		}
+		*t = CursorFlexText(s)
+	case '{':
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal(b, &m); err != nil {
+			*t = CursorFlexText(string(b))
+			return nil
+		}
+		msg := ""
+		for _, k := range []string{"message", "error", "detail", "details", "reason", "description"} {
+			if raw, ok := m[k]; ok {
+				var sub CursorFlexText
+				if sub.UnmarshalJSON(raw) == nil && strings.TrimSpace(string(sub)) != "" {
+					msg = strings.TrimSpace(string(sub))
+					break
+				}
+			}
+		}
+		code := ""
+		if raw, ok := m["code"]; ok {
+			var c CursorFlexText
+			if c.UnmarshalJSON(raw) == nil {
+				code = strings.TrimSpace(string(c))
+			}
+		}
+		switch {
+		case msg != "" && code != "":
+			*t = CursorFlexText(msg + " (" + code + ")")
+		case msg != "":
+			*t = CursorFlexText(msg)
+		case code != "":
+			*t = CursorFlexText(code)
+		default:
+			*t = CursorFlexText(string(b))
+		}
+	default:
+		// Numbers, booleans, arrays: keep a compact rendering.
+		var v any
+		if err := json.Unmarshal(b, &v); err != nil {
+			*t = CursorFlexText(string(b))
+			return nil
+		}
+		if arr, ok := v.([]any); ok {
+			parts := make([]string, 0, len(arr))
+			for _, it := range arr {
+				ib, _ := json.Marshal(it)
+				var sub CursorFlexText
+				_ = sub.UnmarshalJSON(ib)
+				if s := strings.TrimSpace(string(sub)); s != "" {
+					parts = append(parts, s)
+				}
+			}
+			*t = CursorFlexText(strings.Join(parts, "; "))
+			return nil
+		}
+		*t = CursorFlexText(strings.Trim(string(b), `"`))
+	}
+	return nil
+}
+
 // CursorRunInfo is returned by POST /v1/agents (initial run) and GET /v1/agents/{id}/runs/{runId}.
 type CursorRunInfo struct {
-	ID         string        `json:"id"`
-	AgentID    string        `json:"agentId"`
-	Status     string        `json:"status"` // CREATING | RUNNING | WAITING_FOR_BACKGROUND_WORK | FINISHED | ERROR | CANCELLED | EXPIRED
-	DurationMS int64         `json:"durationMs,omitempty"`
-	Result     string        `json:"result,omitempty"`
-	Error      string        `json:"error,omitempty"`
-	Git        *CursorRunGit `json:"git,omitempty"`
+	ID         string         `json:"id"`
+	AgentID    string         `json:"agentId"`
+	Status     string         `json:"status"` // CREATING | RUNNING | WAITING_FOR_BACKGROUND_WORK | FINISHED | ERROR | CANCELLED | EXPIRED
+	DurationMS int64          `json:"durationMs,omitempty"`
+	Result     CursorFlexText `json:"result,omitempty"`
+	Error      CursorFlexText `json:"error,omitempty"`
+	Git        *CursorRunGit  `json:"git,omitempty"`
 }
 
 // CreateCursorAgentResponse is returned by POST /v1/agents.
@@ -396,6 +475,12 @@ func ResolveCursorAPIConfig(st *store.Store, workspace, repoOverride, refOverrid
 	return cfg
 }
 
+// isCursorDecodeError reports whether a Cursor API call failed only
+// because the response body could not be decoded.
+func isCursorDecodeError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "cursor api decode response")
+}
+
 func isCursorRunTerminal(status string) bool {
 	switch strings.ToUpper(strings.TrimSpace(status)) {
 	case "FINISHED", "ERROR", "CANCELLED", "EXPIRED":
@@ -558,6 +643,11 @@ func runCursorAPI(ctx context.Context, d *Deps, tc core.ToolContext, apiKey stri
 			if runID == "" {
 				ag, err := client.GetAgent(cctx, agentID)
 				if err != nil {
+					if cctx.Err() == nil && isCursorDecodeError(err) {
+						log.Printf("cursor api poll agent decode failed (agent=%s), keep polling: %s",
+							agentID, sanitizeCursorSecret(err.Error(), apiKey))
+						continue
+					}
 					consecutivePollErrs++
 					if consecutivePollErrs >= 6 {
 						cerr := fmt.Errorf("cursor api poll agent failed: %s", sanitizeCursorSecret(err.Error(), apiKey))
@@ -585,6 +675,13 @@ func runCursorAPI(ctx context.Context, d *Deps, tc core.ToolContext, apiKey stri
 			next, err := client.GetRun(cctx, agentID, runID)
 			if err != nil {
 				if cctx.Err() != nil {
+					continue
+				}
+				if isCursorDecodeError(err) {
+					// The run may still be going: never mark it failed
+					// because one response could not be decoded.
+					log.Printf("cursor api poll decode failed (agent=%s run=%s), keep polling: %s",
+						agentID, runID, sanitizeCursorSecret(err.Error(), apiKey))
 					continue
 				}
 				consecutivePollErrs++
@@ -624,8 +721,8 @@ func runCursorAPI(ctx context.Context, d *Deps, tc core.ToolContext, apiKey stri
 	if len(att.Warnings) > 0 {
 		fmt.Fprintf(&sb, "attachment_warnings: %s\n", strings.Join(att.Warnings, "; "))
 	}
-	if strings.TrimSpace(runInfo.Result) != "" {
-		sb.WriteString(strings.TrimSpace(runInfo.Result))
+	if strings.TrimSpace(runInfo.Result.String()) != "" {
+		sb.WriteString(strings.TrimSpace(runInfo.Result.String()))
 		sb.WriteString("\n")
 	}
 	if runInfo.Git != nil && len(runInfo.Git.Branches) > 0 {
@@ -651,20 +748,20 @@ func runCursorAPI(ctx context.Context, d *Deps, tc core.ToolContext, apiKey stri
 	out := sanitizeCursorSecret(sb.String(), apiKey)
 
 	if statusUpper != "FINISHED" {
-		errDetail := strings.TrimSpace(runInfo.Error)
+		errDetail := strings.TrimSpace(runInfo.Error.String())
 		if errDetail == "" {
 			errDetail = statusUpper
 		}
 		cerr := fmt.Errorf("cursor api run ended with status %s: %s", statusUpper, sanitizeCursorSecret(errDetail, apiKey))
 		d.noteCursorOutcome(tc.RunID, CursorOutcome{
-			Reply:  sanitizeCursorSecret(strings.TrimSpace(runInfo.Result), apiKey),
+			Reply:  sanitizeCursorSecret(strings.TrimSpace(runInfo.Result.String()), apiKey),
 			Err:    cerr.Error(),
 			Prompt: fullPrompt,
 		})
 		return out, cerr
 	}
 	d.noteCursorOutcome(tc.RunID, CursorOutcome{
-		Reply:  sanitizeCursorSecret(strings.TrimSpace(runInfo.Result), apiKey),
+		Reply:  sanitizeCursorSecret(strings.TrimSpace(runInfo.Result.String()), apiKey),
 		Prompt: fullPrompt,
 	})
 	return out, nil

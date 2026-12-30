@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"github.com/cloudwego/eino/schema"
@@ -39,12 +40,16 @@ const toolErrorFallbackText = "這次沒有完成：工具呼叫多次被拒絕�
 	"目前也沒有已查到的結果可以回答。卡在工具呼叫的參數格式一直不被接受。" +
 	"你再說一次需求，我重新試一次。"
 
-// toolErrorExhaustedText is toolErrorFallbackText enriched with what
-// was actually found before the recovery budget ran out: successful
-// tool results from the trace, sanitized and truncated. Failed
-// results and the provider error itself are never quoted.
+// toolErrorExhaustedText is toolErrorFallbackText enriched with a short
+// human summary of what was done before the recovery budget ran out.
+// Raw tool output (code_lookup dumps, route lists, "repo @ hash",
+// index counts) is never pasted into the chat: only the names of the
+// tools that returned something usable are mentioned. Failed results
+// and the provider error itself are never quoted.
 func toolErrorExhaustedText(trace []*Message) string {
-	var found []string
+	var names []string
+	seen := map[string]bool{}
+	ok := 0
 	for _, m := range trace {
 		if m == nil || m.Role != schema.Tool {
 			continue
@@ -52,18 +57,26 @@ func toolErrorExhaustedText(trace []*Message) string {
 		if _, _, failed := detectToolFailure(m.Content, nil); failed {
 			continue
 		}
-		if t := sanitizeToolErrorDetail(m.Content); t != "" {
-			found = append(found, t)
+		if strings.TrimSpace(m.Content) == "" {
+			continue
+		}
+		ok++
+		name := strings.TrimSpace(m.ToolName)
+		if name != "" && !seen[name] && len(names) < 4 {
+			seen[name] = true
+			names = append(names, name)
 		}
 	}
-	if len(found) == 0 {
+	if ok == 0 {
 		return toolErrorFallbackText
 	}
-	if len(found) > 3 {
-		found = found[len(found)-3:]
+	summary := fmt.Sprintf("前面只有 %d 個查詢／操作成功完成", ok)
+	if len(names) > 0 {
+		summary += "（" + strings.Join(names, "、") + "）"
 	}
+	summary += "，還不足以回答這次的問題，後面需要的查詢或操作都沒有完成"
 	return "這次沒有完成：工具呼叫多次被拒絕，後續查詢／操作沒有執行成功。" +
-		"已查到的部分：" + strings.Join(found, "；") + "。" +
+		summary + "。" +
 		"卡在工具呼叫的參數格式一直不被接受，所以我先停在這裡，沒有假裝完成。" +
 		"你再說一次需求，我重新試一次。"
 }

@@ -105,7 +105,7 @@ func TestCursorAPILaunchPollFinish(t *testing.T) {
 				ID:      "run-1",
 				AgentID: "bc-test-1",
 				Status:  status,
-				Result:  result,
+				Result:  CursorFlexText(result),
 				Git:     git,
 			})
 		default:
@@ -334,7 +334,7 @@ func TestCursorAPIAttachments(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&gotReq)
 			_ = json.NewEncoder(w).Encode(CreateCursorAgentResponse{
 				Agent: CursorAgentInfo{ID: "bc-att-1", URL: "https://cursor.com/agents/bc-att-1", LatestRunID: "run-a1"},
-				Run:   CursorRunInfo{ID: "run-a1", AgentID: "bc-att-1", Status: "FINISHED", Result: "Got attachments"},
+				Run:   CursorRunInfo{ID: "run-a1", AgentID: "bc-att-1", Status: "FINISHED", Result: CursorFlexText("Got attachments")},
 			})
 		default:
 			http.NotFound(w, r)

@@ -293,12 +293,12 @@ func TestToolErrorExhaustedText(t *testing.T) {
 		AssistantMessage(providerToolError),
 	}
 	text := toolErrorExhaustedText(trace)
-	for _, want := range []string{"沒有完成", "已查到的部分", "ORD-001", "卡在"} {
+	for _, want := range []string{"沒有完成", "前面只有 1 個", "還不足以回答", "卡在"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("wrap-up missing %q: %s", want, text)
 		}
 	}
-	for _, banned := range []string{"Could not execute", "ORD-002", "已完成"} {
+	for _, banned := range []string{"Could not execute", "ORD-002", "ORD-001", "已完成", "已查到的部分"} {
 		if strings.Contains(text, banned) {
 			t.Errorf("wrap-up leaked %q: %s", banned, text)
 		}
@@ -334,6 +334,28 @@ func TestToolErrorCorrectionMessageStructured(t *testing.T) {
 	for _, want := range []string{"[failed-action] class=param", "Re-issue the tool call", "Do not repeat the identical call"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("correction missing %q: %s", want, msg)
+		}
+	}
+}
+
+// 2026-12-30 16:45 group reply pasted the raw code_lookup result.
+// The exhausted wrap-up must summarize instead.
+func TestToolErrorExhaustedTextDoesNotPasteCodeLookupDump(t *testing.T) {
+	dump := "code_lookup \"電投終端 開牌確認 正確異常 彈窗 倒數結束 停止下注 上局牌型\" — repo /var/www/html/dc-cog-clone @ 4fc06e0600（索引 1076 檔 / 4552 項）\n\n## Routes / APIs\n- GET /api/v1/admin/bets/export — internal/admin/http.go:61 (handleExportBets)\n- POST /api/v1/admin/credit-settlements — internal/admin/http.go:76 (handleSubmitCreditSettlement)"
+	trace := []*Message{
+		UserMessage("停止下注的状态还是会显示上局的牌型，请取消掉。"),
+		{Role: schema.Tool, ToolName: "code_lookup", Content: dump},
+		AssistantMessage(providerToolError),
+	}
+	text := toolErrorExhaustedText(trace)
+	for _, banned := range []string{"code_lookup \"", "## Routes", "repo /var", "索引", "handleExportBets", "已查到的部分", "Could not execute"} {
+		if strings.Contains(text, banned) {
+			t.Errorf("wrap-up leaked %q: %s", banned, text)
+		}
+	}
+	for _, want := range []string{"沒有完成", "code_lookup", "還不足以回答", "沒有假裝完成"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("wrap-up missing %q: %s", want, text)
 		}
 	}
 }
