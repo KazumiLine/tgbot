@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -66,21 +67,21 @@ type WalletConnectIface interface {
 }
 
 type Deps struct {
-	Store        *store.Store
-	Bridge       core.Bridge // may be nil when account offline
-	BridgeFor    func(accountID string) (core.Bridge, bool)
-	Workspace    string
-	BrowserDir   string
-	CursorKey    string
+	Store          *store.Store
+	Bridge         core.Bridge // may be nil when account offline
+	BridgeFor      func(accountID string) (core.Bridge, bool)
+	Workspace      string
+	BrowserDir     string
+	CursorKey      string
 	Memory         *memory.Service
 	LettaBlocks    *letta.BlockStore
 	LettaSources   *letta.SourceStore
 	LettaToolRules *letta.ToolRuleStore
 	OnMemoryEdit   func(runID string)
 	Vault          *vault.Service
-	Wallet       WalletIface
-	Schedule     ScheduleIface
-	WebSearchURL string // template containing {query}; empty = DuckDuckGo HTML
+	Wallet         WalletIface
+	Schedule       ScheduleIface
+	WebSearchURL   string // template containing {query}; empty = DuckDuckGo HTML
 	// DataDir is the platform data directory (master.key, DB,
 	// admin-credentials). File-ish tools block everything under
 	// it for every initiator, operator included. Filled by main.
@@ -386,7 +387,7 @@ func (t *einoTool) Info(ctx context.Context) (*schema.ToolInfo, error) {
 	info := &schema.ToolInfo{Name: t.spec.Name, Desc: t.spec.Desc}
 	if t.spec.Schema != "" {
 		var js jsonschema.Schema
-		if err := json.Unmarshal([]byte(t.spec.Schema), &js); err == nil {
+		if err := json.Unmarshal([]byte(lenientAdvertisedSchema(t.spec.Schema)), &js); err == nil {
 			info.ParamsOneOf = schema.NewParamsOneOfByJSONSchema(&js)
 		}
 	}
@@ -592,6 +593,9 @@ func ExecuteMulti(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, 
 }
 
 func executeMultiInner(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, args json.RawMessage) (*schema.ToolResult, error) {
+	if norm, changed := normalizeToolArgs(spec, args); changed {
+		args = norm
+	}
 	if tc.ReadOnly && !spec.ReadOnly {
 		return nil, fmt.Errorf("tool %s is not read-only; proactive/read-only runs cannot use it", spec.Name)
 	}
@@ -705,6 +709,9 @@ func Execute(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, args 
 }
 
 func executeInner(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, args json.RawMessage) (string, error) {
+	if norm, changed := normalizeToolArgs(spec, args); changed {
+		args = norm
+	}
 	// Read-only (proactive) runs: strictly read-only tools, even
 	// with FullAccess.
 	if tc.ReadOnly && !spec.ReadOnly {
@@ -1131,8 +1138,16 @@ func ClassifyBash(cmd string) (BashRisk, string) {
 func argStr(args json.RawMessage, key string) string {
 	var m map[string]any
 	_ = json.Unmarshal(args, &m)
-	if v, ok := m[key].(string); ok {
+	switch v := m[key].(type) {
+	case string:
 		return v
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	case bool:
+		if v {
+			return "true"
+		}
+		return "false"
 	}
 	return ""
 }
@@ -1142,6 +1157,11 @@ func argInt(args json.RawMessage, key string) int64 {
 	_ = json.Unmarshal(args, &m)
 	if v, ok := m[key].(float64); ok {
 		return int64(v)
+	}
+	if s, ok := m[key].(string); ok {
+		if n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil {
+			return n
+		}
 	}
 	return 0
 }

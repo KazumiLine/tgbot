@@ -1355,6 +1355,26 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		}
 	}
 
+	// A tool-argument validation error returned as the model's text (for
+	// example a provider rejecting a malformed tool call) is not a reply.
+	// Hand it back to the model once so it can retry the call.
+	if !cursorRan && core.IsToolErrorOnlyText(text) && !isUnattended(initiator) {
+		s.Store.LogChat("warn", acct.ID, msg.ChatID, "model returned a tool validation error as text; asking it to retry")
+		if err := s.checkBudget(ctx, acct); err == nil {
+			nudgeHist := append(append([]*agent.Message{}, history...),
+				agent.AssistantMessage(text),
+				agent.UserMessage("[tool error] 剛才的工具呼叫參數格式不正確，沒有執行。請修正參數後重新呼叫工具（參數必須是 JSON 物件，數字欄位可以直接給數字），或直接根據已知資料回覆。不要把工具錯誤訊息當成回覆內容。"))
+			nudgeHooks := *hooks
+			nudgeHooks.PlanExec = nil
+			if res2, err2 := s.Runner.Run(agent.WithRunHooks(ctx, &nudgeHooks), acct.ID, *profile, instruction, nudgeHist, toolList, agent.DefaultMaxIterations); err2 == nil && res2 != nil {
+				text = strings.TrimSpace(res2.Text)
+			}
+		}
+		if core.IsToolErrorOnlyText(text) || text == "" {
+			text = toolErrorUnfinishedText
+		}
+	}
+
 	// Reply hygiene: an opener / statement of intent is not a result.
 	// Ask once for the actual findings; if it is still only an opener,
 	// say honestly that nothing was concluded.

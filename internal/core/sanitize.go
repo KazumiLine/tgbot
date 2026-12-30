@@ -64,3 +64,13 @@ func StripToolErrorText(text string) string {
 	out = multiBlankRe.ReplaceAllString(out, "\n\n")
 	return strings.TrimSpace(out)
 }
+
+// IsToolErrorOnlyText reports whether text consists only of internal tool
+// execution / argument validation error lines.
+func IsToolErrorOnlyText(text string) bool {
+	t := strings.TrimSpace(text)
+	if t == "" || !toolErrorLineRe.MatchString(t) {
+		return false
+	}
+	return strings.TrimSpace(StripToolErrorText(t)) == ""
+}

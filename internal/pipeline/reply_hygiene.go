@@ -45,3 +45,5 @@ func isOpenerOnlyReply(text string) bool {
 }
 
 const openerUnfinishedText = "這件我還沒查完，目前沒有結論。要我繼續查的話跟我說一聲。"
+
+const toolErrorUnfinishedText = "剛剛有一步沒有順利執行，這件還沒有結果。要我再試一次的話跟我說。"

@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -153,6 +154,34 @@ func TestToolErrorTextStrippedFromReply(t *testing.T) {
 		t.Fatalf("reply not sent: %v", bridgeSent(env))
 	}
 	if sentContains(env, "Could not execute") || sentContains(env, "not valid JSON") {
+		t.Fatalf("tool error leaked: %v", bridgeSent(env))
+	}
+}
+
+func TestToolErrorOnlyReplyIsRetriedNotSent(t *testing.T) {
+	dec := &routeRecorder{answer: func(string) string { return RouteActionIgnore }}
+	env, _, release, started := setupRunningGroup(t, dec, 50*time.Millisecond, 5)
+	defer close(release)
+	var calls atomic.Int32
+	env.svc.Runner = &hookCaptureRunner{
+		run: func(ctx context.Context, history []*agent.Message, tools []agent.Tool) (*agent.Result, error) {
+			started.Add(1)
+			if calls.Add(1) == 1 {
+				return &agent.Result{Text: "⚠ Could not execute tool(s): \"chat_id\": expected integer, got string"}, nil
+			}
+			for _, m := range history {
+				if m != nil && strings.Contains(m.Content, "[tool error]") {
+					return &agent.Result{Text: "帳房提案管理目前沒有查看終端餘額的功能。"}, nil
+				}
+			}
+			return &agent.Result{Text: "retry missing tool error"}, nil
+		},
+	}
+	startFirst(env, gmsg(970, 555, "皮爾卡松", "就目前電投賬房這塊的一些建議和問題咨詢", 0, false))
+	if !waitUntil(t, 3*time.Second, func() bool { return sentContains(env, "終端餘額") }) {
+		t.Fatalf("retry answer not sent: %v", bridgeSent(env))
+	}
+	if sentContains(env, "Could not execute") || sentContains(env, "expected integer") {
 		t.Fatalf("tool error leaked: %v", bridgeSent(env))
 	}
 }
