@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 
 	"tgagent/internal/secrets"
 	"tgagent/internal/store"
@@ -16,6 +17,24 @@ import (
 type Service struct {
 	st      *store.Store
 	decrypt DecryptFunc
+	// mutations counts long-term memory changes (approve / supersede /
+	// restore / pin / status). Retrieval caches key on it so a supersede
+	// invalidates cached blocks immediately instead of after the TTL.
+	mutations atomic.Int64
+}
+
+// MutationVersion returns the long-term memory mutation counter.
+func (s *Service) MutationVersion() int64 {
+	if s == nil {
+		return 0
+	}
+	return s.mutations.Load()
+}
+
+func (s *Service) bumpMutations() {
+	if s != nil {
+		s.mutations.Add(1)
+	}
 }
 
 func New(st *store.Store) *Service {
@@ -367,8 +386,12 @@ type LongTerm struct {
 	// the approved memory with this id.
 	ReplacesID string `json:"replaces_id"`
 	// SupersededBy is set on a memory whose status is "superseded".
-	SupersededBy string   `json:"superseded_by"`
-	Tags         []string `json:"tags,omitempty"`
+	SupersededBy string `json:"superseded_by"`
+	// ValidFrom is when this memory became effective (approval time).
+	// Version chain: status + superseded_by + valid_from identify the
+	// currently active value and when it took over from its predecessor.
+	ValidFrom string   `json:"valid_from"`
+	Tags      []string `json:"tags,omitempty"`
 }
 
 // Propose records a pending-review long-term memory. source is the
@@ -385,10 +408,11 @@ func (s *Service) Propose(accountID, scope string, chatID int64, content string,
 			s.st.LogChat("warn", accountID, chatID, "memory: redacted sensitive data before proposing memory")
 		}
 	}
+	now := store.Now()
 	lt := &LongTerm{ID: secrets.NewID(), AccountID: accountID, Scope: scope, ChatID: chatID,
-		Content: content, Status: "pending", Source: src, CreatedAt: store.Now()}
-	_, err := s.st.DB().Exec(`INSERT INTO memories(id,account_id,scope,chat_id,content,status,source,created_at)
-		VALUES(?,?,?,?,?,?,?,?)`, lt.ID, lt.AccountID, lt.Scope, lt.ChatID, lt.Content, lt.Status, lt.Source, lt.CreatedAt)
+		Content: content, Status: "pending", Source: src, CreatedAt: now, ValidFrom: now}
+	_, err := s.st.DB().Exec(`INSERT INTO memories(id,account_id,scope,chat_id,content,status,source,created_at,valid_from)
+		VALUES(?,?,?,?,?,?,?,?,?)`, lt.ID, lt.AccountID, lt.Scope, lt.ChatID, lt.Content, lt.Status, lt.Source, lt.CreatedAt, lt.ValidFrom)
 	return lt, err
 }
 
@@ -424,15 +448,13 @@ func (s *Service) AddApproved(accountID, scope string, chatID int64, content, so
 		return nil, err
 	}
 	lt.Status = "approved"
+	lt.ValidFrom = store.Now()
 	return lt, nil
 }
 
 // Get returns one long-term memory by id.
 func (s *Service) Get(id string) (*LongTerm, error) {
-	var lt LongTerm
-	err := s.st.DB().QueryRow(`SELECT id,account_id,scope,chat_id,content,status,source,created_at
-		FROM memories WHERE id=?`, id).Scan(&lt.ID, &lt.AccountID, &lt.Scope, &lt.ChatID,
-		&lt.Content, &lt.Status, &lt.Source, &lt.CreatedAt)
+	lt, err := scanLongTerm(s.st.DB().QueryRow(`SELECT `+longTermCols+` FROM memories WHERE id=?`, id))
 	if err != nil {
 		return nil, err
 	}
@@ -440,18 +462,26 @@ func (s *Service) Get(id string) (*LongTerm, error) {
 }
 
 func (s *Service) SetStatus(id, status string) error {
-	res, err := s.st.DB().Exec(`UPDATE memories SET status=? WHERE id=?`, status, id)
+	var res sql.Result
+	var err error
+	if status == "approved" {
+		// Effective from approval time (version-chain valid_from).
+		res, err = s.st.DB().Exec(`UPDATE memories SET status=?, valid_from=? WHERE id=?`, status, store.Now(), id)
+	} else {
+		res, err = s.st.DB().Exec(`UPDATE memories SET status=? WHERE id=?`, status, id)
+	}
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return sql.ErrNoRows
 	}
+	s.bumpMutations()
 	return nil
 }
 
 func (s *Service) List(accountID string) ([]LongTerm, error) {
-	rows, err := s.st.DB().Query(`SELECT id,account_id,scope,chat_id,content,status,source,created_at
+	rows, err := s.st.DB().Query(`SELECT `+longTermCols+`
 		FROM memories WHERE account_id=? ORDER BY created_at DESC`, accountID)
 	if err != nil {
 		return nil, err
@@ -459,8 +489,8 @@ func (s *Service) List(accountID string) ([]LongTerm, error) {
 	defer rows.Close()
 	var out []LongTerm
 	for rows.Next() {
-		var lt LongTerm
-		if err := rows.Scan(&lt.ID, &lt.AccountID, &lt.Scope, &lt.ChatID, &lt.Content, &lt.Status, &lt.Source, &lt.CreatedAt); err != nil {
+		lt, err := scanLongTerm(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, lt)

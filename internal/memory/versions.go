@@ -24,6 +24,7 @@ type MemoryVersion struct {
 	Tags         []string `json:"tags,omitempty"`
 	ReplacesID   string   `json:"replaces_id,omitempty"`
 	SupersededBy string   `json:"superseded_by,omitempty"`
+	ValidFrom    string   `json:"valid_from,omitempty"`
 	Op           string   `json:"op"`
 	EditedBy     string   `json:"edited_by"`
 	CreatedAt    string   `json:"created_at"`
@@ -43,6 +44,7 @@ CREATE TABLE IF NOT EXISTS memory_versions(
  tags_json TEXT NOT NULL DEFAULT '[]',
  replaces_id TEXT NOT NULL DEFAULT '',
  superseded_by TEXT NOT NULL DEFAULT '',
+ valid_from TEXT NOT NULL DEFAULT '',
  op TEXT NOT NULL DEFAULT '',
  edited_by TEXT NOT NULL DEFAULT '',
  created_at TEXT NOT NULL
@@ -55,6 +57,9 @@ func (s *Service) migrateVersions() {
 		return
 	}
 	_, _ = s.st.DB().Exec(memoryVersionsSchema)
+	if !s.hasColumn("memory_versions", "valid_from") {
+		_, _ = s.st.DB().Exec(`ALTER TABLE memory_versions ADD COLUMN valid_from TEXT NOT NULL DEFAULT ''`)
+	}
 }
 
 // RecordMemoryVersion saves a point-in-time snapshot of lt into memory_versions.
@@ -73,9 +78,9 @@ func (s *Service) RecordMemoryVersion(lt *LongTerm, op, editedBy string) {
 		}
 	}
 	_, _ = s.st.DB().Exec(`
-		INSERT INTO memory_versions(memory_id,account_id,scope,chat_id,content,status,source,pinned,tags_json,replaces_id,superseded_by,op,edited_by,created_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		lt.ID, lt.AccountID, lt.Scope, lt.ChatID, lt.Content, lt.Status, lt.Source, pinned, tagsJSON, lt.ReplacesID, lt.SupersededBy, op, editedBy, store.Now(),
+		INSERT INTO memory_versions(memory_id,account_id,scope,chat_id,content,status,source,pinned,tags_json,replaces_id,superseded_by,valid_from,op,edited_by,created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		lt.ID, lt.AccountID, lt.Scope, lt.ChatID, lt.Content, lt.Status, lt.Source, pinned, tagsJSON, lt.ReplacesID, lt.SupersededBy, lt.ValidFrom, op, editedBy, store.Now(),
 	)
 }
 
@@ -106,11 +111,11 @@ func (s *Service) ListMemoryVersions(memoryID string, limit int) ([]MemoryVersio
 	var err error
 	if strings.TrimSpace(memoryID) != "" {
 		rows, err = s.st.DB().Query(`
-			SELECT id,memory_id,account_id,scope,chat_id,content,status,source,pinned,tags_json,replaces_id,superseded_by,op,edited_by,created_at
+			SELECT id,memory_id,account_id,scope,chat_id,content,status,source,pinned,tags_json,replaces_id,superseded_by,COALESCE(NULLIF(valid_from,''),created_at),op,edited_by,created_at
 			FROM memory_versions WHERE memory_id=? ORDER BY id DESC LIMIT ?`, memoryID, limit)
 	} else {
 		rows, err = s.st.DB().Query(`
-			SELECT id,memory_id,account_id,scope,chat_id,content,status,source,pinned,tags_json,replaces_id,superseded_by,op,edited_by,created_at
+			SELECT id,memory_id,account_id,scope,chat_id,content,status,source,pinned,tags_json,replaces_id,superseded_by,COALESCE(NULLIF(valid_from,''),created_at),op,edited_by,created_at
 			FROM memory_versions ORDER BY id DESC LIMIT ?`, limit)
 	}
 	if err != nil {
@@ -122,7 +127,7 @@ func (s *Service) ListMemoryVersions(memoryID string, limit int) ([]MemoryVersio
 		var v MemoryVersion
 		var pinned int
 		var tagsJSON string
-		if err := rows.Scan(&v.ID, &v.MemoryID, &v.AccountID, &v.Scope, &v.ChatID, &v.Content, &v.Status, &v.Source, &pinned, &tagsJSON, &v.ReplacesID, &v.SupersededBy, &v.Op, &v.EditedBy, &v.CreatedAt); err != nil {
+		if err := rows.Scan(&v.ID, &v.MemoryID, &v.AccountID, &v.Scope, &v.ChatID, &v.Content, &v.Status, &v.Source, &pinned, &tagsJSON, &v.ReplacesID, &v.SupersededBy, &v.ValidFrom, &v.Op, &v.EditedBy, &v.CreatedAt); err != nil {
 			return nil, err
 		}
 		v.Pinned = pinned != 0
@@ -142,9 +147,9 @@ func (s *Service) RestoreMemoryVersion(versionID int64, editedBy string) (*LongT
 	var pinned int
 	var tagsJSON string
 	err := s.st.DB().QueryRow(`
-		SELECT id,memory_id,account_id,scope,chat_id,content,status,source,pinned,tags_json,replaces_id,superseded_by,op,edited_by,created_at
+		SELECT id,memory_id,account_id,scope,chat_id,content,status,source,pinned,tags_json,replaces_id,superseded_by,COALESCE(NULLIF(valid_from,''),created_at),op,edited_by,created_at
 		FROM memory_versions WHERE id=?`, versionID).Scan(
-		&v.ID, &v.MemoryID, &v.AccountID, &v.Scope, &v.ChatID, &v.Content, &v.Status, &v.Source, &pinned, &tagsJSON, &v.ReplacesID, &v.SupersededBy, &v.Op, &v.EditedBy, &v.CreatedAt,
+		&v.ID, &v.MemoryID, &v.AccountID, &v.Scope, &v.ChatID, &v.Content, &v.Status, &v.Source, &pinned, &tagsJSON, &v.ReplacesID, &v.SupersededBy, &v.ValidFrom, &v.Op, &v.EditedBy, &v.CreatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, sql.ErrNoRows
@@ -163,13 +168,13 @@ func (s *Service) RestoreMemoryVersion(versionID int64, editedBy string) (*LongT
 	if existing, gerr := s.GetFull(v.MemoryID); gerr == nil && existing != nil {
 		s.RecordMemoryVersion(existing, "before_restore", editedBy)
 		_, err = s.st.DB().Exec(
-			`UPDATE memories SET scope=?, content=?, status=?, pinned=?, tags_json=?, superseded_by='' WHERE id=?`,
-			v.Scope, v.Content, restoreStatus, pinned, tagsJSON, v.MemoryID,
+			`UPDATE memories SET scope=?, content=?, status=?, pinned=?, tags_json=?, superseded_by='', valid_from=? WHERE id=?`,
+			v.Scope, v.Content, restoreStatus, pinned, tagsJSON, store.Now(), v.MemoryID,
 		)
 	} else {
 		_, err = s.st.DB().Exec(
-			`INSERT INTO memories(id,account_id,scope,chat_id,content,status,source,pinned,tags_json,replaces_id,superseded_by,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,'',?)`,
-			v.MemoryID, v.AccountID, v.Scope, v.ChatID, v.Content, restoreStatus, v.Source, pinned, tagsJSON, v.ReplacesID, v.CreatedAt,
+			`INSERT INTO memories(id,account_id,scope,chat_id,content,status,source,pinned,tags_json,replaces_id,superseded_by,created_at,valid_from) VALUES(?,?,?,?,?,?,?,?,?,?,'',?,?)`,
+			v.MemoryID, v.AccountID, v.Scope, v.ChatID, v.Content, restoreStatus, v.Source, pinned, tagsJSON, v.ReplacesID, v.CreatedAt, store.Now(),
 		)
 	}
 	if err != nil {
@@ -180,6 +185,7 @@ func (s *Service) RestoreMemoryVersion(versionID int64, editedBy string) (*LongT
 		return nil, err
 	}
 	restored.Tags = v.Tags
+	s.bumpMutations()
 	s.RecordMemoryVersion(restored, fmt.Sprintf("restore_v%d", versionID), editedBy)
 	if restored.Status == "approved" {
 		s.EmbedMemoryAsync(restored.ID)
@@ -226,6 +232,7 @@ func (s *Service) SupersedeMemory(oldID, newID, editedBy string) (*LongTerm, err
 	s.DeleteVector(oldID)
 	oldLT.Status = "superseded"
 	oldLT.SupersededBy = newID
+	s.bumpMutations()
 	s.RecordMemoryVersion(oldLT, "superseded", editedBy)
 	return oldLT, nil
 }
