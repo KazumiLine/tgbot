@@ -531,14 +531,25 @@ func runCursorTask(ctx context.Context, d *Deps, tc core.ToolContext, opts curso
 		}
 		return out, err
 	}
+	if prev, ok := d.cursorWorkerMismatchFor(tc.RunID); ok {
+		// A previous dispatch in this turn found no matching worker.
+		// Re-dispatching the same way would fail again: report instead.
+		msg := "cursor api not dispatched: 先前這輪派工失敗，原因是沒有符合條件的 Cursor worker（" + prev + "）。不要用同樣方式重新派工；請直接告訴使用者 Cursor worker 沒有接到任務、需要檢查 worker 名稱設定。"
+		d.noteCursorOutcome(tc.RunID, CursorOutcome{Err: msg, Prompt: opts.Prompt})
+		return msg, errors.New(msg)
+	}
 	return runCursorAPI(ctx, d, tc, apiKey, opts)
 }
 
 func runCursorAPI(ctx context.Context, d *Deps, tc core.ToolContext, apiKey string, opts cursorTaskOpts) (string, error) {
 	cfg := ResolveCursorAPIConfig(d.Store, opts.Workspace, opts.RepoURL, opts.RepoRef, opts.Model)
 	fullPrompt := cursorPromptFor(tc, opts.Prompt)
+	// Media paths inside the data dir are rewritten to staged copies the
+	// self-hosted worker can read.
+	fullPrompt, stagedFromPrompt := stageCursorPromptMediaPaths(d, fullPrompt)
 
 	att := collectCursorAttachments(ctx, d, tc, opts.Attachments, opts.MsgIDs, cfg.EnvType)
+	att.FileCount += stagedFromPrompt
 	if att.TextAppendix != "" {
 		fullPrompt = fullPrompt + "\n\n" + att.TextAppendix
 	}
@@ -752,6 +763,12 @@ func runCursorAPI(ctx context.Context, d *Deps, tc core.ToolContext, apiKey stri
 		if errDetail == "" {
 			errDetail = statusUpper
 		}
+		if isCursorWorkerMismatch(errDetail) {
+			d.markCursorWorkerMismatch(tc.RunID, errDetail)
+			msg := fmt.Sprintf("Cursor 任務沒有啟動：沒有符合條件的自架 worker（%s）。agent=%s url=%s。這不是檔案或內容的問題，用同樣設定重新派工也會失敗，請不要重新派工，直接回報使用者需要檢查 Cursor worker 名稱設定。", sanitizeCursorSecret(errDetail, apiKey), agentID, agentURL)
+			d.noteCursorOutcome(tc.RunID, CursorOutcome{Err: msg, Prompt: fullPrompt})
+			return msg, errors.New(msg)
+		}
 		cerr := fmt.Errorf("cursor api run ended with status %s: %s", statusUpper, sanitizeCursorSecret(errDetail, apiKey))
 		d.noteCursorOutcome(tc.RunID, CursorOutcome{
 			Reply:  sanitizeCursorSecret(strings.TrimSpace(runInfo.Result.String()), apiKey),
@@ -909,6 +926,8 @@ func runCursorFollowup(ctx context.Context, d *Deps, tc core.ToolContext, agentI
 
 	cfg := ResolveCursorAPIConfig(d.Store, target.Workspace, "", "", "")
 	att := collectCursorAttachments(ctx, d, tc, attachments, msgIDs, cfg.EnvType)
+	prompt, stagedFromPrompt := stageCursorPromptMediaPaths(d, prompt)
+	att.FileCount += stagedFromPrompt
 	fullPrompt := prompt
 	if att.TextAppendix != "" {
 		fullPrompt = fullPrompt + "\n\n" + att.TextAppendix
@@ -974,4 +993,36 @@ func runCursorFollowup(ctx context.Context, d *Deps, tc core.ToolContext, agentI
 		fmt.Fprintf(&sb, " warnings: %s", strings.Join(att.Warnings, "; "))
 	}
 	return sanitizeCursorSecret(sb.String(), apiKey), nil
+}
+
+// isCursorWorkerMismatch reports a run that never started because no
+// self-hosted worker matched the requested labels.
+func isCursorWorkerMismatch(detail string) bool {
+	low := strings.ToLower(detail)
+	return strings.Contains(low, "none matched") ||
+		strings.Contains(low, "no matching worker") ||
+		strings.Contains(low, "no worker matched") ||
+		(strings.Contains(low, "startup_failed") && strings.Contains(low, "worker"))
+}
+
+func (d *Deps) markCursorWorkerMismatch(runID, detail string) {
+	if d == nil || runID == "" {
+		return
+	}
+	d.cursorMismatchMu.Lock()
+	defer d.cursorMismatchMu.Unlock()
+	if d.cursorMismatch == nil {
+		d.cursorMismatch = map[string]string{}
+	}
+	d.cursorMismatch[runID] = detail
+}
+
+func (d *Deps) cursorWorkerMismatchFor(runID string) (string, bool) {
+	if d == nil || runID == "" {
+		return "", false
+	}
+	d.cursorMismatchMu.Lock()
+	defer d.cursorMismatchMu.Unlock()
+	v, ok := d.cursorMismatch[runID]
+	return v, ok
 }

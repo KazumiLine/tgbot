@@ -139,8 +139,10 @@ type Deps struct {
 	// Nil = fall back to the plain-text NotifyOperator notice.
 	NotifyMemoryReview func(ctx context.Context, accountID, id, scope, content string) error
 
-	cursorOutMu sync.Mutex
-	cursorOut   map[string]CursorOutcome // per RunID, see cursor_handoff.go
+	cursorOutMu      sync.Mutex
+	cursorOut        map[string]CursorOutcome // per RunID, see cursor_handoff.go
+	cursorMismatchMu sync.Mutex
+	cursorMismatch   map[string]string // per RunID: last no-matching-worker error
 
 	mu      sync.Mutex
 	runs    map[string]*runState // per-RunID loop/handoff state

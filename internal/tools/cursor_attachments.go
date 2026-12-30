@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 
@@ -70,6 +71,7 @@ func collectCursorAttachments(ctx context.Context, d *Deps, tc core.ToolContext,
 	}
 
 	// 1. Explicit local file paths passed by the model (must pass checkPath).
+	//    Telegram media saved under <DataDir>/media is allowed and staged.
 	for _, p := range explicitPaths {
 		p = strings.TrimSpace(p)
 		if p == "" {
@@ -77,6 +79,10 @@ func collectCursorAttachments(ctx context.Context, d *Deps, tc core.ToolContext,
 		}
 		resolved, err := d.checkPath(p)
 		if err != nil {
+			if mp, ok := d.cursorMediaPath(p); ok {
+				addItem(rawAttachment{Path: mp, Source: "arg"})
+				continue
+			}
 			out.Warnings = append(out.Warnings, fmt.Sprintf("略過不允許的路徑 %s：%v", p, err))
 			continue
 		}
@@ -124,6 +130,13 @@ func collectCursorAttachments(ctx context.Context, d *Deps, tc core.ToolContext,
 	for _, mid := range explicitMsgIDs {
 		downloadMsg(mid, "msg", true)
 	}
+
+	// 2b. Every message of the triggering batch (e.g. files sent right
+	//     before or after the request), even when the model gave no msg_ids.
+	for _, mid := range tc.BatchMsgIDs {
+		downloadMsg(mid, "batch", false)
+	}
+	downloadMsg(tc.TriggerMsgID, "batch", false)
 
 	// 3. Current turn's own media (if any).
 	if strings.TrimSpace(tc.MediaPath) != "" {
@@ -313,4 +326,58 @@ func sanitizeAttachmentFilename(name string) string {
 		out = out[:80]
 	}
 	return out
+}
+
+// cursorMediaPath returns the resolved path when p is an existing regular
+// file under <DataDir>/media (Telegram downloads). Other data-dir files
+// (master key, DB, credentials) stay blocked.
+func (d *Deps) cursorMediaPath(p string) (string, bool) {
+	if d == nil || strings.TrimSpace(d.DataDir) == "" || strings.TrimSpace(p) == "" {
+		return "", false
+	}
+	resolved := d.resolvePath(strings.TrimSpace(p))
+	root := absEval(filepath.Join(d.DataDir, "media"))
+	if !strings.HasPrefix(resolved, root+string(filepath.Separator)) {
+		return "", false
+	}
+	if IsSensitivePath(resolved, "") {
+		return "", false
+	}
+	fi, err := os.Stat(resolved)
+	if err != nil || fi.IsDir() {
+		return "", false
+	}
+	return resolved, true
+}
+
+var cursorMediaPathRe = regexp.MustCompile(`(/[^\s"'「」（）()，,。；;：:]*?/media/[^\s"'「」（）()，,。；;：:]+)`)
+
+// stageCursorPromptMediaPaths finds <DataDir>/media paths written into the
+// Cursor prompt, stages copies under the cursor attachment dir (readable by
+// the self-hosted worker and outside the data dir), and rewrites the prompt
+// to point at the staged copies. Returns the rewritten prompt and how many
+// files were staged.
+func stageCursorPromptMediaPaths(d *Deps, prompt string) (string, int) {
+	if d == nil || strings.TrimSpace(d.DataDir) == "" || !strings.Contains(prompt, "/media/") {
+		return prompt, 0
+	}
+	staged := map[string]string{}
+	n := 0
+	out := cursorMediaPathRe.ReplaceAllStringFunc(prompt, func(m string) string {
+		mp, ok := d.cursorMediaPath(m)
+		if !ok {
+			return m
+		}
+		if dst, ok := staged[mp]; ok {
+			return dst
+		}
+		dst, err := stageCursorAttachmentFile(d.cursorAttachmentDir(), mp, filepath.Base(mp))
+		if err != nil {
+			return m
+		}
+		staged[mp] = dst
+		n++
+		return dst
+	})
+	return out, n
 }

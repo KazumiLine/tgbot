@@ -87,6 +87,20 @@ func (s *Service) sendCursorOutcomeAfterFailure(turnCtx context.Context, acct *A
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	text := s.summarizeCursorOutcome(ctx, acct, co)
+	var deliv *cursorDelivery
+	if cd := s.prepareCursorDelivery(ctx, acct, s.cursorDepsFor(acct.ID), "", co); cd != nil {
+		deliv = cd
+		text = cd.text
+	}
+	if deliv != nil {
+		text = stripCursorSendQuestion(text)
+		if strings.TrimSpace(text) == "" {
+			text = deliv.full
+			if deliv.sendDoc {
+				text = "Cursor 做完了，完整結果在附件檔案裡。"
+			}
+		}
+	}
 	if text == "" {
 		return
 	}
@@ -101,6 +115,12 @@ func (s *Service) sendCursorOutcomeAfterFailure(turnCtx context.Context, acct *A
 			replyTo = msg.MsgID
 		}
 		sentID = s.sendBubblesPaced(ctx, acct.ID, msg.ChatID, text, replyTo, false)
+	}
+	if deliv != nil && deliv.sendDoc {
+		if !s.sendCursorDocument(ctx, acct, msg.ChatID, deliv) {
+			extra := cursorDeliveryFallbackText(deliv)
+			_ = s.sendBubblesPaced(ctx, acct.ID, msg.ChatID, extra, 0, false)
+		}
 	}
 	_ = s.Memory.Record(acct.ID, msg.ChatID, msg.ChatType, 0, acct.Name, "assistant", text, sentID)
 	if sentID != 0 {
@@ -183,4 +203,13 @@ func (s *Service) cursorUserText(msg core.IncomingMessage, opts runOptions) stri
 	}
 	b.WriteString("\n\n請以【對方原話】為準，結合上面的上下文判斷要處理的事情。")
 	return b.String()
+}
+
+func (s *Service) cursorDepsFor(accountID string) *tools.Deps {
+	if s.ToolsDeps != nil {
+		if d := s.ToolsDeps(accountID); d != nil {
+			return d
+		}
+	}
+	return &tools.Deps{Store: s.Store, Memory: s.Memory}
 }

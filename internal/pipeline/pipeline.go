@@ -1366,9 +1366,15 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	// Cursor handoff: when this turn dispatched cursor_task, the chat gets
 	// a short summary of Cursor's result instead of Cursor's long report
 	// or the chat model's own text.
+	var cursorDeliv *cursorDelivery
 	if co, ok := deps.TakeCursorOutcome(runID); ok {
 		cursorRan = true
-		if ct := s.summarizeCursorOutcome(ctx, acct, co); ct != "" {
+		// Deliver the full Cursor result: inline when short, otherwise as
+		// a .md document together with a short summary.
+		if cd := s.prepareCursorDelivery(ctx, acct, deps, runID, co); cd != nil {
+			cursorDeliv = cd
+			text = cd.text
+		} else if ct := s.summarizeCursorOutcome(ctx, acct, co); ct != "" {
 			text = ct
 		}
 	}
@@ -1382,7 +1388,10 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		if forced {
 			cursorRan = true
 			if co, ok := deps.TakeCursorOutcome(runID); ok {
-				if ct := s.summarizeCursorOutcome(ctx, acct, co); ct != "" {
+				if cd := s.prepareCursorDelivery(ctx, acct, deps, runID, co); cd != nil {
+					cursorDeliv = cd
+					text = cd.text
+				} else if ct := s.summarizeCursorOutcome(ctx, acct, co); ct != "" {
 					text = ct
 				}
 			}
@@ -1557,6 +1566,29 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 			jobStatus = "canceled"
 			jobErrText = "已中止"
 			return text, nil
+		}
+	}
+	if cursorDeliv != nil && cursorDeliv.sendDoc && !opts.suppressSend {
+		if !s.sendCursorDocument(ctx, acct, msg.ChatID, cursorDeliv) {
+			text = cursorDeliveryFallbackText(cursorDeliv)
+		}
+	}
+	if cursorDeliv != nil {
+		if fixed, changed := enforceCursorAttachmentClaim(text, cursorDeliv); changed {
+			text = fixed
+			if cursorDeliv.sendDoc && !cursorDeliv.docSent && !opts.suppressSend {
+				// Claim says attached but the document is missing: send full text.
+				text = cursorDeliveryFallbackText(cursorDeliv)
+			}
+		}
+		text = stripCursorSendQuestion(text)
+		if strings.TrimSpace(text) == "" {
+			text = "Cursor 做完了，完整結果如下。"
+			if cursorDeliv.docSent {
+				text = "Cursor 做完了，完整結果在附件檔案裡。"
+			} else if !cursorDeliv.sendDoc {
+				text = cursorDeliv.full
+			}
 		}
 	}
 	if !opts.suppressSend {

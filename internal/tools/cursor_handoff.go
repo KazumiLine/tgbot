@@ -84,6 +84,12 @@ func cursorPromptFor(tc core.ToolContext, modelPrompt string) string {
 	} else {
 		out = tc.UserText
 		desc := strings.TrimSpace(strings.ReplaceAll(modelPrompt, cursorConstraints, ""))
+		if desc != "" && isCursorContinuationPrompt(desc) && !userAsksCursorContinuation(tc.UserText) {
+			// A rerun of an earlier request must be a fresh full request:
+			// drop the model's "continue the previous round / only output
+			// the remaining part" framing, which would hide part of the answer.
+			desc = cursorFreshRerunNote
+		}
 		if desc != "" && !strings.Contains(out, desc) {
 			if r := []rune(desc); len(r) > cursorModelDescMaxRunes {
 				desc = string(r[:cursorModelDescMaxRunes]) + "…"
@@ -105,4 +111,32 @@ func cursorPromptFor(tc core.ToolContext, modelPrompt string) string {
 // NoteCursorOutcomeForTest records an outcome for tests in other packages.
 func (d *Deps) NoteCursorOutcomeForTest(runID, reply, errText string) {
 	d.noteCursorOutcome(runID, CursorOutcome{Reply: reply, Err: errText})
+}
+
+const cursorFreshRerunNote = "這是一次重新執行的完整請求：請依照【對方原話】從頭完整處理並輸出完整結果（例如把所有項目分類並逐項回答），不要只延續先前某一輪、不要只輸出其中一部分，也不要省略先前已經整理過的內容。"
+
+var cursorContinuationMarkers = []string{
+	"延續上一輪", "延續上輪", "延續前一輪", "接續上一輪", "接續上輪", "繼續上一輪", "繼續上輪",
+	"上一輪的後續", "前一輪的後續", "的後續）", "只輸出「問題清單」", "只輸出問題清單", "只輸出「疑問清單」",
+	"只輸出疑問清單", "不要重複輸出", "不接續", "只補", "剩餘的部分", "剩下的部分",
+}
+
+func isCursorContinuationPrompt(s string) bool {
+	for _, m := range cursorContinuationMarkers {
+		if strings.Contains(s, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// userAsksCursorContinuation reports whether the person themselves asked to
+// continue or to only get part of the result.
+func userAsksCursorContinuation(s string) bool {
+	for _, m := range []string{"繼續", "延續", "接續", "接著", "補充", "補上", "只列", "只要問題", "只要疑問", "只輸出"} {
+		if strings.Contains(s, m) {
+			return true
+		}
+	}
+	return false
 }

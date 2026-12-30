@@ -57,6 +57,7 @@ func (f *fakeRunner) Generate(ctx context.Context, accountID string, p agent.Pro
 type fakeBridge struct {
 	mu   sync.Mutex
 	sent []string
+	docs []string
 }
 
 func (b *fakeBridge) AccountID() string { return "a1" }
@@ -81,6 +82,9 @@ func (b *fakeBridge) SendPhoto(ctx context.Context, chatID int64, path, caption 
 	return nil
 }
 func (b *fakeBridge) SendDocument(ctx context.Context, chatID int64, path, caption string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.docs = append(b.docs, path)
 	return nil
 }
 func (b *fakeBridge) Dialogs(ctx context.Context, limit int) ([]core.Dialog, error) { return nil, nil }
@@ -102,7 +106,9 @@ func (b *fakeBridge) PinMessage(ctx context.Context, chatID int64, msgID int) er
 func (b *fakeBridge) SendPoll(ctx context.Context, chatID int64, question string, options []string) error {
 	return nil
 }
-func (b *fakeBridge) DownloadMedia(ctx context.Context, chatID int64, msgID int) (*core.DownloadedMedia, error) { return nil, nil }
+func (b *fakeBridge) DownloadMedia(ctx context.Context, chatID int64, msgID int) (*core.DownloadedMedia, error) {
+	return nil, nil
+}
 func (b *fakeBridge) UpdateProfile(ctx context.Context, firstName, lastName, bio string) error {
 	return nil
 }
