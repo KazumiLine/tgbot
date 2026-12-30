@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 
 	"tgagent/internal/core"
@@ -88,8 +89,11 @@ func (s *Service) OnEdit(msg core.IncomingMessage) {
 		s.Store.LogChat("info", msg.AccountID, msg.ChatID, fmt.Sprintf("edit ignored: msg=%d was not recorded", msg.MsgID))
 		return
 	}
-	if prev.Content == msg.Text {
-		return // no text change (link preview, reaction metadata, ...)
+	if prev.Content == msg.Text || sameTextIgnoringAttachmentMarker(prev.Content, msg.Text) {
+		// No real text change (link preview, reaction metadata, or an edit
+		// update that only differs by the bot's own attachment marker).
+		// Keep the stored record, do not requeue, do not mark stale.
+		return
 	}
 	old, state, found, err := s.Memory.ApplyEdit(msg.AccountID, msg.ChatID, msg.MsgID, msg.Text)
 	if err != nil || !found {
@@ -140,6 +144,7 @@ func (s *Service) OnEdit(msg core.IncomingMessage) {
 				return
 			}
 			sess.stale = true
+			sess.staleEditUnchanged = batchTextUnchangedByEdit(sess.batch, msg)
 			replaceEdited(sess.batch, msg)
 			sess.mu.Unlock()
 			q.activeStale = true
@@ -179,6 +184,7 @@ func (s *Service) OnEdit(msg core.IncomingMessage) {
 			return
 		}
 		q.activeStale = true
+		q.activeStaleEditUnchanged = batchTextUnchangedByEdit(q.activeBatch, msg)
 		replaceEdited(q.activeBatch, msg)
 		if !batchHasMsg(q.pending, msg.MsgID) {
 			q.pending = append(q.pending, msg)
@@ -264,4 +270,77 @@ func (s *Service) noteTurnReplied(accountID string, chatID int64) {
 	if running && s.Memory != nil {
 		s.Memory.SetTurnState(accountID, chatID, ids, "replied", false)
 	}
+}
+
+var attachmentMarkerRe = regexp.MustCompile(`\[(?:圖片附件|檔案附件):[^\]\n]*\]`)
+
+// stripAttachmentMarkers removes the "[圖片附件: ...]" / "[檔案附件: ...]"
+// markers the bot appends to stored messages.
+func stripAttachmentMarkers(s string) string {
+	return strings.TrimSpace(attachmentMarkerRe.ReplaceAllString(s, ""))
+}
+
+// sameTextIgnoringAttachmentMarker reports whether two texts are equal once
+// attachment markers and surrounding whitespace are ignored.
+func sameTextIgnoringAttachmentMarker(a, b string) bool {
+	return stripAttachmentMarkers(a) == stripAttachmentMarkers(b)
+}
+
+// batchTextUnchangedByEdit reports whether replacing msg in batch leaves the
+// text effectively unchanged once attachment markers are ignored.
+func batchTextUnchangedByEdit(batch []core.IncomingMessage, msg core.IncomingMessage) bool {
+	for _, m := range batch {
+		if m.MsgID == msg.MsgID && msg.MsgID > 0 {
+			return sameTextIgnoringAttachmentMarker(m.Text, msg.Text)
+		}
+	}
+	return false
+}
+
+// staleEditWasNoop reports whether the stale mark came from an edit that did
+// not effectively change the message text. In that case the completed reply
+// (including a Cursor result) is delivered normally and the message is not
+// run again.
+func (s *Service) staleEditWasNoop(accountID string, chatID int64) bool {
+	q := s.queueFor(accountID, chatID)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	seen := false
+	allNoop := true
+	for _, sess := range q.sessions {
+		sess.mu.Lock()
+		if sess.stale && !sess.replied {
+			seen = true
+			if !sess.staleEditUnchanged {
+				allNoop = false
+			}
+		}
+		sess.mu.Unlock()
+	}
+	if !seen && q.running && q.activeStale && !q.activeReplied {
+		seen = true
+		allNoop = q.activeStaleEditUnchanged
+	}
+	return seen && allNoop
+}
+
+// dropNoopEditedPending removes requeued copies of msgIDs that were only
+// "edited" by an attachment-marker difference, so they are not run again.
+func (s *Service) dropNoopEditedPending(accountID string, chatID int64, msgIDs []int) {
+	q := s.queueFor(accountID, chatID)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	kept := q.pending[:0]
+	for _, m := range q.pending {
+		drop := false
+		for _, id := range msgIDs {
+			if id > 0 && m.MsgID == id && m.Edited {
+				drop = true
+			}
+		}
+		if !drop {
+			kept = append(kept, m)
+		}
+	}
+	q.pending = kept
 }

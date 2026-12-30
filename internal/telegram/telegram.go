@@ -372,6 +372,11 @@ func (a *account) handleEdit(e tg.Entities, msgClass tg.MessageClass) {
 	}
 	in.Edited = true
 	in.EditHide = msg.EditHide
+	// Keep the same attachment marker that new messages carry, so an edit
+	// update that did not change the caption is not mistaken for a text change.
+	if att := extractMediaAttachment(msg); att != nil {
+		in.Text = core.AppendAttachmentTag(in.Text, core.FormatAttachmentTag(in.ChatID, in.MsgID, att))
+	}
 	a.mgr.onEdit(in)
 }
 

@@ -212,6 +212,19 @@ func (s *Service) promiseCheck(ctx context.Context, acct *Account, deps *tools.D
 	if s.cursorTaskRanInJob(runID) {
 		return text, false, false
 	}
+	// A reply that only describes an earlier, already completed delegation
+	// ("上一輪已經請 Cursor 改好") is not a promise to delegate now.
+	if describesPastDelegation(text) {
+		return text, false, false
+	}
+	// The same trigger message already had a successful cursor_task in an
+	// earlier job: do not dispatch it again.
+	if s.priorCursorSucceededForTrigger(acct.ID, tc.ChatID, tc.TriggerMsgID, runID) {
+		if prev := s.priorCursorJobReply(acct.ID, tc.ChatID, tc.TriggerMsgID, runID); prev != "" && isGroupToolContext(tc) {
+			return prev, false, false
+		}
+		return text, false, false
+	}
 	if deps != nil && cursorHandoffAvailable(tc) && ctx.Err() == nil {
 		prompt := "接手完成這項修改。以下是助理這一輪的回覆與已查到的內容：\n" + clipCarryRunes(redactCarry(text), 2000)
 		if f := s.previousJobFindings(acct.ID, tc.ChatID, runID); f != "" {
@@ -238,10 +251,67 @@ func (s *Service) promiseCheck(ctx context.Context, acct *Account, deps *tools.D
 	if s.Jobs != nil {
 		s.Jobs.RecordStep(runID, 0, "status", "", "回覆提到交給 Cursor，但 cursor_task 沒有執行；已改寫回覆並標記為未完成", 0, true)
 	}
+	if isGroupToolContext(tc) {
+		// Never post the internal rewrite notice to a group. Report what the
+		// previous round actually did, otherwise stay silent.
+		if prev := s.previousRoundReport(acct.ID, tc.ChatID, runID); prev != "" {
+			return prev, true, false
+		}
+		return "", true, false
+	}
 	if rest := neutralizeDelegatePromises(text); rest != "" {
 		return notHandedNotice + "\n\n目前查到的內容：\n" + rest, true, false
 	}
 	return notHandedNotice, true, false
+}
+
+func isGroupToolContext(tc core.ToolContext) bool {
+	return tc.ChatType == "group" || tc.ChatType == "supergroup" || tc.ChatType == "channel" || tc.ChatID < 0
+}
+
+var pastDelegationRe = regexp.MustCompile(`(上一輪|上輪|前一輪|先前|之前|剛才|剛剛已經|已經)[^。！？\n]{0,12}(請|交給|交由|給|派)\s*(?i:cursor)|(?i:cursor)[^。！？\n]{0,8}(已經|已)(改好|完成|處理好|做好|修好)`)
+
+// describesPastDelegation reports whether text talks about a delegation that
+// already happened rather than promising a new one.
+func describesPastDelegation(text string) bool {
+	return pastDelegationRe.MatchString(text)
+}
+
+// priorCursorSucceededForTrigger reports whether an earlier job for the same
+// trigger message already ran cursor_task successfully (agent idle/finished).
+func (s *Service) priorCursorSucceededForTrigger(accountID string, chatID int64, triggerMsgID int, runID string) bool {
+	if s.Store == nil || triggerMsgID <= 0 {
+		return false
+	}
+	var n int
+	_ = s.Store.DB().QueryRow(`SELECT COUNT(*) FROM cursor_agents WHERE account_id=? AND chat_id=? AND trigger_msg_id=? AND job_id<>? AND status IN ('idle','finished','done')`,
+		accountID, chatID, triggerMsgID, runID).Scan(&n)
+	return n > 0
+}
+
+func (s *Service) priorCursorJobReply(accountID string, chatID int64, triggerMsgID int, runID string) string {
+	if s.Store == nil || triggerMsgID <= 0 {
+		return ""
+	}
+	var reply string
+	_ = s.Store.DB().QueryRow(`SELECT j.final_reply FROM cursor_agents c JOIN agent_jobs j ON j.id=c.job_id
+		WHERE c.account_id=? AND c.chat_id=? AND c.trigger_msg_id=? AND c.job_id<>? AND c.status IN ('idle','finished','done')
+		ORDER BY c.updated_at DESC LIMIT 1`, accountID, chatID, triggerMsgID, runID).Scan(&reply)
+	return strings.TrimSpace(reply)
+}
+
+// previousRoundReport returns the previous job's final reply in this chat
+// when that job actually ran cursor_task, so a group hears what happened.
+func (s *Service) previousRoundReport(accountID string, chatID int64, runID string) string {
+	prevID, reply, _, ok := s.previousChatJob(accountID, chatID, runID)
+	if !ok || !s.cursorTaskRanInJob(prevID) {
+		return ""
+	}
+	reply = strings.TrimSpace(reply)
+	if strings.Contains(reply, notHandedNotice) {
+		return ""
+	}
+	return reply
 }
 
 func cursorWorkspaceFor(deps *tools.Deps) string {

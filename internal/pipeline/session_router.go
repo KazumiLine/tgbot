@@ -58,11 +58,14 @@ type activeSession struct {
 	currentTool   string
 	currentToolAt time.Time
 
-	mu       sync.Mutex
-	replied  bool
-	stale    bool
-	cancel   context.CancelFunc
-	steering []core.IncomingMessage
+	mu      sync.Mutex
+	replied bool
+	stale   bool
+	// staleEditUnchanged is set when the edit that marked this session
+	// stale did not effectively change the text (attachment marker only).
+	staleEditUnchanged bool
+	cancel             context.CancelFunc
+	steering           []core.IncomingMessage
 	// takenOver is set when the operator said they took over this job.
 	takenOver bool
 }

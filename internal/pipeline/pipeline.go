@@ -208,9 +208,10 @@ type chatQueue struct {
 	// once that turn has sent anything to the chat. activeStale is set
 	// when a message of the running turn was edited before the reply, so
 	// the reply based on the original text is withheld.
-	activeBatch   []core.IncomingMessage
-	activeReplied bool
-	activeStale   bool
+	activeBatch              []core.IncomingMessage
+	activeReplied            bool
+	activeStale              bool
+	activeStaleEditUnchanged bool
 	// Multi-session tracking for concurrent sessions up to MaxConcurrentSessions.
 	sessions    []*activeSession
 	queuedTurns [][]core.IncomingMessage
@@ -1599,7 +1600,17 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		// Agent replies to incoming chat messages are paced like a
 		// person typing; routine/scheduled posts are not.
 		paced := msg.MsgID > 0 && !isUnattended(initiator)
-		if msg.MsgID > 0 && !isUnattended(initiator) && s.withholdStaleReply(acct.ID, msg.ChatID) {
+		staleNoop := false
+		if msg.MsgID > 0 && !isUnattended(initiator) && s.withholdStaleReply(acct.ID, msg.ChatID) && s.staleEditWasNoop(acct.ID, msg.ChatID) {
+			ids := msgIDsOf(opts.batch)
+			if len(ids) == 0 {
+				ids = []int{msg.MsgID}
+			}
+			s.dropNoopEditedPending(acct.ID, msg.ChatID, ids)
+			staleNoop = true
+			s.Store.LogChat("info", acct.ID, msg.ChatID, "edit before reply did not change the text; delivering the completed reply")
+		}
+		if !staleNoop && msg.MsgID > 0 && !isUnattended(initiator) && s.withholdStaleReply(acct.ID, msg.ChatID) {
 			s.Store.LogChat("info", acct.ID, msg.ChatID, "message edited before reply; withholding reply based on the original text")
 		} else if progress != nil && progress.hasMessage() {
 			sentID := progress.deliverFinal(ctx, text, paced)
