@@ -66,21 +66,21 @@ type WalletConnectIface interface {
 }
 
 type Deps struct {
-	Store        *store.Store
-	Bridge       core.Bridge // may be nil when account offline
-	BridgeFor    func(accountID string) (core.Bridge, bool)
-	Workspace    string
-	BrowserDir   string
-	CursorKey    string
+	Store          *store.Store
+	Bridge         core.Bridge // may be nil when account offline
+	BridgeFor      func(accountID string) (core.Bridge, bool)
+	Workspace      string
+	BrowserDir     string
+	CursorKey      string
 	Memory         *memory.Service
 	LettaBlocks    *letta.BlockStore
 	LettaSources   *letta.SourceStore
 	LettaToolRules *letta.ToolRuleStore
 	OnMemoryEdit   func(runID string)
 	Vault          *vault.Service
-	Wallet       WalletIface
-	Schedule     ScheduleIface
-	WebSearchURL string // template containing {query}; empty = DuckDuckGo HTML
+	Wallet         WalletIface
+	Schedule       ScheduleIface
+	WebSearchURL   string // template containing {query}; empty = DuckDuckGo HTML
 	// DataDir is the platform data directory (master.key, DB,
 	// admin-credentials). File-ish tools block everything under
 	// it for every initiator, operator included. Filled by main.
@@ -561,6 +561,7 @@ func summarizeToolResult(tr *schema.ToolResult) string {
 
 // ExecuteMulti runs a multimodal tool through the same audit-first and permission gateway as Execute.
 func ExecuteMulti(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, args json.RawMessage) (*schema.ToolResult, error) {
+	args = normalizeGatewayArgs(spec, args)
 	if spec.RunMulti == nil {
 		out, err := Execute(ctx, d, tc, spec, args)
 		if err != nil {
@@ -676,11 +677,26 @@ func categoryAllowed(tc core.ToolContext, spec Spec) bool {
 	return false
 }
 
+// normalizeGatewayArgs strips provider value-tag artifacts from
+// tool arguments and coerces string values to the spec schema's
+// declared numeric/boolean types (see core.NormalizeToolArgsJSON),
+// so a tagged argument ("<P-106#873222df>", "<3#abcd1234>") reaches
+// the tool as the value the model meant. Well-formed arguments pass
+// through byte-for-byte; audit rows record the normalized form,
+// which is what actually executes.
+func normalizeGatewayArgs(spec Spec, args json.RawMessage) json.RawMessage {
+	if len(args) == 0 {
+		return args
+	}
+	return json.RawMessage(core.NormalizeToolArgsJSON(string(args), spec.Schema))
+}
+
 // Execute runs one tool through the gateway, audit-first: an
 // intent row is written before permission checks and execution,
 // then finished with the result/error. Rejections are audited the
 // same way.
 func Execute(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, args json.RawMessage) (string, error) {
+	args = normalizeGatewayArgs(spec, args)
 	initiator := normalizeInitiator(tc.Initiator)
 	var intentID int64
 	if d.Store != nil {
@@ -1009,6 +1025,23 @@ func narrowSpecs(d *Deps, tc core.ToolContext, query string, visible []Spec, thr
 // catalogFor returns the visible catalog recorded by
 // BuildToolsForQuery, building it on first use (direct Execute
 // without a prior build, e.g. tests).
+// VisibleToolNames returns the names of every tool visible to this
+// run (loaded or discoverable via search_tools/call_tool), after
+// the read-only and category gates. The pipeline uses it to render
+// standing tool guidance only for tools the run can actually reach
+// (G6 resident slimming).
+func VisibleToolNames(d *Deps, tc core.ToolContext) []string {
+	if d == nil {
+		return nil
+	}
+	catalog, _ := d.catalogFor(tc)
+	names := make([]string, 0, len(catalog))
+	for _, spec := range catalog {
+		names = append(names, spec.Name)
+	}
+	return names
+}
+
 func (d *Deps) catalogFor(tc core.ToolContext) ([]Spec, map[string]bool) {
 	d.mu.Lock()
 	catalog, loaded := d.catalog, d.loaded
