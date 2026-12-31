@@ -61,13 +61,13 @@ func TestSelectiveGroupOperatorContextOnlyStaysSilent(t *testing.T) {
 	jr := &judgeRecorder{decision: `{"decision":"ignore","reason":"閒聊"}`}
 	env.svc.Runner = jr
 	env.svc.process([]core.IncomingMessage{groupOp("明天再說", 1)}, pol)
-	if runs, gens := jr.counts(); runs != 0 || gens != 0 {
+	if runs, gens := jr.counts(); runs != 0 || gens != 1 {
 		t.Fatalf("operator context-only: runs=%d gens=%d", runs, gens)
 	}
-	if len(jr.users) > 0 && !strings.Contains(jr.users[0], "(operator)") {
+	if len(jr.users) > 0 && !strings.Contains(jr.users[0], "操作者") {
 		t.Fatalf("judge input should mark operator: %q", jr.users[0])
 	}
-	if len(jr.systems) > 0 && !strings.Contains(jr.systems[0], "configured these conditions") {
+	if len(jr.systems) > 0 && !strings.Contains(jr.systems[0], "有人請助理幫忙") {
 		t.Fatalf("judge prompt missing conditions rule: %q", jr.systems[0])
 	}
 
@@ -78,7 +78,7 @@ func TestSelectiveGroupOperatorContextOnlyStaysSilent(t *testing.T) {
 	eb := &eventBridge{}
 	useBridge(env, eb)
 	env.svc.process([]core.IncomingMessage{groupOp("好喔", 2)}, pol)
-	if runs, gens := jr.counts(); runs != 0 || gens != 0 {
+	if runs, gens := jr.counts(); runs != 0 || gens != 1 {
 		t.Fatalf("operator react: runs=%d gens=%d", runs, gens)
 	}
 
@@ -87,7 +87,7 @@ func TestSelectiveGroupOperatorContextOnlyStaysSilent(t *testing.T) {
 	jr = &judgeRecorder{decision: `{"decision":"reply","reason":"請助理幫忙"}`}
 	env.svc.Runner = jr
 	env.svc.process([]core.IncomingMessage{groupOp("幫我查一下", 3)}, pol)
-	if runs, gens := jr.counts(); runs != 0 || gens != 0 {
+	if runs, gens := jr.counts(); runs != 0 || gens != 1 {
 		t.Fatalf("operator unaddressed: runs=%d gens=%d", runs, gens)
 	}
 }
@@ -120,12 +120,12 @@ func TestSelectiveGroupOperatorAddressedBypassesJudge(t *testing.T) {
 	o := groupOp("三點", 12)
 	o.ReplyToID = 600
 	env.svc.process([]core.IncomingMessage{o}, pol)
-	if runs, gens := jr.counts(); runs != 2 || gens != 0 {
+	if runs, gens := jr.counts(); runs != 2 || gens != 1 {
 		t.Fatalf("operator reply-to-member should stay silent: runs=%d gens=%d", runs, gens)
 	}
 	if len(jr.users) > 0 {
 		last := jr.users[len(jr.users)-1]
-		if !strings.Contains(last, "replying to another member Alice") || !strings.Contains(last, "今天幾點開會") {
+		if !strings.Contains(last, "Alice") || !strings.Contains(last, "今天幾點開會") {
 			t.Fatalf("judge did not see reply target: %q", last)
 		}
 	}

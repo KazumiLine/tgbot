@@ -164,15 +164,6 @@ func (s *Service) pickTurnTarget(msgs []core.IncomingMessage) core.IncomingMessa
 			return msgs[i]
 		}
 	}
-	// Otherwise prefer the last member message over a trailing operator
-	// message that does not address the bot (that one is context only).
-	if acct, err := s.LoadAccount(last.AccountID); err == nil {
-		for i := len(msgs) - 1; i >= 0; i-- {
-			if !s.operatorContextOnly(acct, msgs[i]) {
-				return msgs[i]
-			}
-		}
-	}
 	return last
 }
 

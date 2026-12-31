@@ -614,16 +614,6 @@ func (s *Service) processSession(msgs []core.IncomingMessage, pol chatPolicy, se
 	s.advanceWatermark(last.AccountID, last.ChatID, maxID)
 
 	directlyAddressed := s.isDirectlyAddressed(acct.ID, last.ChatID, msgs)
-	// Selective groups: operator messages that do not address the bot are
-	// context only, and once the operator joined the discussion the bot does
-	// not auto-reply to members' same-topic messages.
-	if kept, silent := s.suppressForOperatorJoin(acct, pol, msgs, directlyAddressed); silent {
-		s.markTurn(last.AccountID, last.ChatID, batchIDs, "silent")
-		return
-	} else if len(kept) != len(msgs) {
-		msgs = kept
-		target = s.pickTurnTarget(msgs)
-	}
 	// A reply after a browser handoff continues the original task: always handle it.
 	if !directlyAddressed && tools.HasBrowserHandoffPending(s.Store, acct.ID, last.ChatID, browserHandoffContinuationTTL) {
 		directlyAddressed = true
@@ -654,11 +644,17 @@ func (s *Service) processSession(msgs []core.IncomingMessage, pol chatPolicy, se
 	if runContextSelect {
 		// If a selective group has configured selective_conditions and decision.Service is active
 		// with SelectiveReply enabled, honor the existing calibrated gate first when not addressed.
-		if needSelectiveJudge && isGroupChat(last.ChatType) && strings.TrimSpace(pol.SelectiveConditions) != "" &&
-			s.decisionService() != nil && (s.decisionService().Override != nil || (s.decisionService().Config().Provider != decision.ProviderOff && s.decisionService().Config().SelectiveReply)) {
-			if !s.judgeSelectiveConditions(ctx, acct, msgs, pol) {
+		if needSelectiveJudge && isGroupChat(last.ChatType) {
+			// Per-message addressee judgment: reply only to a message
+			// addressed to the bot, or an open in-scope question nobody is
+			// already handling. The qualifying message becomes the target.
+			aj := s.judgeAddressees(ctx, acct, pol, msgs)
+			if !aj.Reply {
 				s.markTurn(last.AccountID, last.ChatID, batchIDs, "silent")
 				return
+			}
+			if aj.Target != nil {
+				target = *aj.Target
 			}
 			// Passed calibrated gate: if LookbackCount > 0, still select context & mode.
 			if pol.LookbackCount > 0 {

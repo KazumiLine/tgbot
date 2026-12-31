@@ -77,7 +77,7 @@ func TestSelectiveGroupConditionsGate(t *testing.T) {
 		decision string
 		wantRun  int
 	}{
-		{`{"decision":"reply","reason":"詢問系統狀況"}`, 1},
+		{`{"messages":[{"id":10,"label":"open_question","in_scope":true,"already_handled":false,"reason":"詢問系統狀況"}]}`, 1},
 		{`{"decision":"ignore","reason":"不符合"}`, 0},
 		{"reply", 0},       // non-explicit (not JSON) -> ignore
 		{"sure, reply", 0}, // non-explicit -> ignore

@@ -35,34 +35,6 @@ func (s *Service) routeBatchWhileRunning(key string, q *chatQueue, msgs []core.I
 			return
 		}
 	}
-	if acct != nil && selectiveGroupBatch(pol, msgs) {
-		allContext := true
-		for _, m := range msgs {
-			if !s.operatorContextOnly(acct, m) {
-				allContext = false
-			}
-		}
-		if allContext {
-			// Operator messages that do not address the bot are context only:
-			// never inject them into a running session.
-			s.markTurn(last.AccountID, last.ChatID, ids, "silent")
-			s.releaseHandled(last.AccountID, last.ChatID, ids)
-			s.advanceWatermark(last.AccountID, last.ChatID, maxMsgID(msgs))
-			if s.Store != nil {
-				s.Store.LogChat("info", last.AccountID, last.ChatID,
-					fmt.Sprintf("session_route msgs=%v action=ignore reason=operator_context_only", ids))
-			}
-			return
-		}
-		// Mixed batch: drop operator context-only messages so they are not
-		// injected or routed with the rest.
-		if kept, removed := s.filterOperatorContext(acct, pol, msgs); len(removed) > 0 && len(kept) > 0 {
-			s.markTurn(last.AccountID, last.ChatID, msgIDsOf(removed), "silent")
-			msgs = kept
-			last = msgs[len(msgs)-1]
-			ids = msgIDsOf(msgs)
-		}
-	}
 	decision := s.routeActiveBatch(acct, pol, msgs, snaps)
 
 	// Long-running tool: an injected message would not be read until the
@@ -108,6 +80,33 @@ func (s *Service) routeBatchWhileRunning(key string, q *chatQueue, msgs []core.I
 		s.advanceWatermark(last.AccountID, last.ChatID, maxMsgID(msgs))
 		return
 	case RouteActionInject:
+		if acct != nil && selectiveGroupBatch(pol, msgs) {
+			// Operator messages are injected into a running session only
+			// when directed at the bot.
+			var keep, drop []core.IncomingMessage
+			for _, m := range msgs {
+				if s.operatorContextOnly(acct, m) {
+					drop = append(drop, m)
+				} else {
+					keep = append(keep, m)
+				}
+			}
+			if len(drop) > 0 {
+				s.markTurn(last.AccountID, last.ChatID, msgIDsOf(drop), "silent")
+				if s.Store != nil {
+					s.Store.LogChat("info", last.AccountID, last.ChatID,
+						fmt.Sprintf("session_route msgs=%v action=ignore reason=operator_not_directed_at_bot", msgIDsOf(drop)))
+				}
+				if len(keep) == 0 {
+					s.releaseHandled(last.AccountID, last.ChatID, ids)
+					s.advanceWatermark(last.AccountID, last.ChatID, maxMsgID(msgs))
+					return
+				}
+				msgs = keep
+				last = msgs[len(msgs)-1]
+				ids = msgIDsOf(msgs)
+			}
+		}
 		q.mu.Lock()
 		target := findSessionLocked(q, decision.TargetSessionID)
 		if target != nil {
@@ -142,6 +141,17 @@ func (s *Service) routeBatchWhileRunning(key string, q *chatQueue, msgs []core.I
 		s.startOrQueueBatch(key, q, msgs, pol, false)
 		return
 	case RouteActionNewSession:
+		// Selective groups: a new session for an unaddressed batch still
+		// needs a message that qualifies under the addressee judgment.
+		if acct != nil && selectiveGroupBatch(pol, msgs) && !s.isDirectlyAddressed(last.AccountID, last.ChatID, msgs) {
+			aj := s.judgeAddressees(context.Background(), acct, pol, msgs)
+			if !aj.Reply {
+				s.markTurn(last.AccountID, last.ChatID, ids, "silent")
+				s.releaseHandled(last.AccountID, last.ChatID, ids)
+				s.advanceWatermark(last.AccountID, last.ChatID, maxMsgID(msgs))
+				return
+			}
+		}
 		s.releaseHandled(last.AccountID, last.ChatID, ids)
 		s.startOrQueueBatch(key, q, msgs, pol, true)
 		return
