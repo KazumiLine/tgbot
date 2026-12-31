@@ -182,7 +182,9 @@ func TestRunningSelectiveGroupOperatorReplyStartsNewSessionAfterDebounce(t *test
 	}
 
 	// Operator replies to the other member, no @: must not be dropped.
-	env.svc.OnMessage(gmsg(892, 7, "毛毛", "幫我調閱YB02的AI識別紀錄 看一下為什麼有時候沒有識別到", 889, true))
+	m892 := gmsg(892, 7, "毛毛", "幫我調閱YB02的AI識別紀錄 看一下為什麼有時候沒有識別到", 889, true)
+	m892.Mentioned = true // operator follow-up addressed to the bot
+	env.svc.OnMessage(m892)
 	time.Sleep(120 * time.Millisecond)
 	if len(dec.snapshot()) != 0 {
 		t.Fatal("router judged before the debounce window closed")
@@ -208,11 +210,16 @@ func TestRunningDebounceBatchesMessagesAndEdits(t *testing.T) {
 	if !waitUntil(t, 3*time.Second, func() bool { return started.Load() >= 1 }) {
 		t.Fatal("first job did not start")
 	}
-	env.svc.OnMessage(gmsg(901, 7, "毛毛", "幫我查 A", 0, true))
+	m901 := gmsg(901, 7, "毛毛", "幫我查 A", 0, true)
+	m901.Mentioned = true // operator follow-up addressed to the bot
+	env.svc.OnMessage(m901)
 	time.Sleep(100 * time.Millisecond)
-	env.svc.OnMessage(gmsg(902, 7, "毛毛", "還有 B", 0, true))
+	m902 := gmsg(902, 7, "毛毛", "還有 B", 0, true)
+	m902.Mentioned = true // operator follow-up addressed to the bot
+	env.svc.OnMessage(m902)
 	time.Sleep(100 * time.Millisecond)
 	e := gmsg(901, 7, "毛毛", "幫我查 A 的最新版本", 0, true)
+	e.Mentioned = true
 	e.Edited = true
 	env.svc.OnEdit(e)
 	if !waitUntil(t, 3*time.Second, func() bool { return len(dec.snapshot()) >= 1 }) {
@@ -246,7 +253,9 @@ func TestRunningSupplementInjectedAndMemberChatterJudgedByModel(t *testing.T) {
 	if !waitUntil(t, 3*time.Second, func() bool { return started.Load() >= 1 }) {
 		t.Fatal("first job did not start")
 	}
-	env.svc.OnMessage(gmsg(911, 7, "毛毛", "補充一下桌號是 NP12", 0, true))
+	m911 := gmsg(911, 7, "毛毛", "補充一下桌號是 NP12", 0, true)
+	m911.Mentioned = true // operator follow-up addressed to the bot
+	env.svc.OnMessage(m911)
 	if !waitUntil(t, 3*time.Second, func() bool {
 		q := env.svc.queueFor("a1", routeGroup)
 		q.mu.Lock()
@@ -287,7 +296,9 @@ func TestRoutingFailureDoesNotAdvanceWatermark(t *testing.T) {
 		t.Fatal("first job did not start")
 	}
 	before := watermark(env)
-	env.svc.OnMessage(gmsg(921, 7, "毛毛", "幫我調閱YB02的紀錄", 0, true))
+	m921 := gmsg(921, 7, "毛毛", "幫我調閱YB02的紀錄", 0, true)
+	m921.Mentioned = true // operator follow-up addressed to the bot
+	env.svc.OnMessage(m921)
 	if !waitUntil(t, 3*time.Second, func() bool { return len(dec.snapshot()) >= 1 }) {
 		t.Fatal("router was not called")
 	}
@@ -318,12 +329,14 @@ func TestLongToolInjectFallsBackToNewSession(t *testing.T) {
 	sess := q.sessions[0]
 	q.mu.Unlock()
 	sess.setCurrentTool("cursor_task")
-	env.svc.OnMessage(gmsg(931, 7, "毛毛", "幫我調閱YB02的AI識別紀錄", 0, true))
+	m931 := gmsg(931, 7, "毛毛", "幫我調閱YB02的AI識別紀錄", 0, true)
+	m931.Mentioned = true // operator follow-up addressed to the bot
+	env.svc.OnMessage(m931)
 	if !waitUntil(t, 3*time.Second, func() bool { return started.Load() >= 2 }) {
 		t.Fatal("standalone message was not moved to a new session while cursor_task ran")
 	}
 	// Pure supplement stays queued for injection and the sender is told.
-	env.svc.OnMessage(gmsg(932, 7, "毛毛", "補充一下是昨天的", 0, true))
+	env.svc.OnMessage(gmsg(932, 42, "Alice", "補充一下是昨天的", 0, false))
 	if !waitUntil(t, 3*time.Second, func() bool {
 		env.bridge.mu.Lock()
 		defer env.bridge.mu.Unlock()

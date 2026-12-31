@@ -61,8 +61,7 @@ func TestSelectiveGroupUnaddressedDefaultNoReplyWithoutConditions(t *testing.T) 
 	jr := &judgeRecorder{decision: `{"decision":"reply","reason":"x"}`}
 	env.svc.Runner = jr
 	pol := chatPolicy{Found: true, Accepted: true, Selective: true}
-	m := grp(7, "毛毛 林", "顯示一份草稿在李媽媽", 290)
-	m.IsOperator = true
+	m := grp(42, "Alice", "顯示一份草稿在李媽媽", 290)
 	env.svc.process([]core.IncomingMessage{m}, pol)
 	if runs, gens := jr.counts(); runs != 0 || gens != 0 {
 		t.Fatalf("no conditions: runs=%d gens=%d, want 0/0", runs, gens)
@@ -92,7 +91,7 @@ func TestSelectiveGroupConditionsGate(t *testing.T) {
 			jr.decision = " "
 		}
 		env.svc.Runner = jr
-		env.svc.process([]core.IncomingMessage{grp(7, "毛毛 林", "系統狀況如何", 10+i)}, pol)
+		env.svc.process([]core.IncomingMessage{grp(42, "Alice", "系統狀況如何", 10+i)}, pol)
 		runs, gens := jr.counts()
 		if gens != 1 || runs != c.wantRun {
 			t.Fatalf("case %d decision %q: runs=%d gens=%d want runs=%d", i, c.decision, runs, gens, c.wantRun)

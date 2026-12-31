@@ -515,6 +515,17 @@ func (s *Service) runSession(key string, q *chatQueue, sess *activeSession, msgs
 			q.activeBatch = nil
 			q.activeStale = false
 		}
+		if len(remSteering) > 0 && s.sessionCanceledByAdmin(sess) {
+			// The admin canceled this job: its leftover group messages are
+			// dropped instead of being judged again.
+			last := remSteering[len(remSteering)-1]
+			s.markTurn(last.AccountID, last.ChatID, msgIDsOf(remSteering), "silent")
+			if s.Store != nil {
+				s.Store.LogChat("info", last.AccountID, last.ChatID,
+					fmt.Sprintf("job %s canceled from admin; dropped leftover msgs=%v", sess.id, msgIDsOf(remSteering)))
+			}
+			remSteering = nil
+		}
 		if len(remSteering) > 0 {
 			// Unread steering messages left when the session finishes must never be dropped.
 			q.pending = append(remSteering, q.pending...)
@@ -603,6 +614,16 @@ func (s *Service) processSession(msgs []core.IncomingMessage, pol chatPolicy, se
 	s.advanceWatermark(last.AccountID, last.ChatID, maxID)
 
 	directlyAddressed := s.isDirectlyAddressed(acct.ID, last.ChatID, msgs)
+	// Selective groups: operator messages that do not address the bot are
+	// context only, and once the operator joined the discussion the bot does
+	// not auto-reply to members' same-topic messages.
+	if kept, silent := s.suppressForOperatorJoin(acct, pol, msgs, directlyAddressed); silent {
+		s.markTurn(last.AccountID, last.ChatID, batchIDs, "silent")
+		return
+	} else if len(kept) != len(msgs) {
+		msgs = kept
+		target = s.pickTurnTarget(msgs)
+	}
 	// A reply after a browser handoff continues the original task: always handle it.
 	if !directlyAddressed && tools.HasBrowserHandoffPending(s.Store, acct.ID, last.ChatID, browserHandoffContinuationTTL) {
 		directlyAddressed = true

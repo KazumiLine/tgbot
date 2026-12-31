@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"tgagent/internal/memory"
 	"time"
 
 	"tgagent/internal/core"
@@ -300,7 +301,7 @@ func (s *Service) SampleIntervalChat(ctx context.Context, accountID string, chat
 	}
 	wm := s.getWatermark(accountID, chatID)
 	entries, err := s.Memory.UserMessagesAfterTGMsgID(accountID, chatID, wm, 200)
-	if err != nil || len(entries) == 0 {
+	if err != nil {
 		return 0
 	}
 	var chatType, chatTitle string
@@ -310,6 +311,14 @@ func (s *Service) SampleIntervalChat(ctx context.Context, accountID string, chat
 		chatType = "group"
 	}
 	buffered := s.bufferedMsgIDs(accountID, chatID)
+	// Edited messages that were re-queued (turn_state back to pending) can
+	// sit behind the watermark; include them so they are judged again.
+	if extra := s.pendingEditedBehindWatermark(accountID, chatID, wm); len(extra) > 0 {
+		entries = append(extra, entries...)
+	}
+	if len(entries) == 0 {
+		return 0
+	}
 	msgs := make([]core.IncomingMessage, 0, len(entries))
 	maxID := wm
 	for _, e := range entries {
@@ -345,4 +354,26 @@ func (s *Service) SampleIntervalChat(ctx context.Context, accountID string, chat
 	s.advanceWatermark(accountID, chatID, maxID)
 	s.dispatchTurnBatch(msgs, pol)
 	return len(msgs)
+}
+
+// pendingEditedBehindWatermark returns user messages at or before the
+// watermark that were edited after being judged and set back to pending.
+func (s *Service) pendingEditedBehindWatermark(accountID string, chatID int64, wm int) []memory.Entry {
+	if s.Store == nil || wm <= 0 {
+		return nil
+	}
+	rows, err := s.Store.DB().Query("SELECT id,role,sender_name,sender_id,content,tg_msg_id,reply_to_id,reply_quote,media_path,media_mime,created_at FROM messages WHERE account_id=? AND chat_id=? AND role='user' AND tg_msg_id>0 AND tg_msg_id<=? AND turn_state='pending' AND edited_at<>'' ORDER BY tg_msg_id ASC LIMIT 50",
+		accountID, chatID, wm)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []memory.Entry
+	for rows.Next() {
+		var e memory.Entry
+		if rows.Scan(&e.ID, &e.Role, &e.Sender, &e.SenderID, &e.Content, &e.TGMsgID, &e.ReplyToID, &e.ReplyQuote, &e.MediaPath, &e.MediaMIME, &e.CreatedAt) == nil {
+			out = append(out, e)
+		}
+	}
+	return out
 }

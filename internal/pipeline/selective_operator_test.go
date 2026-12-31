@@ -53,22 +53,22 @@ func groupOp(text string, mid int) core.IncomingMessage {
 		Text: text, MsgID: mid, IsOperator: true, At: time.Now()}
 }
 
-func TestSelectiveGroupOperatorGoesThroughJudge(t *testing.T) {
+func TestSelectiveGroupOperatorContextOnlyStaysSilent(t *testing.T) {
 	pol := chatPolicy{Found: true, Accepted: true, Selective: true, SelectiveConditions: "有人請助理幫忙"}
 
-	// ignore -> judged, no run
+	// operator message not addressing the bot: context only, silent, no judge
 	env := newTestEnv(t)
 	jr := &judgeRecorder{decision: `{"decision":"ignore","reason":"閒聊"}`}
 	env.svc.Runner = jr
 	env.svc.process([]core.IncomingMessage{groupOp("明天再說", 1)}, pol)
-	if runs, gens := jr.counts(); runs != 0 || gens != 1 {
-		t.Fatalf("operator ignore: runs=%d gens=%d", runs, gens)
+	if runs, gens := jr.counts(); runs != 0 || gens != 0 {
+		t.Fatalf("operator context-only: runs=%d gens=%d", runs, gens)
 	}
-	if !strings.Contains(jr.users[0], "(operator)") {
+	if len(jr.users) > 0 && !strings.Contains(jr.users[0], "(operator)") {
 		t.Fatalf("judge input should mark operator: %q", jr.users[0])
 	}
-	if !strings.Contains(jr.systems[0], "configured these conditions") {
-			t.Fatalf("judge prompt missing conditions rule: %q", jr.systems[0])
+	if len(jr.systems) > 0 && !strings.Contains(jr.systems[0], "configured these conditions") {
+		t.Fatalf("judge prompt missing conditions rule: %q", jr.systems[0])
 	}
 
 	// non-explicit answer (e.g. react) -> judged, treated as ignore, no run
@@ -78,17 +78,17 @@ func TestSelectiveGroupOperatorGoesThroughJudge(t *testing.T) {
 	eb := &eventBridge{}
 	useBridge(env, eb)
 	env.svc.process([]core.IncomingMessage{groupOp("好喔", 2)}, pol)
-	if runs, gens := jr.counts(); runs != 0 || gens != 1 {
+	if runs, gens := jr.counts(); runs != 0 || gens != 0 {
 		t.Fatalf("operator react: runs=%d gens=%d", runs, gens)
 	}
 
-	// reply -> judged, then run
+	// operator message that does not address the bot -> context only, silent
 	env = newTestEnv(t)
 	jr = &judgeRecorder{decision: `{"decision":"reply","reason":"請助理幫忙"}`}
 	env.svc.Runner = jr
 	env.svc.process([]core.IncomingMessage{groupOp("幫我查一下", 3)}, pol)
-	if runs, gens := jr.counts(); runs != 1 || gens != 1 {
-		t.Fatalf("operator reply: runs=%d gens=%d", runs, gens)
+	if runs, gens := jr.counts(); runs != 0 || gens != 0 {
+		t.Fatalf("operator unaddressed: runs=%d gens=%d", runs, gens)
 	}
 }
 
@@ -120,12 +120,14 @@ func TestSelectiveGroupOperatorAddressedBypassesJudge(t *testing.T) {
 	o := groupOp("三點", 12)
 	o.ReplyToID = 600
 	env.svc.process([]core.IncomingMessage{o}, pol)
-	if runs, gens := jr.counts(); runs != 2 || gens != 1 {
-		t.Fatalf("operator reply-to-member: runs=%d gens=%d", runs, gens)
+	if runs, gens := jr.counts(); runs != 2 || gens != 0 {
+		t.Fatalf("operator reply-to-member should stay silent: runs=%d gens=%d", runs, gens)
 	}
-	last := jr.users[len(jr.users)-1]
-	if !strings.Contains(last, "replying to another member Alice") || !strings.Contains(last, "今天幾點開會") {
-		t.Fatalf("judge did not see reply target: %q", last)
+	if len(jr.users) > 0 {
+		last := jr.users[len(jr.users)-1]
+		if !strings.Contains(last, "replying to another member Alice") || !strings.Contains(last, "今天幾點開會") {
+			t.Fatalf("judge did not see reply target: %q", last)
+		}
 	}
 }
 

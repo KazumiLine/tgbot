@@ -35,6 +35,34 @@ func (s *Service) routeBatchWhileRunning(key string, q *chatQueue, msgs []core.I
 			return
 		}
 	}
+	if acct != nil && selectiveGroupBatch(pol, msgs) {
+		allContext := true
+		for _, m := range msgs {
+			if !s.operatorContextOnly(acct, m) {
+				allContext = false
+			}
+		}
+		if allContext {
+			// Operator messages that do not address the bot are context only:
+			// never inject them into a running session.
+			s.markTurn(last.AccountID, last.ChatID, ids, "silent")
+			s.releaseHandled(last.AccountID, last.ChatID, ids)
+			s.advanceWatermark(last.AccountID, last.ChatID, maxMsgID(msgs))
+			if s.Store != nil {
+				s.Store.LogChat("info", last.AccountID, last.ChatID,
+					fmt.Sprintf("session_route msgs=%v action=ignore reason=operator_context_only", ids))
+			}
+			return
+		}
+		// Mixed batch: drop operator context-only messages so they are not
+		// injected or routed with the rest.
+		if kept, removed := s.filterOperatorContext(acct, pol, msgs); len(removed) > 0 && len(kept) > 0 {
+			s.markTurn(last.AccountID, last.ChatID, msgIDsOf(removed), "silent")
+			msgs = kept
+			last = msgs[len(msgs)-1]
+			ids = msgIDsOf(msgs)
+		}
+	}
 	decision := s.routeActiveBatch(acct, pol, msgs, snaps)
 
 	// Long-running tool: an injected message would not be read until the

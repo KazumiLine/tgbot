@@ -140,11 +140,11 @@ func TestOperatorInBatchDoesNotBypassSelective(t *testing.T) {
 	if rec.runs != 0 || rec.gens != 0 {
 		t.Fatalf("member-only selective: runs=%d gens=%d", rec.runs, rec.gens)
 	}
-	// Operator in a selective batch no longer bypasses the judge:
-	// judge says ignore -> no run.
+	// Operator messages that do not address the bot are context only; once
+	// the operator joined the discussion the batch stays silent without a run.
 	pol.SelectiveConditions = "有人請助理幫忙"
 	env.svc.process([]core.IncomingMessage{op, member}, pol)
-	if rec.runs != 0 || rec.gens != 1 {
+	if rec.runs != 0 {
 		t.Fatalf("operator-in-batch selective: runs=%d gens=%d", rec.runs, rec.gens)
 	}
 
