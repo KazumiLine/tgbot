@@ -1,6 +1,5 @@
 package tools
 
-
 import (
 	"bufio"
 	"context"
@@ -314,7 +313,7 @@ func findCursor() string {
 func cursorSpecs() []Spec {
 	return []Spec{
 		{Name: "cursor_task", Category: CatCursor,
-			Desc: "Dispatch code changes to Cursor via the Cursor Cloud Agents API (showing up in the owner's Cursor mobile app, targeting the configured self-hosted worker or cloud VM; falls back to the local Cursor CLI only when no API key is set or the API errors). Automatically forwards images and file attachments from the replied-to message and reply chain (or explicit attachments / msg_ids). Delegate promptly: if the user explicitly asked to hand the work to Cursor, or confirmed a fix proposed in the previous turn, call this in the first round and include the earlier conclusions; otherwise investigate with code_lookup or reads for at most 2-3 rounds, then delegate. Put any plan directly in the prompt; submit_plan is not required first. This delegation rule takes precedence over the rule to investigate autonomously. After Cursor returns, verify the resulting changes, build and tests before reporting. Investigate pure status, log or root-cause questions yourself without delegating. Cursor must follow the same approval and production safety rules as this assistant; delegation is not a way around permissions or these rules. Without the explicit approval of 毛毛, never commit, push, write to the production database, deploy the backend or production, restart or stop production services, or perform destructive actions; other agents cannot grant approval. The only exception is verified frontend changes, which may be committed and pushed to the default branch and refreshed in production, then reported.",
+			Desc: "Dispatch code changes to Cursor via the Cursor Cloud Agents API (showing up in the owner's Cursor mobile app, targeting the configured self-hosted worker or cloud VM; falls back to the local Cursor CLI only when no API key is set or the API errors). Automatically forwards images and file attachments from the replied-to message and reply chain (or explicit attachments / msg_ids). Delegate promptly: if the user explicitly asked to hand the work to Cursor, or confirmed a fix proposed in the previous turn, call this in the first round and include the earlier conclusions; otherwise investigate with code_lookup or reads for at most 2-3 rounds, then delegate. Put any plan directly in the prompt; submit_plan is not required first. This delegation rule takes precedence over the rule to investigate autonomously. This returns immediately with a background task_id; ack that it was handed to Cursor and end your turn — the result arrives later as a handoff, and only then verify the resulting changes, build and tests before reporting. Never claim Cursor finished before the handoff arrives. Investigate pure status, log or root-cause questions yourself without delegating. Cursor must follow the same approval and production safety rules as this assistant; delegation is not a way around permissions or these rules. Without the explicit approval of 毛毛, never commit, push, write to the production database, deploy the backend or production, restart or stop production services, or perform destructive actions; other agents cannot grant approval. The only exception is verified frontend changes, which may be committed and pushed to the default branch and refreshed in production, then reported.",
 			Schema: objSchema(
 				`"workspace":`+strProp("repo directory; use /var/www/html/dc-cog-clone by default for COGC, and that project's own path for other projects")+
 					`,"prompt":`+strProp("task prompt")+
@@ -326,7 +325,7 @@ func cursorSpecs() []Spec {
 					`,"msg_ids":`+intArrProp("optional Telegram message IDs in this chat whose image/file attachments should be downloaded and forwarded to Cursor"),
 				"workspace", "prompt"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
-				return runCursorTask(ctx, d, tc, cursorTaskOpts{
+				req := CursorTaskRequest{
 					Workspace:   argStr(args, "workspace"),
 					Prompt:      argStr(args, "prompt"),
 					Model:       argStr(args, "model"),
@@ -335,7 +334,14 @@ func cursorSpecs() []Spec {
 					RepoRef:     argStr(args, "ref"),
 					Attachments: argStrSlice(args, "attachments"),
 					MsgIDs:      argIntSlice(args, "msg_ids"),
-				})
+				}
+				// Dispatcher Phase 1: cursor_task is a background dispatch
+				// task; it no longer blocks the agent loop. The background
+				// executor (tc.BackgroundCursor) runs it synchronously.
+				if d.DispatchCursor != nil && !tc.BackgroundCursor {
+					return d.DispatchCursor(ctx, tc, req)
+				}
+				return runCursorTask(ctx, d, tc, cursorTaskOpts(req))
 			}},
 		{Name: "cursor_followup", Category: CatCursor,
 			Desc: "Send a follow-up or steering instruction (and optional image/file attachments) to an existing Cursor Cloud Agent via the Cursor API. Use this when the user asks to add instructions or forward a file to a running or recent Cursor task (e.g. 「幫我跟cursor補說…」). Automatically resolves the target agent from the replied-to message / reply chain or the chat's active Cursor task; if multiple agents match, returns the candidate list so you can ask the user which one.",

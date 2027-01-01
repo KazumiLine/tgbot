@@ -1026,3 +1026,118 @@ func (d *Deps) cursorWorkerMismatchFor(runID string) (string, bool) {
 	v, ok := d.cursorMismatch[runID]
 	return v, ok
 }
+
+// RunCursorTaskSync executes one cursor_task synchronously. It is the
+// background dispatch executor's entry point (and the feature-flag-off
+// fallback path); foreground calls go through Deps.DispatchCursor.
+func RunCursorTaskSync(ctx context.Context, d *Deps, tc core.ToolContext, req CursorTaskRequest) (string, error) {
+	return runCursorTask(ctx, d, tc, cursorTaskOpts(req))
+}
+
+// PollCursorRun resumes polling an already-launched Cursor Cloud Agent
+// run after a process restart, instead of creating a duplicate agent.
+// agentID/runID come from the task's cursor:launched checkpoint.
+func PollCursorRun(ctx context.Context, d *Deps, tc core.ToolContext, agentID, runID, agentURL, workspace string) (string, error) {
+	apiKey := ""
+	if d != nil {
+		apiKey = d.CursorKey
+	}
+	if apiKey == "" {
+		return "", errors.New("cursor api key not configured; cannot resume polling launched agent " + agentID)
+	}
+	if agentURL == "" {
+		agentURL = "https://cursor.com/agents/" + agentID
+	}
+	client := NewCursorAPIClient(d.CursorAPIBaseURL, apiKey, d.CursorHTTPClient)
+	pollEvery := d.cursorPollInterval()
+	consecutiveErrs := 0
+	for {
+		var runInfo *CursorRunInfo
+		if runID != "" {
+			next, err := client.GetRun(ctx, agentID, runID)
+			if err != nil {
+				if ctx.Err() != nil {
+					return "", ctx.Err()
+				}
+				consecutiveErrs++
+				if consecutiveErrs >= 6 {
+					return "", fmt.Errorf("cursor api resume poll failed: %s", sanitizeCursorSecret(err.Error(), apiKey))
+				}
+			} else {
+				consecutiveErrs = 0
+				runInfo = next
+			}
+		} else {
+			ag, err := client.GetAgent(ctx, agentID)
+			if err != nil {
+				if ctx.Err() != nil {
+					return "", ctx.Err()
+				}
+				consecutiveErrs++
+				if consecutiveErrs >= 6 {
+					return "", fmt.Errorf("cursor api resume poll agent failed: %s", sanitizeCursorSecret(err.Error(), apiKey))
+				}
+			} else {
+				consecutiveErrs = 0
+				runID = ag.LatestRunID
+				if strings.EqualFold(ag.Status, "IDLE") || strings.EqualFold(ag.Status, "ARCHIVED") {
+					runInfo = &CursorRunInfo{Status: "FINISHED"}
+				}
+			}
+		}
+		if runInfo != nil && isCursorRunTerminal(runInfo.Status) {
+			statusUpper := strings.ToUpper(strings.TrimSpace(runInfo.Status))
+			if d.Store != nil {
+				st := "idle"
+				switch statusUpper {
+				case "ERROR", "EXPIRED":
+					st = "failed"
+				case "CANCELLED":
+					st = "canceled"
+				}
+				_ = d.Store.UpdateCursorAgentStatus(agentID, runID, st)
+			}
+			var sb strings.Builder
+			fmt.Fprintf(&sb, "cursor api done (status=%s agent=%s run=%s url=%s resumed=true)\n", statusUpper, agentID, runID, agentURL)
+			if strings.TrimSpace(runInfo.Result.String()) != "" {
+				sb.WriteString(strings.TrimSpace(runInfo.Result.String()) + "\n")
+			}
+			if runInfo.Git != nil && len(runInfo.Git.Branches) > 0 {
+				sb.WriteString("--- git branches ---\n")
+				for _, br := range runInfo.Git.Branches {
+					line := br.Branch
+					if br.RepoURL != "" {
+						line = br.RepoURL + " @ " + br.Branch
+					}
+					if br.PRURL != "" {
+						line += " (PR: " + br.PRURL + ")"
+					}
+					sb.WriteString(line + "\n")
+				}
+			}
+			out := sanitizeCursorSecret(sb.String(), apiKey)
+			d.noteCursorOutcome(tc.RunID, CursorOutcome{
+				Reply: sanitizeCursorSecret(strings.TrimSpace(runInfo.Result.String()), apiKey),
+			})
+			if statusUpper != "FINISHED" {
+				errDetail := strings.TrimSpace(runInfo.Error.String())
+				if errDetail == "" {
+					errDetail = statusUpper
+				}
+				return out, fmt.Errorf("cursor api run ended with status %s: %s", statusUpper, sanitizeCursorSecret(errDetail, apiKey))
+			}
+			return out, nil
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(pollEvery):
+		}
+	}
+}
+
+// RunCursorFollowupSync sends a steering follow-up to a launched Cursor
+// agent (background task steer forwarding).
+func RunCursorFollowupSync(ctx context.Context, d *Deps, tc core.ToolContext, agentID, prompt string) (string, error) {
+	return runCursorFollowup(ctx, d, tc, agentID, prompt, nil, nil)
+}
