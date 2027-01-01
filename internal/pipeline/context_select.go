@@ -26,7 +26,15 @@ type ContextSelectionResult struct {
 	SelectedMessageIDs   []int  `json:"selected_message_ids"`
 	AttachmentsToInspect []int  `json:"attachments_to_inspect"`
 	Mode                 string `json:"mode"`
-	TaskSummary          string `json:"task_summary"`
+	// DispatchMode is the merged dispatcher verdict (Phase 2 §6.1):
+	// "dispatch" runs the restricted foreground dispatcher instead of
+	// the direct path. Empty/"direct" keeps existing behavior.
+	DispatchMode string `json:"dispatch_mode,omitempty"`
+	// ToolCategories hints tool categories for this turn; when present
+	// the tool selector narrows deterministically by category instead
+	// of spending its own model call (merged judgment, no fixed tax).
+	ToolCategories []string `json:"tool_categories,omitempty"`
+	TaskSummary    string   `json:"task_summary"`
 	// AckText is a short casual first-person opener (in the chat's language
 	// and tone) used as the start message of longer sessions.
 	AckText  string `json:"ack_text,omitempty"`
@@ -174,14 +182,16 @@ func parseContextSelectionJSON(raw string, validIDs, attachmentIDs map[int]bool)
 		return ContextSelectionResult{}, false
 	}
 	var probe struct {
-		ShouldHandle         *bool  `json:"should_handle"`
-		Decision             string `json:"decision"`
-		SelectedMessageIDs   []int  `json:"selected_message_ids"`
-		AttachmentsToInspect []int  `json:"attachments_to_inspect"`
-		Mode                 string `json:"mode"`
-		TaskSummary          string `json:"task_summary"`
-		AckText              string `json:"ack_text"`
-		Reason               string `json:"reason"`
+		ShouldHandle         *bool    `json:"should_handle"`
+		Decision             string   `json:"decision"`
+		SelectedMessageIDs   []int    `json:"selected_message_ids"`
+		AttachmentsToInspect []int    `json:"attachments_to_inspect"`
+		Mode                 string   `json:"mode"`
+		DispatchMode         string   `json:"dispatch_mode"`
+		ToolCategories       []string `json:"tool_categories"`
+		TaskSummary          string   `json:"task_summary"`
+		AckText              string   `json:"ack_text"`
+		Reason               string   `json:"reason"`
 	}
 	if err := json.Unmarshal([]byte(obj), &probe); err != nil {
 		return ContextSelectionResult{}, false
@@ -220,11 +230,29 @@ func parseContextSelectionJSON(raw string, validIDs, attachmentIDs map[int]bool)
 		}
 	}
 
+	dispatchMode := ""
+	if strings.ToLower(strings.TrimSpace(probe.DispatchMode)) == "dispatch" {
+		dispatchMode = "dispatch"
+	}
+	var toolCats []string
+	seenCat := map[string]bool{}
+	for _, c := range probe.ToolCategories {
+		c = strings.ToLower(strings.TrimSpace(c))
+		switch c {
+		case "chat", "telegram", "host", "browser", "cursor", "wallet", "mcp":
+			if !seenCat[c] {
+				seenCat[c] = true
+				toolCats = append(toolCats, c)
+			}
+		}
+	}
 	return ContextSelectionResult{
 		ShouldHandle:         shouldHandle,
 		SelectedMessageIDs:   selIDs,
 		AttachmentsToInspect: attIDs,
 		Mode:                 mode,
+		DispatchMode:         dispatchMode,
+		ToolCategories:       toolCats,
 		TaskSummary:          strings.TrimSpace(probe.TaskSummary),
 		AckText:              sanitizeAckText(probe.AckText),
 		Reason:               strings.TrimSpace(probe.Reason),
@@ -293,7 +321,7 @@ func (s *Service) selectContextAndDecide(ctx context.Context, acct *Account, pol
 	var sys strings.Builder
 	sys.WriteString("You are the chat trigger & context-selection decision model for a Telegram AI assistant.\n")
 	sys.WriteString("Given the chat's reply strategy, recent message history (including reply chains and attachment metadata only), long-term memory, and the newly arrived message batch, return ONE strict JSON object with no extra text:\n")
-	sys.WriteString(`{"should_handle":true,"selected_message_ids":[1,2],"attachments_to_inspect":[],"mode":"react","task_summary":"簡短任務摘要","ack_text":"好，我看一下","reason":"簡短原因"}` + "\n\n")
+	sys.WriteString(`{"should_handle":true,"selected_message_ids":[1,2],"attachments_to_inspect":[],"mode":"react","dispatch_mode":"direct","tool_categories":["chat"],"task_summary":"簡短任務摘要","ack_text":"好，我看一下","reason":"簡短原因"}` + "\n\n")
 	sys.WriteString("Rules:\n")
 	sys.WriteString("- should_handle: true only if this batch is relevant to the assistant and requires handling; false for unrelated human chatter.\n")
 	if directlyAddressed {
@@ -314,6 +342,8 @@ func (s *Service) selectContextAndDecide(ctx context.Context, acct *Account, pol
 	sys.WriteString("- If the new batch references an ongoing/paused task or a previously delivered document (by name or implicitly), selected_message_ids MUST include the candidate messages that opened that task, delivered that document, or last updated its list/chapters/lines, even if they are not the most recent messages.\n")
 	sys.WriteString("- attachments_to_inspect: list msg_ids of attachments (files/images) that the session may need to download and read (do NOT assume their contents).\n")
 	sys.WriteString("- mode: choose \"react\" for quick/simple questions or single-step lookups; choose \"plan_execute\" for multi-step investigations, debugging, cross-checking multiple sources, or tasks expected to take a while.\n")
+	sys.WriteString("- dispatch_mode: \"dispatch\" only when the request is explicitly long-running/background work the user does not need answered inline (research, monitoring, batch processing, 做完告訴我）; otherwise \"direct\". When in doubt choose \"direct\".\n")
+	sys.WriteString("- tool_categories: tool categories this turn likely needs, from [chat, telegram, host, browser, cursor, wallet, mcp]; chat is always included. Omit or use [\"chat\"] for pure conversation.\n")
 	sys.WriteString("- task_summary: short Traditional Chinese (Taiwan) summary (<= 30 chars) of what needs to be done.\n")
 	sys.WriteString("- ack_text: a short casual first-person sentence (<= 25 chars) the assistant would type to acknowledge the request before starting a longer task, in the same language and tone the chat uses (usually Traditional Chinese, Taiwan), like a real person typing in Telegram. Examples: 「好，我重開一下 SurferCloud 的登入頁」「好，我看一下」「等我一下，我來弄」. No emoji, no status symbols, no prefixes like 「開始處理：」, no markdown.\n")
 

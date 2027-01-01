@@ -456,6 +456,28 @@ var toolSelectorTimeout = 18 * time.Second
 // cannot be loaded, the request errors or times out, the output is not
 // a JSON array, or it contains no valid tool names. Core discovery
 // tools are always kept.
+// categoryToolSelector narrows the catalog deterministically to the
+// merged context-select judgment's tool categories (chat always kept).
+// Zero model calls: the judgment already happened in context-select.
+func categoryToolSelector(categories []string) func(query string, catalog []tools.Spec) []string {
+	want := map[string]bool{tools.CatChat: true}
+	for _, c := range categories {
+		want[c] = true
+	}
+	return func(query string, catalog []tools.Spec) []string {
+		var names []string
+		for _, spec := range catalog {
+			if want[spec.Category] {
+				names = append(names, spec.Name)
+			}
+		}
+		if len(names) == 0 {
+			names = keywordSelectTools(query, catalog, 12)
+		}
+		return withCoreTools(names, catalog)
+	}
+}
+
 func (s *Service) makeToolSelector(ctx context.Context, acct *Account) func(query string, catalog []tools.Spec) []string {
 	return func(query string, catalog []tools.Spec) []string {
 		names, abstained := s.selectTools(ctx, acct, query, catalog)
@@ -518,7 +540,6 @@ func (s *Service) selectTools(ctx context.Context, acct *Account, query string, 
 	s.Store.LogChat("warn", acct.ID, 0, "tool selector: all model attempts failed, using keyword selection")
 	return nil, false
 }
-
 
 // selectToolsDecision scores catalog tools with the configured decision model
 // (Gemini Decision 2 or Cloudflare Clef-2), including a needs_tool abstention
