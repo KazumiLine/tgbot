@@ -1,0 +1,273 @@
+package dispatch
+
+import (
+	"fmt"
+	"time"
+)
+
+// Heartbeat (design §8, Phase 2): a periodic pure-DB scan. No
+// candidates means zero model calls and zero sends — the scan itself
+// never calls a model; only a policy-approved report wakes the
+// foreground, exactly like a completion delivery. Candidates:
+// wake_at due (retry backoff / scheduled), waiting past deadline
+// (park paused, must-report), stale running (valid lease but no
+// progress), expired leases (reclaim), and terminal tasks whose
+// result was never delivered (merge-window crash backstop).
+
+// HeartbeatConfig bounds one scan.
+type HeartbeatConfig struct {
+	// StaleAfter: running with a valid lease but no registry update
+	// for this long is stale. Default 15m (§8).
+	StaleAfter time.Duration
+	// UndeliveredGrace: a merge/defer decision older than this is
+	// delivered anyway (batcher lost it / digest overdue). Default
+	// MergeWindow+2m.
+	UndeliveredGrace time.Duration
+	// ProactiveDailyCap caps non-must-report heartbeat notices per
+	// account per day. Default 3 (§8); negative disables the cap.
+	ProactiveDailyCap int
+}
+
+func (c HeartbeatConfig) staleAfter() time.Duration {
+	if c.StaleAfter > 0 {
+		return c.StaleAfter
+	}
+	return 15 * time.Minute
+}
+
+func (c HeartbeatConfig) undeliveredGrace() time.Duration {
+	if c.UndeliveredGrace > 0 {
+		return c.UndeliveredGrace
+	}
+	return MergeWindow + 2*time.Minute
+}
+
+func (c HeartbeatConfig) proactiveCap() int {
+	if c.ProactiveDailyCap == 0 {
+		return 3
+	}
+	return c.ProactiveDailyCap
+}
+
+// HeartbeatScan is the raw candidate set from one DB scan.
+type HeartbeatScan struct {
+	WakeDue        []*Task // queued, wake_at arrived
+	ExpiredLease   []*Task // running, lease expired (reclaimable)
+	WaitingOverdue []*Task // waiting_* past wake_at deadline
+	Stale          []*Task // running, lease valid, no progress
+	Undelivered    []*Task // terminal/paused, delivered_at empty
+	PendingOutbox  int
+}
+
+// Empty reports whether the scan found nothing to do (zero-cost tick).
+func (s *HeartbeatScan) Empty() bool {
+	return len(s.WakeDue)+len(s.ExpiredLease)+len(s.WaitingOverdue)+
+		len(s.Stale)+len(s.Undelivered) == 0 && s.PendingOutbox == 0
+}
+
+func (r *Registry) scanTasks(where string, args ...any) ([]*Task, error) {
+	rows, err := r.db.Query(`SELECT `+taskCols+` FROM agent_tasks WHERE `+where+
+		` ORDER BY created_at ASC LIMIT 200`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Task
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// HeartbeatScanAt runs the candidate queries as of now. Pure reads.
+func (r *Registry) HeartbeatScanAt(now time.Time, cfg HeartbeatConfig) (*HeartbeatScan, error) {
+	nowS := now.UTC().Format(time.RFC3339)
+	staleS := now.Add(-cfg.staleAfter()).UTC().Format(time.RFC3339)
+	scan := &HeartbeatScan{}
+	var err error
+	if scan.WakeDue, err = r.scanTasks(
+		`status='queued' AND wake_at<>'' AND wake_at<=?`, nowS); err != nil {
+		return nil, err
+	}
+	if scan.ExpiredLease, err = r.scanTasks(
+		`status='running' AND lease_until<>'' AND lease_until<=?`, nowS); err != nil {
+		return nil, err
+	}
+	if scan.WaitingOverdue, err = r.scanTasks(
+		`status IN ('waiting_input','waiting_approval') AND wake_at<>'' AND wake_at<=?`, nowS); err != nil {
+		return nil, err
+	}
+	if scan.Stale, err = r.scanTasks(
+		`status='running' AND lease_until>? AND updated_at<>'' AND updated_at<=?`,
+		nowS, staleS); err != nil {
+		return nil, err
+	}
+	if scan.Undelivered, err = r.scanTasks(
+		`status IN ('done','failed','cancelled','paused') AND delivered_at='' AND finished_at<>''`); err != nil {
+		return nil, err
+	}
+	// Paused tasks have no finished_at until terminal; include parked
+	// ones via updated_at so a budget pause is never lost.
+	paused, err := r.scanTasks(`status='paused' AND delivered_at='' AND finished_at=''`)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	for _, t := range scan.Undelivered {
+		seen[t.ID] = true
+	}
+	for _, t := range paused {
+		if !seen[t.ID] {
+			scan.Undelivered = append(scan.Undelivered, t)
+		}
+	}
+	_ = r.db.QueryRow(`SELECT COUNT(*) FROM outbox WHERE status='pending'`).Scan(&scan.PendingOutbox)
+	return scan, nil
+}
+
+// ProactiveNoticesToday counts heartbeat proactive notices already
+// recorded for the account on the given local date (YYYY-MM-DD).
+func (r *Registry) ProactiveNoticesToday(accountID, date string) int {
+	var n int
+	_ = r.db.QueryRow(`SELECT COUNT(*) FROM inbox WHERE dedupe_key LIKE ?`,
+		"heartbeat-notice:"+accountID+":"+date+":%").Scan(&n)
+	return n
+}
+
+// RecordProactiveNotice claims one proactive-notice slot for a task
+// (dedupe: same task+date+reason records once). Returns false when
+// already recorded.
+func (r *Registry) RecordProactiveNotice(t *Task, date, reason string) bool {
+	inserted, _ := r.AddInbox(InboxEvent{
+		AccountID: t.AccountID, ChatID: t.ChatID, TaskID: t.ID,
+		Kind:        EventProgress,
+		DedupeKey:   fmt.Sprintf("heartbeat-notice:%s:%s:%s:%s", t.AccountID, date, t.ID, reason),
+		PayloadJSON: mustEnvelope(EventProgress, t.ID, map[string]any{"heartbeat": reason}),
+	})
+	return inserted
+}
+
+// HeartbeatResult reports what one heartbeat tick did. ModelCalls is
+// always 0 by construction — recorded so tests/dashboards can assert
+// the zero-cost-when-idle contract.
+type HeartbeatResult struct {
+	Scan            *HeartbeatScan
+	ParkedOverdue   []*Task
+	Delivered       []*Task
+	Silenced        []*Task
+	StaleNotified   []*Task
+	StaleSuppressed int // stale but cap/dedupe held the notice
+	ModelCalls      int
+}
+
+// HeartbeatOnce executes one scan: park overdue waiting tasks
+// (must-report), reclaim/nudge claimable work, surface stale tasks
+// under the proactive cap, and deliver undelivered results per the
+// reporting policy (silent claims delivery without sending; merge/
+// defer are left to the batcher/digest until the grace expires).
+// reportCtx supplies per-task clock/activity inputs; nil uses now
+// with quiet hours disabled.
+func (m *Manager) HeartbeatOnce(now time.Time, cfg HeartbeatConfig,
+	reportCtx func(*Task) ReportContext) (*HeartbeatResult, error) {
+	scan, err := m.Registry.HeartbeatScanAt(now, cfg)
+	if err != nil {
+		return nil, err
+	}
+	res := &HeartbeatResult{Scan: scan}
+	if scan.Empty() {
+		return res, nil
+	}
+	ctxFor := func(t *Task) ReportContext {
+		if reportCtx != nil {
+			return reportCtx(t)
+		}
+		return ReportContext{Now: now, LocalHour: -1}
+	}
+	// Overdue waiting: park + must-report (never wait forever).
+	for _, t := range scan.WaitingOverdue {
+		parked, terr := m.Registry.Transition(t.ID, StatusPaused, TransitionOpts{
+			ErrorClass: "transient", ErrorText: "waiting deadline exceeded (heartbeat)",
+			Detail: "heartbeat:waiting-overdue",
+		})
+		if terr != nil {
+			continue
+		}
+		_, _ = m.Registry.Emit(parked, EventFailure,
+			"heartbeat-overdue:"+t.ID+":"+t.WakeAt,
+			map[string]any{"error_class": "transient", "error": "waiting deadline exceeded", "suggestion": "resume"})
+		res.ParkedOverdue = append(res.ParkedOverdue, parked)
+		m.deliver(parked)
+	}
+	// Claimable work: nudge the claim loop (expired leases resume
+	// from checkpoints; wake_at retries start).
+	if len(scan.WakeDue)+len(scan.ExpiredLease) > 0 {
+		m.Wake()
+	}
+	// Stale running: one proactive notice per task per day, capped.
+	date := now.Format("2006-01-02")
+	for _, t := range scan.Stale {
+		if cap := cfg.proactiveCap(); cap >= 0 &&
+			m.Registry.ProactiveNoticesToday(t.AccountID, date) >= cap {
+			res.StaleSuppressed++
+			continue
+		}
+		if !m.Registry.RecordProactiveNotice(t, date, "stale") {
+			res.StaleSuppressed++
+			continue
+		}
+		if m.OnStale != nil {
+			m.OnStale(t)
+		}
+		res.StaleNotified = append(res.StaleNotified, t)
+	}
+	// Undelivered results: policy decides; dedupe via delivered_at.
+	parkedIDs := map[string]bool{}
+	for _, t := range res.ParkedOverdue {
+		parkedIDs[t.ID] = true
+	}
+	for _, t := range scan.Undelivered {
+		if parkedIDs[t.ID] {
+			continue // just delivered above
+		}
+		dec := DecideReport(t, ctxFor(t))
+		switch dec.Action {
+		case ReportSilent:
+			if m.Registry.MarkDelivered(t.ID) {
+				res.Silenced = append(res.Silenced, t)
+				m.markOutboxSent(t.ID)
+			}
+		case ReportNow:
+			m.deliver(t)
+			res.Delivered = append(res.Delivered, t)
+		default: // merge/defer: batcher/digest owns it until grace
+			finished, perr := time.Parse(time.RFC3339, t.FinishedAt)
+			if t.Status == StatusPaused || perr != nil ||
+				now.Sub(finished) >= cfg.undeliveredGrace() {
+				// Paused is must-report in DecideReport, so reaching
+				// here with paused means policy changed; deliver.
+				// Merge/defer past grace: the batcher/digest lost
+				// it (crash) — deliver rather than lose the result.
+				if dec.Action == ReportDefer && ctxFor(t).quiet() {
+					continue // still quiet: digest will take it
+				}
+				m.deliver(t)
+				res.Delivered = append(res.Delivered, t)
+			}
+		}
+	}
+	return res, nil
+}
+
+func (m *Manager) markOutboxSent(taskID string) {
+	if pending, err := m.Registry.PendingOutbox(200); err == nil {
+		for _, ob := range pending {
+			if ob.TaskID == taskID {
+				m.Registry.MarkOutboxSent(ob.ID)
+			}
+		}
+	}
+}

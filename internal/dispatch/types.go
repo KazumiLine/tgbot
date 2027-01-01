@@ -162,6 +162,12 @@ type Brief struct {
 	TokenBudget        int64    `json:"token_budget,omitempty"`
 	IterBudget         int      `json:"iter_budget,omitempty"`
 	TimeoutMinutes     int      `json:"timeout_minutes,omitempty"`
+	// Notify marks an explicit 「做完告訴我」: the result is must-report
+	// and bypasses merge windows / quiet hours (§7).
+	Notify bool `json:"notify,omitempty"`
+	// OriginMsgID is the TG message that asked for the task; reports
+	// quote it (reply) when present (§7 Telegram 呈現）.
+	OriginMsgID int `json:"origin_msg_id,omitempty"`
 	// Extra carries kind-specific fields (e.g. cursor workspace/prompt).
 	Extra map[string]any `json:"extra,omitempty"`
 }

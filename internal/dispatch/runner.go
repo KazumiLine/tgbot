@@ -42,6 +42,19 @@ type ExecEnv struct {
 	Registry *Registry
 	Task     *Task
 	Owner    string
+
+	mu             sync.Mutex
+	lastProgressAt time.Time
+	lastProgress   string
+	// NowFunc overrides the clock (tests).
+	NowFunc func() time.Time
+}
+
+func (e *ExecEnv) now() time.Time {
+	if e.NowFunc != nil {
+		return e.NowFunc()
+	}
+	return time.Now()
 }
 
 // Checkpoint records a completed step under fencing. existed=true means
@@ -58,12 +71,38 @@ func (e *ExecEnv) HasStep(stepName string) (*Step, bool) {
 	return s, err == nil
 }
 
-// Progress stamps a progress note and emits a throttled progress event.
+// Progress stamps a progress note and emits a throttled progress event
+// (§5.2/§7: progress is registry-only and silent; the event itself is
+// throttled to ≥60s or a stage change so inbox does not grow per step).
+// The registry note always updates so task_status stays current.
 func (e *ExecEnv) Progress(note string) {
 	_ = e.Registry.UpdateProgress(e.Task.ID, e.Owner, note)
+	e.mu.Lock()
+	now := e.now()
+	emit := e.lastProgressAt.IsZero() || now.Sub(e.lastProgressAt) >= ProgressThrottle ||
+		progressStage(note) != progressStage(e.lastProgress)
+	if emit {
+		e.lastProgressAt = now
+		e.lastProgress = note
+	}
+	e.mu.Unlock()
+	if !emit {
+		return
+	}
 	_, _ = e.Registry.Emit(e.Task, EventProgress, "", map[string]any{
 		"note": TruncateRunes(note, 200), "token_used": e.Task.TokenUsed,
 	})
+}
+
+// progressStage extracts the stage prefix before ':'/'：' so a stage
+// change bypasses the throttle while same-stage chatter does not.
+func progressStage(note string) string {
+	for _, sep := range []string{":", "："} {
+		if i := strings.Index(note, sep); i > 0 && i <= 24 {
+			return note[:i]
+		}
+	}
+	return ""
 }
 
 // DrainSteer returns pending steer payloads for this task and marks them
@@ -121,6 +160,9 @@ type Manager struct {
 	Registry *Registry
 	Executor Executor
 	Deliver  DeliverFunc
+	// OnStale surfaces a stale-running heartbeat notice (proactive,
+	// capped/deduped by HeartbeatOnce). Nil = record only.
+	OnStale func(task *Task)
 	// Cap is the global concurrency cap (default GlobalConcurrency=2).
 	Cap int
 	// LeaseDur is the claim lease (default 90s), renewed while running.

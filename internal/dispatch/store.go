@@ -421,7 +421,7 @@ func (r *Registry) claimTx(taskID string, capN int, leaseDur time.Duration) (*Ta
 	owner := NewLeaseOwner()
 	until := nowPlus(leaseDur)
 	res, err := tx.Exec(`UPDATE agent_tasks SET status='running', lease_owner=?, lease_until=?,
-		attempts=attempts+1, version=version+1, cancel_requested=0,
+		attempts=attempts+1, version=version+1, cancel_requested=0, delivered_at='',
 		started_at=CASE WHEN started_at='' THEN ? ELSE started_at END, updated_at=?
 		WHERE id=? AND version=?`, owner, until, now, now, candID, cur.Version)
 	if err != nil {
