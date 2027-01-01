@@ -1186,6 +1186,20 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	if deps.RequestApproval == nil {
 		deps.RequestApproval = s.RequestApproval
 	}
+	if deps.TaintGrant == nil {
+		deps.TaintGrant = func(accountID string, chatID int64, pattern string) bool {
+			return s.CheckGrant(accountID, chatID, "taint", pattern)
+		}
+	}
+	if deps.TaintOnceConsume == nil {
+		deps.TaintOnceConsume = s.ConsumeTaintOnce
+	}
+	if deps.ParkTaskForApproval == nil {
+		deps.ParkTaskForApproval = s.parkTaskForApproval
+	}
+	if deps.WatchManage == nil {
+		deps.WatchManage = s.watchManageTool
+	}
 	if deps.NotifyOperator == nil {
 		deps.NotifyOperator = s.NotifyOperator
 		if deps.NotifyOperatorMessage == nil {

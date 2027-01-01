@@ -826,6 +826,14 @@ func (s *Service) handleOperatorCommand(msg core.IncomingMessage) bool {
 		case approve:
 			reply += maybeGrant(kind, PatternFor(kind, payload))
 		}
+		if kind == "taint" {
+			// One-time token for the immediate retry (any scope),
+			// and wake a task parked on this approval.
+			if approve {
+				s.MintTaintOnce(accountID, PatternFor(kind, payload))
+			}
+			s.signalTaskAnswer(id, reply, !approve)
+		}
 		s.Store.AuditFinish(auditID, reply, errText)
 		s.sendBubbles(ctx, msg.AccountID, msg.ChatID, reply, 0)
 		return true

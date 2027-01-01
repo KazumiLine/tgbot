@@ -75,6 +75,13 @@ func PatternFor(kind, payload string) string {
 		return SudoPattern(payload)
 	case "memory":
 		return MemoryPattern(payload)
+	case "taint":
+		// Payload is "pattern :: summary"; the pattern already
+		// carries the recipient scope (taint.go).
+		if pattern, _, ok := strings.Cut(payload, " :: "); ok {
+			return strings.TrimSpace(pattern)
+		}
+		return strings.TrimSpace(payload)
 	default:
 		p := strings.Join(strings.Fields(payload), " ")
 		if len([]rune(p)) > 80 {
@@ -116,6 +123,47 @@ func (s *Service) CheckGrant(accountID string, chatID int64, kind, pattern strin
 func (s *Service) GrantHitAudit(accountID, initiator, kind, pattern, detail string) {
 	s.Store.Audit(accountID, initiator, "approval_grant_hit",
 		fmt.Sprintf("kind=%s pattern=%s", kind, pattern), detail, "")
+}
+
+// --- Taint-lite one-time approvals (Phase 3) ---
+//
+// approve <id> (once) for a taint approval mints a short-lived
+// token keyed by account+pattern; the retried external send
+// consumes it. chat/always additionally create a scoped grant via
+// maybeGrant, so the token is just the immediate-retry bridge.
+
+const taintOnceTTL = 30 * time.Minute
+
+func taintOnceKey(accountID, pattern string) string {
+	return "taint_once:" + accountID + ":" + pattern
+}
+
+// MintTaintOnce records a one-time taint approval token.
+func (s *Service) MintTaintOnce(accountID, pattern string) {
+	if s.Store == nil {
+		return
+	}
+	_ = s.Store.SetSetting(taintOnceKey(accountID, pattern),
+		fmt.Sprintf("%d", time.Now().Add(taintOnceTTL).Unix()))
+}
+
+// ConsumeTaintOnce reports (and clears) a live one-time token.
+func (s *Service) ConsumeTaintOnce(accountID, pattern string) bool {
+	if s.Store == nil {
+		return false
+	}
+	key := taintOnceKey(accountID, pattern)
+	raw := strings.TrimSpace(s.Store.GetSetting(key))
+	if raw == "" {
+		return false
+	}
+	var exp int64
+	if _, err := fmt.Sscanf(raw, "%d", &exp); err != nil || time.Now().Unix() > exp {
+		_ = s.Store.SetSetting(key, "")
+		return false
+	}
+	_ = s.Store.SetSetting(key, "")
+	return true
 }
 
 // approvalMeta remembers where an approval originated (approvals table

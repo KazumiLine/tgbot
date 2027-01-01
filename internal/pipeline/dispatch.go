@@ -61,10 +61,13 @@ func (s *Service) dispatchManager() *dispatch.Manager {
 	s.mu.Lock()
 	if s.dispatchMgr == nil {
 		s.dispatchMgr = &dispatch.Manager{
-			Registry: reg,
-			Executor: s.executeDispatchTask,
-			Deliver:  s.deliverDispatchTask,
-			OnStale:  s.staleTaskNotice,
+			Registry:       reg,
+			Executor:       s.executeDispatchTask,
+			Deliver:        s.deliverDispatchTask,
+			OnStale:        s.staleTaskNotice,
+			OnStaleSteer:   s.staleSteerNotice,
+			OnQueuedStuck:  s.queuedStuckNotice,
+			OnDeadlineSoon: s.deadlineNotice,
 		}
 	}
 	mgr := s.dispatchMgr
@@ -197,6 +200,11 @@ func (s *Service) dispatchTaskTool(ctx context.Context, tc core.ToolContext, bri
 	}
 	if taskKind == dispatch.KindCursor {
 		task.MaxAttempts = 3
+	}
+	// Machine-readable deadline for heartbeat proactive checks;
+	// free-text brief deadlines stay brief-only.
+	if dl, perr := time.Parse(time.RFC3339, strings.TrimSpace(brief.Deadline)); perr == nil {
+		task.DeadlineAt = dl.UTC().Format(time.RFC3339)
 	}
 	stored, created, err := reg.CreateTask(task)
 	if err != nil {

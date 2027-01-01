@@ -405,8 +405,9 @@ func (s *Service) heartbeatTick(now time.Time) *dispatch.HeartbeatResult {
 		return nil
 	}
 	s.flushDueReports(now)
-	res, err := mgr.HeartbeatOnce(now, dispatch.HeartbeatConfig{},
-		func(t *dispatch.Task) dispatch.ReportContext { return s.reportContextFor(t) })
+	res, err := mgr.HeartbeatOnce(now, dispatch.HeartbeatConfig{
+		StaleSteerFirst: s.staleSteerFirst(),
+	}, func(t *dispatch.Task) dispatch.ReportContext { return s.reportContextFor(t) })
 	if err != nil {
 		if s.Store != nil {
 			s.Store.Log("warn", "dispatcher heartbeat: "+err.Error())
@@ -428,6 +429,14 @@ func (s *Service) heartbeatTick(now time.Time) *dispatch.HeartbeatResult {
 	s.reportMu.Unlock()
 	if due {
 		s.consolidateAllProposals()
+	}
+	// Phase 3 proactive pass: watchlist patrols + morning digest
+	// (opt-in, capped; idle = zero model calls).
+	if pres := s.proactivePass(now); s.Store != nil &&
+		(pres.PatrolsDispatched+pres.DigestsSent > 0) {
+		s.Store.Log("info", fmt.Sprintf(
+			"dispatcher proactive: patrols=%d capped=%d digests=%d",
+			pres.PatrolsDispatched, pres.PatrolsCapped, pres.DigestsSent))
 	}
 	return res
 }

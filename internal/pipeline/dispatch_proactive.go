@@ -1,0 +1,365 @@
+package pipeline
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"tgagent/internal/core"
+	"tgagent/internal/dispatch"
+)
+
+// Dispatcher Phase 3 wiring (docs/dispatcher-design.md §8/§9/§10):
+// proactive advancement (stale steer-first, queued-stuck and
+// deadline notices, watchlist patrols, Feed-style morning digest)
+// and the taint-lite park hook. Every proactive act is deduped and
+// capped; idle heartbeat ticks still make zero model calls —
+// patrol dispatch is the only model-spending act and it is opt-in.
+//
+// Settings (all optional, conservative defaults):
+//   dispatch_proactive_enabled=1    watchlist patrols + digest on
+//   dispatch_proactive_daily_cap    patrols per account per day (3)
+//   dispatch_patrol_token_budget    per-patrol token budget (20000)
+//   dispatch_digest_hour            morning digest hour (8)
+//   dispatch_stale_steer_first=0    disable steer-first (Phase 2
+//                                   notify-immediately behavior)
+//   taint_lite_enabled=0            disable the taint gate
+
+func (s *Service) proactiveEnabled() bool {
+	return s.Store != nil && s.Store.GetSetting("dispatch_proactive_enabled") == "1"
+}
+
+func (s *Service) staleSteerFirst() bool {
+	return s.Store == nil || s.Store.GetSetting("dispatch_stale_steer_first") != "0"
+}
+
+// parkTaskForApproval parks a background task in waiting_approval
+// linked to an existing approval row (taint gate): the operator
+// already got the approval card, so no second question is sent;
+// approve/deny signals the task via the task_wait link.
+func (s *Service) parkTaskForApproval(tc core.ToolContext, approvalID, question string) error {
+	reg := s.dispatchRegistry()
+	if reg == nil || tc.TaskID == "" {
+		return fmt.Errorf("no dispatch registry/task")
+	}
+	t, err := reg.GetTask(tc.TaskID)
+	if err != nil {
+		return err
+	}
+	if t.Status != dispatch.StatusRunning {
+		return nil // already parked/terminal; approval card stands
+	}
+	wakeAt := time.Now().UTC().Add(24 * time.Hour).Format(time.RFC3339)
+	updated, err := reg.Transition(tc.TaskID, dispatch.StatusWaitingApproval,
+		dispatch.TransitionOpts{
+			ProgressNote: dispatch.TruncateRunes(question, 200),
+			WakeAt:       wakeAt,
+			Detail:       "taint-approval:" + approvalID,
+		})
+	if err != nil {
+		return err
+	}
+	_, _ = reg.Emit(updated, dispatch.EventApprovalRequest, "",
+		map[string]any{"question": question, "approval_id": approvalID})
+	if s.Store != nil {
+		_ = s.Store.SetSetting("task_wait:"+approvalID, tc.TaskID)
+	}
+	return nil
+}
+
+// --- Watchlist management (watch_manage tool) ---------------------------
+
+func (s *Service) watchManageTool(_ context.Context, tc core.ToolContext,
+	action, id, title, prompt string, intervalHours int, enabled bool) (string, error) {
+	if tc.Initiator != "operator" || tc.ReadOnly {
+		return "", fmt.Errorf("watch_manage 僅限操作者使用")
+	}
+	reg := s.dispatchRegistry()
+	if reg == nil {
+		return "", fmt.Errorf("watch_manage unavailable: no store")
+	}
+	switch action {
+	case "add":
+		if strings.TrimSpace(prompt) == "" {
+			return "", fmt.Errorf("watch_manage add needs prompt (what to check)")
+		}
+		item, err := reg.AddWatchItem(&dispatch.WatchItem{
+			AccountID: tc.AccountID, ChatID: tc.ChatID,
+			Title: title, Prompt: prompt,
+			IntervalHours: intervalHours, Enabled: true,
+		})
+		if err != nil {
+			return "", err
+		}
+		note := ""
+		if !s.proactiveEnabled() {
+			note = "（注意：dispatch_proactive_enabled 未開啟，巡檢不會自動跑）"
+		}
+		out, _ := json.Marshal(item)
+		return string(out) + note, nil
+	case "list":
+		items, err := reg.ListWatchItems(tc.AccountID)
+		if err != nil {
+			return "", err
+		}
+		if len(items) == 0 {
+			return "關注清單是空的。", nil
+		}
+		out, _ := json.Marshal(items)
+		return string(out), nil
+	case "remove":
+		if id == "" || !reg.DeleteWatchItem(id) {
+			return "", fmt.Errorf("watch item %q not found", id)
+		}
+		return "removed " + id, nil
+	case "toggle":
+		if id == "" || !reg.SetWatchEnabled(id, enabled) {
+			return "", fmt.Errorf("watch item %q not found", id)
+		}
+		return fmt.Sprintf("watch %s enabled=%v", id, enabled), nil
+	default:
+		return "", fmt.Errorf("watch_manage action must be add|list|remove|toggle")
+	}
+}
+
+// --- Proactive heartbeat pass -------------------------------------------
+
+// ProactiveResult reports one proactive pass for tests/logs.
+type ProactiveResult struct {
+	PatrolsDispatched int
+	PatrolsCapped     int
+	DigestsSent       int
+}
+
+// proactivePass runs after the Phase 2 heartbeat scan: watchlist
+// patrols and the morning digest, both opt-in and capped. Stale
+// steer/queued/deadline actions happen inside HeartbeatOnce via
+// manager callbacks.
+func (s *Service) proactivePass(now time.Time) *ProactiveResult {
+	res := &ProactiveResult{}
+	if !s.proactiveEnabled() || !s.dispatcherEnabled() {
+		return res
+	}
+	reg := s.dispatchRegistry()
+	mgr := s.dispatchManager()
+	if reg == nil || mgr == nil {
+		return res
+	}
+	date := now.In(s.reportLocation()).Format("2006-01-02")
+	capPerDay := s.dispatchSettingInt("dispatch_proactive_daily_cap", 3)
+	patrolBudget := int64(s.dispatchSettingInt("dispatch_patrol_token_budget", 20000))
+
+	// Watchlist patrols: read-only, heartbeat-initiated (§7 patrol
+	// policy silences no-anomaly results), idempotent per slot,
+	// daily-capped, foreground reserve respected via the guard.
+	if due, err := reg.DueWatchItems(now); err == nil {
+		for _, item := range due {
+			if capPerDay >= 0 &&
+				reg.ProactiveActionsToday(item.AccountID, date, "proactive-patrol") >= capPerDay {
+				res.PatrolsCapped++
+				continue
+			}
+			slotKey := dispatch.WatchSlotKey(item, now)
+			if !reg.RecordProactiveAction(item.AccountID, item.ChatID, "",
+				"proactive-patrol:"+item.AccountID+":"+date+":"+item.ID, "patrol") {
+				continue // already dispatched today (crash-safe)
+			}
+			brief := dispatch.Brief{
+				Title:        "關注巡檢：" + item.Title,
+				Goal:         item.Prompt,
+				DoneCriteria: "回報檢查結果；無異常就一句話說明正常，有異常說明異常內容與建議",
+				OutputFormat: "一句到三句摘要",
+				ReadOnly:     true,
+				TokenBudget:  patrolBudget,
+				TopicTags:    []string{"watchlist", item.ID},
+			}
+			guarded, gerr := dispatch.GuardDispatch(dispatch.GuardInput{
+				Brief: brief, ParentDepth: 0, ParentReadOnly: true,
+				DailyRemaining: s.dailyBudgetRemaining(item.AccountID),
+			})
+			if gerr != nil {
+				if s.Store != nil {
+					s.Store.Log("warn", "proactive patrol guard: "+gerr.Error())
+				}
+				continue
+			}
+			task := &dispatch.Task{
+				AccountID: item.AccountID, ChatID: item.ChatID,
+				ChatType: "private", Initiator: "heartbeat",
+				Kind: dispatch.KindSubagent, Title: guarded.Brief.Title,
+				Brief: guarded.Brief, ReadOnly: true,
+				Depth: guarded.Depth, TokenBudget: guarded.Brief.TokenBudget,
+				MaxAttempts: 2, DeliveryMode: "wake",
+				IdempotencyKey: slotKey,
+			}
+			stored, created, cerr := reg.CreateTask(task)
+			if cerr != nil {
+				continue
+			}
+			reg.MarkWatchRun(item.ID, stored.ID, now)
+			if created || stored.Status == dispatch.StatusQueued {
+				_, _ = mgr.ClaimAndStart(stored.ID)
+			}
+			mgr.Start()
+			res.PatrolsDispatched++
+		}
+	}
+
+	// Morning digest per account with dispatch activity.
+	res.DigestsSent = s.sendDueDigests(now)
+	return res
+}
+
+// sendDueDigests composes the Feed-style digest for each account
+// whose digest is due and has something to report. Empty digests
+// are marked done for the date without sending （沒事不吵）.
+func (s *Service) sendDueDigests(now time.Time) int {
+	reg := s.dispatchRegistry()
+	if reg == nil || s.Store == nil {
+		return 0
+	}
+	loc := s.reportLocation()
+	digestHour := s.dispatchSettingInt("dispatch_digest_hour", 8)
+	rows, err := s.Store.DB().Query(
+		`SELECT DISTINCT account_id FROM agent_tasks
+		 UNION SELECT DISTINCT account_id FROM dispatch_watchlist`)
+	if err != nil {
+		return 0
+	}
+	var accounts []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil && id != "" {
+			accounts = append(accounts, id)
+		}
+	}
+	rows.Close()
+	sent := 0
+	for _, accountID := range accounts {
+		lastKey := "dispatch_digest_last:" + accountID
+		if !dispatch.DigestDue(now, loc, digestHour, s.Store.GetSetting(lastKey)) {
+			continue
+		}
+		date := now.In(loc).Format("2006-01-02")
+		// Claim the date first: a crash after this point loses one
+		// digest rather than double-sending it.
+		_ = s.Store.SetSetting(lastKey, date)
+		input := s.digestInput(accountID, date, now)
+		text := dispatch.BuildDigest(input)
+		if text == "" {
+			continue
+		}
+		acct, err := s.LoadAccount(accountID)
+		if err != nil || acct.OperatorUserID == 0 {
+			continue
+		}
+		sentID := s.sendBubbles(context.Background(), accountID, acct.OperatorUserID, text, 0)
+		if s.Memory != nil {
+			_ = s.Memory.Record(accountID, acct.OperatorUserID, "private", 0,
+				"assistant", "assistant", text, sentID)
+		}
+		s.Store.LogChat("info", accountID, acct.OperatorUserID, "proactive morning digest sent")
+		sent++
+	}
+	return sent
+}
+
+// digestInput gathers registry truth for one account's digest:
+// last-24h completions, in-flight, waiting, paused/failed, recent
+// patrol results, pending memory proposals.
+func (s *Service) digestInput(accountID, date string, now time.Time) *dispatch.DigestInput {
+	input := &dispatch.DigestInput{Date: date}
+	reg := s.dispatchRegistry()
+	if reg == nil {
+		return input
+	}
+	since := now.Add(-24 * time.Hour)
+	collect := func(statuses ...dispatch.Status) []*dispatch.Task {
+		tasks, _ := reg.ListTasks(accountID, 0, 50, statuses...)
+		return tasks
+	}
+	for _, t := range collect(dispatch.StatusDone) {
+		finished, err := time.Parse(time.RFC3339, t.FinishedAt)
+		if err != nil || finished.Before(since) {
+			continue
+		}
+		if dispatch.IsPatrol(t) {
+			input.WatchResults = append(input.WatchResults, t)
+		} else {
+			input.Completed = append(input.Completed, t)
+		}
+	}
+	input.Running = collect(dispatch.StatusRunning, dispatch.StatusQueued)
+	input.Waiting = collect(dispatch.StatusWaitingInput, dispatch.StatusWaitingApproval)
+	input.PausedOrFailed = collect(dispatch.StatusPaused, dispatch.StatusFailed)
+	if s.Store != nil {
+		_ = s.Store.DB().QueryRow(`SELECT COUNT(*) FROM memories
+			WHERE account_id=? AND status='pending' AND source LIKE 'subagent:%'`,
+			accountID).Scan(&input.PendingProposals)
+	}
+	return input
+}
+
+// --- Heartbeat proactive callbacks ---------------------------------------
+
+// staleSteerNotice steers a stale subagent to report progress
+// (Phase 3 steer-first; the operator is not notified yet).
+func (s *Service) staleSteerNotice(task *dispatch.Task) {
+	mgr := s.dispatchManager()
+	if mgr == nil {
+		return
+	}
+	_, _ = mgr.SignalTask(task.ID, dispatch.EventSteer,
+		"heartbeat-stale-steer:"+task.ID+":"+task.UpdatedAt,
+		map[string]any{"text": "heartbeat：你已一段時間沒有進度更新。請在下一步回報目前進度；若卡住，說明卡點或用 task_question 提問。"})
+	if s.Store != nil {
+		s.Store.LogChat("info", task.AccountID, task.ChatID,
+			fmt.Sprintf("dispatcher heartbeat: stale task %s steered for progress", task.ID))
+	}
+}
+
+// queuedStuckNotice surfaces a queued-too-long task to its chat.
+func (s *Service) queuedStuckNotice(task *dispatch.Task) {
+	text := fmt.Sprintf("背景任務「%s」（%s）排隊已久還沒開始（建立於 %s）。可能是併發上限或執行器卡住；要我查狀態還是取消？",
+		task.Title, task.ID, task.CreatedAt)
+	sentID := s.sendBubbles(context.Background(), task.AccountID, task.ChatID, text, task.Brief.OriginMsgID)
+	if s.Memory != nil {
+		chatType := task.ChatType
+		if chatType == "" {
+			chatType = "private"
+		}
+		_ = s.Memory.Record(task.AccountID, task.ChatID, chatType, 0, "assistant", "assistant", text, sentID)
+	}
+}
+
+// deadlineNotice steers a running task near/past deadline and
+// surfaces non-running ones to the chat.
+func (s *Service) deadlineNotice(task *dispatch.Task, overdue bool) {
+	if task.Status == dispatch.StatusRunning {
+		if mgr := s.dispatchManager(); mgr != nil {
+			_, _ = mgr.SignalTask(task.ID, dispatch.EventSteer,
+				"heartbeat-deadline:"+task.ID+":"+task.DeadlineAt,
+				map[string]any{"text": fmt.Sprintf("heartbeat：任務 deadline（%s）%s。請優先收尾並回報，或說明還需要什麼。",
+					task.DeadlineAt, map[bool]string{true: "已逾期", false: "即將到期"}[overdue])})
+		}
+		if !overdue {
+			return // running + merely near: steer only, no operator noise
+		}
+	}
+	verb := "即將到期"
+	if overdue {
+		verb = "已逾期"
+	}
+	text := fmt.Sprintf("背景任務「%s」（%s）deadline %s（%s），目前狀態 %s。",
+		task.Title, task.ID, verb, task.DeadlineAt, task.Status)
+	sentID := s.sendBubbles(context.Background(), task.AccountID, task.ChatID, text, task.Brief.OriginMsgID)
+	if s.Memory != nil {
+		chatType := task.ChatType
+		if chatType == "" {
+			chatType = "private"
+		}
+		_ = s.Memory.Record(task.AccountID, task.ChatID, chatType, 0, "assistant", "assistant", text, sentID)
+	}
+}
