@@ -191,6 +191,9 @@ func (s *Service) cursorTaskRanInJob(runID string) bool {
 		return true
 	}
 	_ = s.Store.DB().QueryRow("SELECT COUNT(*) FROM tool_results WHERE run_id=? AND tool='cursor_task'", runID).Scan(&n)
+	if n == 0 {
+		_ = s.Store.DB().QueryRow("SELECT COUNT(*) FROM agent_tasks WHERE parent_job_id=? AND kind='cursor'", runID).Scan(&n)
+	}
 	return n > 0
 }
 
@@ -243,7 +246,10 @@ func (s *Service) promiseCheck(ctx context.Context, acct *Account, deps *tools.D
 			if s.Jobs != nil {
 				s.Jobs.RecordStep(runID, 0, "status", "", "回覆提到交給 Cursor，但 cursor_task 尚未執行；系統自動補上委派", 0, false)
 			}
-			if _, err := cursorForceExecute(ctx, deps, tc, spec, args); err == nil && deps.HasCursorOutcome(runID) {
+			if out, err := cursorForceExecute(ctx, deps, tc, spec, args); err == nil &&
+				(deps.HasCursorOutcome(runID) || strings.Contains(out, "task_id")) {
+				// Synchronous outcome, or a background dispatch task was
+				// persisted (dispatcher Phase 1): delegation really ran.
 				return text, false, true
 			}
 		}

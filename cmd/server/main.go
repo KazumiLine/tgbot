@@ -283,6 +283,10 @@ func run() error {
 	}
 	pipe.StartSampler(context.Background())
 	go pipe.RunSleepTimeLoop(context.Background())
+	// Dispatcher Phase 1: recovery scan + background task claim loop.
+	// BridgeFor is wired below; recovery deliveries queue into chats and
+	// flush once bridges connect.
+	pipe.StartDispatcher()
 
 	saveSession := func(accountID string, session []byte) error {
 		enc, err := sec.EncryptBytes(session)

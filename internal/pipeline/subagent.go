@@ -8,12 +8,13 @@ import (
 	"time"
 
 	"tgagent/internal/core"
+	"tgagent/internal/dispatch"
 	"tgagent/internal/secrets"
 )
 
 const (
-	defaultMaxSubagentsPerAccount = 5
-	maxSubagentNestingDepth       = 3
+	defaultMaxSubagentsPerAccount = 2 // dispatcher global concurrency cap
+	maxSubagentNestingDepth       = 2 // dispatcher guard: depth ≤2
 	subagentJobTimeout            = 5 * time.Minute
 )
 
@@ -66,9 +67,13 @@ func (s *Service) subagentConcurrencyCap() int {
 func (s *Service) WaitSubagents() {
 	s.mu.Lock()
 	mgr := s.subagents
+	dmgr := s.dispatchMgr
 	s.mu.Unlock()
 	if mgr != nil {
 		mgr.wg.Wait()
+	}
+	if dmgr != nil {
+		dmgr.Wait()
 	}
 }
 
@@ -76,19 +81,42 @@ func (s *Service) WaitSubagents() {
 func (s *Service) ShutdownSubagents() {
 	s.mu.Lock()
 	mgr := s.subagents
+	dmgr := s.dispatchMgr
 	s.mu.Unlock()
 	if mgr != nil {
 		mgr.cancel()
 		mgr.wg.Wait()
 	}
+	if dmgr != nil {
+		dmgr.Stop()
+	}
 }
 
 // spawnSubagent queues or immediately starts a scoped background subagent and
-// returns its job_id without blocking the parent turn.
-func (s *Service) spawnSubagent(_ context.Context, tc core.ToolContext, task, expected string, readOnly bool, parentDepth int) (string, error) {
+// returns its job_id without blocking the parent turn. With the dispatcher
+// enabled (default) the task is persisted first, fed a context pack instead
+// of the full chat history, and delivered back as a handoff; with the
+// feature flag off it uses the legacy in-memory path below.
+func (s *Service) spawnSubagent(ctx context.Context, tc core.ToolContext, task, expected string, readOnly bool, parentDepth int) (string, error) {
 	if parentDepth >= maxSubagentNestingDepth {
 		return "", fmt.Errorf("subagent refused: maximum nesting depth (%d) reached", maxSubagentNestingDepth)
 	}
+	if s.dispatcherEnabled() {
+		brief := dispatch.Brief{
+			Goal:         task,
+			DoneCriteria: expected,
+			ReadOnly:     readOnly || tc.ReadOnly,
+			FullAccess:   tc.FullAccess && !readOnly && !tc.ReadOnly,
+		}
+		if brief.DoneCriteria == "" {
+			brief.OutputFormat = "摘要回報：做了什麼、結果、產出物引用、未完成或風險"
+		}
+		return s.dispatchTaskTool(ctx, tc, brief, "subagent", parentDepth)
+	}
+	return s.spawnSubagentLegacy(tc, task, expected, readOnly, parentDepth)
+}
+
+func (s *Service) spawnSubagentLegacy(tc core.ToolContext, task, expected string, readOnly bool, parentDepth int) (string, error) {
 	effectiveReadOnly := readOnly || tc.ReadOnly
 	effectiveFullAccess := !effectiveReadOnly && tc.FullAccess
 
@@ -252,7 +280,7 @@ func (s *Service) deliverSubagentResult(job *subagentJob, out string, runErr err
 		SenderID:   job.senderID,
 		SenderName: "subagent:" + job.id,
 		Text:       notice,
-		IsOperator: job.fullAccess,
+		IsOperator: false, // handoff never upgrades to operator
 		At:         time.Now(),
 	}
 

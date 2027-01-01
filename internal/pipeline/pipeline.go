@@ -19,6 +19,7 @@ import (
 	"tgagent/internal/agent"
 	"tgagent/internal/core"
 	"tgagent/internal/decision"
+	"tgagent/internal/dispatch"
 	"tgagent/internal/jobs"
 	"tgagent/internal/letta"
 	"tgagent/internal/memory"
@@ -127,9 +128,16 @@ type Service struct {
 	// DefaultDebounce, random 10-20s, at runtime; no delay under go test).
 	Debounce *DebounceConfig
 
-	// MaxSubagentsPerAccount caps concurrent background subagents per account (default 5).
+	// MaxSubagentsPerAccount caps concurrent background tasks when >0;
+	// otherwise the dispatcher global concurrency cap (2) applies.
 	MaxSubagentsPerAccount int
 	subagents              *subagentManager
+	// DisableDispatcher cuts back to the synchronous paths (in-memory
+	// subagents, blocking cursor_task). The dispatcher_enabled=0 setting
+	// does the same at runtime. Default false: dispatcher on.
+	DisableDispatcher bool
+	dispatchReg       *dispatch.Registry
+	dispatchMgr       *dispatch.Manager
 
 	// Interval sampler state & test knobs.
 	samplerMu           sync.Mutex
@@ -703,6 +711,42 @@ func (s *Service) processSession(msgs []core.IncomingMessage, pol chatPolicy, se
 	if sess != nil {
 		sessionID = sess.id
 	}
+	// Dispatcher pre-routing (deterministic, zero model cost): explicit
+	// task status/cancel/steer is answered from the registry; explicit
+	// background requests run as a restricted foreground dispatcher;
+	// everything else keeps the direct path byte-for-byte, with the
+	// in-flight task list appended when tasks are running.
+	foreground := false
+	var toolAllowlist []string
+	if s.dispatcherEnabled() {
+		route := dispatch.PreRoute(turnQueryText(target, msgs))
+		switch route.Mode {
+		case dispatch.RouteStatus, dispatch.RouteCancel, dispatch.RouteSteer:
+			if s.handleDispatchPreRoute(ctx, acct, msgs, route) {
+				s.markTurn(last.AccountID, last.ChatID, batchIDs, "silent")
+				return
+			}
+		case dispatch.RouteDispatch:
+			foreground = true
+			toolAllowlist = dispatch.ForegroundTools
+			sessionMode = SessionModeReact
+			hint := foregroundDispatchRules
+			if tasks := s.activeTasksHint(acct.ID, last.ChatID); tasks != "" {
+				hint += "\n" + tasks
+			}
+			if contextHint != "" {
+				hint += "\n" + contextHint
+			}
+			contextHint = hint
+		default:
+			if tasks := s.activeTasksHint(acct.ID, last.ChatID); tasks != "" {
+				if contextHint != "" {
+					contextHint += "\n"
+				}
+				contextHint += tasks
+			}
+		}
+	}
 	_, _ = s.runAgent(ctx, acct, profile, target, pol, runOptions{
 		initiator:           initiator,
 		fullAccess:          pol.FullAccess || anyOperator,
@@ -714,6 +758,8 @@ func (s *Service) processSession(msgs []core.IncomingMessage, pol chatPolicy, se
 		taskSummary:         taskSummary,
 		ackText:             ackText,
 		selectedContextHint: contextHint,
+		foreground:          foreground,
+		toolAllowlist:       toolAllowlist,
 	})
 	s.markTurn(last.AccountID, last.ChatID, batchIDs, "silent")
 }
@@ -883,6 +929,14 @@ type runOptions struct {
 	taskSummary         string
 	ackText             string
 	selectedContextHint string
+	// Dispatcher fields: owning task, restricted toolset, checkpoints.
+	taskID         string
+	parentJobID    string
+	taskLeaseOwner string
+	taskResumed    bool
+	foreground     bool
+	toolAllowlist  []string
+	checkpointLLM  func(iter int, content string, toolCalls []string, promptTokens, completionTokens int)
 }
 
 // toolRegistry adapts tools.BuildToolsForQuery to agent.ToolRegistry.
@@ -970,6 +1024,13 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 			TriggerSource: trigger,
 			UserPrompt:    query,
 		})
+		if opts.taskID != "" || opts.parentJobID != "" {
+			_, _ = s.Store.DB().Exec(`UPDATE agent_jobs SET task_id=?, parent_job_id=? WHERE id=?`,
+				opts.taskID, opts.parentJobID, runID)
+			if reg := s.dispatchRegistry(); reg != nil && opts.taskID != "" {
+				reg.SetJobID(opts.taskID, runID)
+			}
+		}
 		defer func() {
 			if !jobFinalized {
 				s.Jobs.FinishJob(runID, jobStatus, jobReply, jobErrText)
@@ -1017,12 +1078,16 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		Initiator: initiator, SenderID: msg.SenderID, SenderName: msg.SenderName,
 		FullAccess: opts.fullAccess || msg.IsOperator,
 		ReadOnly:   opts.readOnly, RunID: runID,
-		UserText:     s.cursorUserText(msg, opts),
-		TriggerMsgID: msg.MsgID,
-		ReplyToID:    msg.ReplyToID,
-		MediaPath:    msg.MediaPath,
-		MediaMIME:    msg.MediaMIME,
-		BatchMsgIDs:  batchMsgIDs}
+		UserText:      s.cursorUserText(msg, opts),
+		TriggerMsgID:  msg.MsgID,
+		ReplyToID:     msg.ReplyToID,
+		MediaPath:     msg.MediaPath,
+		MediaMIME:     msg.MediaMIME,
+		BatchMsgIDs:   batchMsgIDs,
+		TaskID:        opts.taskID,
+		ToolAllowlist: opts.toolAllowlist,
+		Foreground:    opts.foreground,
+		TaskResumed:   opts.taskResumed}
 	// Handoff execution + tool narrowing selector injection.
 	depth := opts.handoffDepth
 	deps.HandoffDepth = depth
@@ -1041,6 +1106,43 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	}
 	deps.SpawnSubagent = func(sctx context.Context, stc core.ToolContext, task, expected string, readOnly bool) (string, error) {
 		return s.spawnSubagent(sctx, stc, task, expected, readOnly, depth)
+	}
+	deps.DispatchTask = func(dctx context.Context, dtc core.ToolContext, brief dispatch.Brief, kind string) (string, error) {
+		return s.dispatchTaskTool(dctx, dtc, brief, kind, depth)
+	}
+	deps.TaskStatus = s.taskStatusTool
+	deps.TaskCancel = s.taskCancelTool
+	deps.TaskSteer = s.taskSteerTool
+	deps.TaskQuestion = s.taskQuestionTool
+	if s.dispatcherEnabled() {
+		deps.DispatchCursor = func(dctx context.Context, dtc core.ToolContext, req tools.CursorTaskRequest) (string, error) {
+			return s.dispatchCursorTool(dctx, dtc, req, depth)
+		}
+	} else {
+		deps.DispatchCursor = nil // synchronous cursor_task fallback
+	}
+	if opts.taskID != "" {
+		leaseOwner := opts.taskLeaseOwner
+		deps.TaskCheckpointLookup = func(taskID, stepName string) (string, bool) {
+			reg := s.dispatchRegistry()
+			if reg == nil {
+				return "", false
+			}
+			step, err := reg.GetStep(taskID, stepName)
+			if err != nil {
+				return "", false
+			}
+			return step.OutputSummary, true
+		}
+		deps.TaskCheckpointRecord = func(taskID, stepName, output string) {
+			reg := s.dispatchRegistry()
+			if reg == nil {
+				return
+			}
+			_, _, _ = reg.CheckpointStep(taskID, leaseOwner, dispatch.Step{
+				StepName: stepName, OutputSummary: output,
+			})
+		}
 	}
 	deps.ToolSelector = s.makeToolSelector(ctx, acct)
 	if deps.RequestApproval == nil {
@@ -1101,6 +1203,9 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	ctx = withToolAvailability(ctx, avail)
 	instruction := s.buildInstructionForTools(acct, msg, pol, cursorHandoffAvailable(core.ToolContext{
 		Initiator: initiator, FullAccess: opts.fullAccess || msg.IsOperator, ReadOnly: opts.readOnly}), avail, subagentScopeID)
+	if opts.foreground {
+		instruction += "\n\n" + foregroundDispatchRules
+	}
 	buildHist := func() []*agent.Message {
 		var history []*agent.Message
 		if opts.historyOverride != nil {
@@ -1322,6 +1427,21 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		}
 		hooks.OnReasoning = func(_ context.Context, iter int, reasoning string) {
 			s.Jobs.RecordStepWithReasoning(runID, iter, "thought", "", "內心獨白", reasoning, 0, false)
+		}
+	}
+	if opts.checkpointLLM != nil {
+		prevOnModelEnd := hooks.OnModelEnd
+		hooks.OnModelEnd = func(mctx context.Context, iter int, durMS int64, content string, toolCalls []string, pt, ct int) {
+			if prevOnModelEnd != nil {
+				prevOnModelEnd(mctx, iter, durMS, content, toolCalls, pt, ct)
+			}
+			currentIter.Store(int32(iter))
+			opts.checkpointLLM(iter, content, toolCalls, pt, ct)
+		}
+		if hooks.OnModelStart == nil {
+			hooks.OnModelStart = func(_ context.Context, iter int, msgCount int) {
+				currentIter.Store(int32(iter))
+			}
 		}
 	}
 	if cursorOutcomeTestHook != nil {
