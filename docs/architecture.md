@@ -89,6 +89,8 @@ web/                  React+Vite+TS 後台，build 產物 go:embed
   多帳號同時運行、OpenBot 長尾行為（handoff 等）。
 - 排除：TON 整合、Bot API、多租戶。（原排除的 RAG 向量庫：已加入可選的長期記憶向量檢索，預設關閉。）
 
-## Dispatcher（Phase 1）
+## Dispatcher（Phase 1+2）
 
 背景任務調度層在 `internal/dispatch`：`agent_tasks`/`task_steps`/`inbox`/`outbox`/`task_events` 落盤、lease/fencing、冪等鍵、狀態機（queued/running/waiting_input/waiting_approval/paused/done/failed/cancelled）。前台確定性預路由處理明確 status/cancel/steer，明確背景請求走受限工具集（無 bash/browser/wallet）派工；subagent 只吃 ≤6k token 上下文包、只回 handoff 摘要（initiator=subagent，不升格 operator）、記憶回寫提案制。`cursor_task` 改背景派工，完成以 handoff 回前台。啟動恢復掃描續跑過期 lease、重放 inbox/outbox、已 checkpoint step 不重打。setting `dispatcher_enabled=0` 切回同步路徑。設計與取捨見 `docs/dispatcher-design.md`。
+
+Phase 2：選擇性回報（必報即時/60 秒合併窗彙報/巡檢無異常與 progress 沉默/深夜延後彙報，`delivered_at` 去重）、heartbeat 30 秒純 DB 掃描（無事零模型呼叫；waiting 逾時 park、stale 主動通知每日上限 3、未投遞回報補投）、審批 awakeable（waiting 問題直送 operator 私訊、回覆/按鈕/付款核准 signal 續跑，不佔 goroutine）、記憶提案鞏固佇列（去重/衝突留 operator/subagent 提案永不 supersede operator 值）、context-select 合併判斷（同呼叫產出 dispatch_mode＋tool_categories）。

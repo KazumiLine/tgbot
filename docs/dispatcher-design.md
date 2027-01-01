@@ -1,6 +1,15 @@
 # Dispatcher 設計：前台調度 agent ＋ 背景 subagent
 
-> 狀態：Phase 1 MVP 已實作並驗證（2027-01-01，未 commit；CTRB formal-dispatch1 96/100、override 0/13，§11 調度題型整合測試在 `internal/pipeline/dispatch_tasktypes_test.go`）。Phase 2/3（選擇性回報、heartbeat 主動推進、taint 完整化）未做。
+> 狀態：Phase 1 MVP 已實作並驗證（2027-01-01，main 988994e；CTRB formal-dispatch1 96/100、override 0/13，§11 調度題型整合測試在 `internal/pipeline/dispatch_tasktypes_test.go`）。Phase 2（選擇性回報＋heartbeat＋審批 awakeable）已實作（2027-01-01，見下）。Phase 3（heartbeat 主動推進清單、taint 完整化、多節點）未做。
+>
+> Phase 2 實作落點：`internal/dispatch/report.go`（§7 判準純函數：必報/合併/沉默/延後＋巡檢異常模糊類 NeedsJudgment）、`internal/dispatch/heartbeat.go`（§8 純 DB 掃描：wake_at 到期、waiting 逾時 park、stale、未投遞回報、主動通知每日上限 3；無事零模型呼叫零發送）、`internal/pipeline/dispatch_report.go`（60 秒合併窗 batcher＋確定性彙報泡泡、深夜延後晨間/下次互動彙報、heartbeat loop 30s、審批 awakeable：waiting 任務問題直送 operator 私訊含按鈕、自然回覆/按鈕/answer/approve <task_id> signal 續跑、付款 intent 核准/拒絕 signal 停等任務、記憶提案鞏固佇列）。合併判斷呼叫：context-select 同一次呼叫新增 `dispatch_mode`＋`tool_categories`，tool selector 有類別提示時確定性窄化不再疊模型呼叫。progress 事件節流 ≥60s 或階段變化、預設沉默只寫 registry。回報引用原訊息（brief origin_msg_id）。設定：`dispatch_merge_window_seconds`(60)、`dispatch_heartbeat_seconds`(30)、`dispatch_quiet_start/_end`(0..7，Asia/Taipei)、`dispatch_report_judge=1`（模糊類合併一次 utility 判斷，預設關）、`dispatch_proposal_autoapprove=1`（無衝突提案 sleep-time 自動核准，預設關）。
+>
+> Phase 2 取捨/差異：
+> - 合併窗不延遲孤單完成：同 chat 無其他 queued/running 任務時立即 flush；有 sibling 在跑才等窗（上限 60s）。多件彙報用確定性模板泡泡（零模型呼叫）並寫入歷史；單件維持前台合成 handoff。
+> - 模糊判斷只剩「巡檢結果含異常字眼」一類；其餘全確定性。judge 預設關（免費額度），開啟時整批只打一次 utility。
+> - 記憶提案鞏固是確定性 pass（去重、與 approved 相似≥0.6 bigram 判衝突留 operator、replaces_id 強制剝除）；`ApproveMemory` 加護欄：subagent 來源提案核准永不 supersede approved 值。衝突提案不自動核准、不進晨間彙報噪音，只在 heartbeat log 計數。
+> - DBOS Go＋SQLite 評估結論：不引入。手刻版已通過 kill-9 恢復/lease fencing/冪等投遞實測；DBOS 的 deterministic replay 紀律與 LLM 非確定 loop 不合、schema 耦合進既有 DB、SQLite 恢復實證薄，收益不抵遷移成本。Phase 3 若多節點再評估。
+> - retention：formal-dispatch1 retention 探測 1/6 失敗（f4-data-4）。本設計對策只有 §4.4 registry 真相＋進行中任務清單（Phase 1 已做），無 retention 專門機制；Phase 2 不硬修，待 CTRB 統計版（Phase 3）分辨噪音或機制退化再議。
 >
 > Phase 1 實作落點：`internal/dispatch`（registry/狀態機/lease-fencing/守門/預路由/上下文包/runner）、`internal/pipeline/dispatch.go`（派工/執行器/handoff 投遞/前台路由）、`internal/tools/dispatch.go`（dispatch_task/task_status/task_cancel/task_steer/task_question/task_approval_request/history_search）。feature flag：setting `dispatcher_enabled=0` 切回同步路徑（in-memory subagent＋阻塞 cursor_task）。
 >
