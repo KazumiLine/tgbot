@@ -64,6 +64,7 @@ func (s *Service) dispatchManager() *dispatch.Manager {
 			Registry: reg,
 			Executor: s.executeDispatchTask,
 			Deliver:  s.deliverDispatchTask,
+			OnStale:  s.staleTaskNotice,
 		}
 	}
 	mgr := s.dispatchMgr
@@ -96,6 +97,7 @@ func (s *Service) StartDispatcher() {
 			len(rec.PendingInbox), len(rec.PendingOutbox)))
 	}
 	mgr.Start()
+	s.startHeartbeatLoop()
 }
 
 // WaitDispatchTasks blocks until background dispatch executors exit.
@@ -159,6 +161,9 @@ func (s *Service) dispatchTaskTool(ctx context.Context, tc core.ToolContext, bri
 		return "", err
 	}
 	brief = guarded.Brief
+	if brief.OriginMsgID == 0 {
+		brief.OriginMsgID = tc.TriggerMsgID
+	}
 	taskKind := dispatch.KindSubagent
 	if kind == "cursor" {
 		taskKind = dispatch.KindCursor
@@ -913,34 +918,53 @@ func (s *Service) forwardCursorSteer(ctx context.Context, task *dispatch.Task, e
 	}
 }
 
-// deliverDispatchTask surfaces a terminal/paused/waiting task to the
-// foreground chat exactly once. The synthetic message is never operator:
-// initiator stays subagent regardless of the task's access level.
+// deliverDispatchTask surfaces a terminal/paused/waiting task exactly
+// once, routed by the Phase 2 selective-reporting policy (§7):
+// must-report now, done results through the merge window, patrol-ok /
+// progress / own-cancel silent, quiet-hours deferral to the digest.
+// Dedupe is the delivered_at claim; merge/defer leave it unclaimed so
+// heartbeat can recover the report after a crash. The synthetic
+// foreground message is never operator.
 func (s *Service) deliverDispatchTask(task *dispatch.Task) bool {
 	reg := s.dispatchRegistry()
 	if reg == nil {
 		return false
 	}
-	if task.DeliveryMode == "silent" && task.Status.Terminal() {
+	dec := dispatch.DecideReport(task, s.reportContextFor(task))
+	switch dec.Action {
+	case dispatch.ReportSilent:
 		reg.MarkDelivered(task.ID)
+		s.markDispatchOutboxSent(task.ID)
+		if s.Store != nil {
+			s.Store.LogChat("info", task.AccountID, task.ChatID,
+				fmt.Sprintf("dispatch task %s %s silent (%s)", task.ID, task.Status, dec.Reason))
+		}
 		return true
+	case dispatch.ReportMerge:
+		s.enqueueReportMerge(task)
+		return true
+	case dispatch.ReportDefer:
+		if s.Store != nil {
+			s.Store.LogChat("info", task.AccountID, task.ChatID,
+				fmt.Sprintf("dispatch task %s deferred to digest (%s)", task.ID, dec.Reason))
+		}
+		return true // heartbeat/digest/interaction flushes it
 	}
-	if task.Status.Terminal() {
+	// ReportNow.
+	if task.Status.Waiting() {
+		return s.deliverWaitingTask(task)
+	}
+	if task.Status.Terminal() || task.Status == dispatch.StatusPaused {
 		if !reg.MarkDelivered(task.ID) {
 			return true // already delivered exactly once
 		}
-	} else {
-		// Waiting/paused notices dedupe per status+version.
-		inserted, _ := reg.AddInbox(dispatch.InboxEvent{
-			AccountID: task.AccountID, ChatID: task.ChatID, TaskID: task.ID,
-			Kind:        dispatch.EventProgress,
-			DedupeKey:   fmt.Sprintf("deliver-notice:%s:%s:%d", task.ID, task.Status, task.Version),
-			PayloadJSON: "{}",
-		})
-		if !inserted {
-			return true
-		}
 	}
+	return s.injectDispatchNotice(task)
+}
+
+// injectDispatchNotice wakes the foreground with the handoff notice
+// (steering injection when a turn is running, else a queued turn).
+func (s *Service) injectDispatchNotice(task *dispatch.Task) bool {
 	notice := dispatchNotice(task)
 	if s.Store != nil {
 		s.Store.LogChat("info", task.AccountID, task.ChatID,
@@ -961,7 +985,8 @@ func (s *Service) deliverDispatchTask(task *dispatch.Task) bool {
 		SenderID:   task.SenderID,
 		SenderName: "subagent:" + task.ID,
 		Text:       notice,
-		IsOperator: false, // handoff never upgrades to operator
+		IsOperator: false,                  // handoff never upgrades to operator
+		ReplyToID:  task.Brief.OriginMsgID, // quote the origin message
 		At:         time.Now(),
 	}
 	key := chatKey(task.AccountID, task.ChatID)

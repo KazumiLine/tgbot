@@ -8,6 +8,7 @@ import (
 	"unicode"
 
 	"tgagent/internal/core"
+	"tgagent/internal/dispatch"
 	"tgagent/internal/letta"
 	"tgagent/internal/memory"
 )
@@ -23,8 +24,8 @@ import (
 // (sudo/payment included).
 
 var (
-	approveRe  = regexp.MustCompile(`(?i)^(approve|deny|reject)\s+([a-z0-9]+)(?:\s+(once|chat|always))?\s*$`)
-	answerRe   = regexp.MustCompile(`(?is)^answer\s+([a-z0-9]+)\s+(.+)$`)
+	approveRe  = regexp.MustCompile(`(?i)^(approve|deny|reject)\s+([a-z0-9_]+)(?:\s+(once|chat|always))?\s*$`)
+	answerRe   = regexp.MustCompile(`(?is)^answer\s+([a-z0-9_]+)\s+(.+)$`)
 	scheduleRe = regexp.MustCompile(`(?s)^排程[\s:：]+(.+)$`)
 	rememberRe = regexp.MustCompile(`(?s)^記住[\s:：]*(.+)$`)
 )
@@ -614,6 +615,9 @@ func (s *Service) handleOperatorCommand(msg core.IncomingMessage) bool {
 			errText = "no pending approval"
 		}
 		s.Store.AuditFinish(auditID, reply, errText)
+		if errText == "" {
+			s.signalTaskAnswer(id, answer, false)
+		}
 		s.sendBubbles(ctx, msg.AccountID, msg.ChatID, reply, 0)
 		return true
 	}
@@ -668,6 +672,33 @@ func (s *Service) handleOperatorCommand(msg core.IncomingMessage) bool {
 		return fmt.Sprintf("（已授權此帳號永遠自動核准 pattern=%s；付款仍受錢包限額）", pattern)
 	}
 
+	// Waiting dispatch task (approval awakeable): approve/deny <task_id>
+	// signals the parked task; it resumes from checkpoint.
+	if s.dispatcherEnabled() {
+		if reg := s.dispatchRegistry(); reg != nil {
+			if task, terr := reg.GetTask(id); terr == nil && task.AccountID == accountID &&
+				task.Status.Waiting() {
+				auditID := s.Store.AuditIntent(accountID, "operator", "task_"+verb, id)
+				answer := "核准"
+				if !approve {
+					answer = "拒絕"
+				}
+				mgr := s.dispatchManager()
+				reply := "已" + answer + "任務 " + id + "，它會接著跑。"
+				errText := ""
+				if mgr == nil {
+					reply, errText = "調度器未啟用", "no dispatch manager"
+				} else if _, serr := mgr.SignalTask(id, dispatch.EventSteer,
+					"", map[string]any{"text": "operator 審批結果：" + answer}); serr != nil {
+					reply, errText = "任務喚醒失敗，詳細原因記在後台日誌。", serr.Error()
+				}
+				s.Store.AuditFinish(auditID, reply, errText)
+				s.sendBubbles(ctx, msg.AccountID, msg.ChatID, reply, 0)
+				return true
+			}
+		}
+	}
+
 	// Payment intent?
 	var payStatus, asset, toAddr string
 	if err := s.Store.DB().QueryRow(
@@ -695,6 +726,13 @@ func (s *Service) handleOperatorCommand(msg core.IncomingMessage) bool {
 			reply, errText = "付款通道未設定", "no payment handler"
 		}
 		s.Store.AuditFinish(auditID, reply, errText)
+		if errText == "" {
+			outcome := "已核准並執行"
+			if !approve {
+				outcome = "已被 operator 拒絕，不要再嘗試這筆付款"
+			}
+			s.signalPaymentTask(id, outcome)
+		}
 		s.sendBubbles(ctx, msg.AccountID, msg.ChatID, reply, 0)
 		return true
 	}

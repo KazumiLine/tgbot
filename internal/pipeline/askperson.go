@@ -231,6 +231,7 @@ func (s *Service) finishAskReply(msg core.IncomingMessage, id string) bool {
 	}
 	s.Store.Audit(msg.AccountID, "ask_person_answer", "operator", id, text, "")
 	s.ackAsk(msg)
+	s.signalTaskAnswer(id, text, decline) // awakeable: wake parked task
 	return true
 }
 
@@ -265,5 +266,6 @@ func (s *Service) matchAskButton(msg core.IncomingMessage) bool {
 		return false
 	}
 	s.Store.Audit(msg.AccountID, "ask_person_answer", "button", id, option, "")
+	s.signalTaskAnswer(id, option, isAskDecline(option))
 	return true
 }

@@ -138,6 +138,12 @@ type Service struct {
 	DisableDispatcher bool
 	dispatchReg       *dispatch.Registry
 	dispatchMgr       *dispatch.Manager
+	// Phase 2 selective-reporting state: merge-window batches,
+	// heartbeat loop, proposal-consolidation cadence.
+	reportMu          sync.Mutex
+	reportBatches     map[string]*reportBatch
+	heartbeatStop     chan struct{}
+	lastConsolidation time.Time
 
 	// Interval sampler state & test knobs.
 	samplerMu           sync.Mutex
@@ -355,6 +361,12 @@ func (s *Service) OnMessage(msg core.IncomingMessage) {
 		s.markConsumed(msg)
 		s.advanceWatermark(msg.AccountID, msg.ChatID, msg.MsgID)
 		return
+	}
+	// Phase 2: user interaction ends quiet-hours deferral — flush any
+	// held background-task reports as one digest (async, never blocks
+	// or hijacks the current turn).
+	if s.dispatcherEnabled() && strings.TrimSpace(msg.Text) != "" {
+		go s.flushDeferredForChat(msg.AccountID, msg.ChatID)
 	}
 	// Event-triggered routines observe every accepted message.
 	s.maybeEventRoutines(msg)
@@ -739,6 +751,19 @@ func (s *Service) processSession(msgs []core.IncomingMessage, pol chatPolicy, se
 			}
 			contextHint = hint
 		default:
+			// Merged judgment (Phase 2): the context-select call that
+			// already ran may route this turn to the foreground
+			// dispatcher — no extra model call.
+			if sel != nil && !sel.Fallback && sel.DispatchMode == "dispatch" {
+				foreground = true
+				toolAllowlist = dispatch.ForegroundTools
+				sessionMode = SessionModeReact
+				hint := foregroundDispatchRules
+				if contextHint != "" {
+					hint += "\n" + contextHint
+				}
+				contextHint = hint
+			}
 			if tasks := s.activeTasksHint(acct.ID, last.ChatID); tasks != "" {
 				if contextHint != "" {
 					contextHint += "\n"
@@ -746,6 +771,10 @@ func (s *Service) processSession(msgs []core.IncomingMessage, pol chatPolicy, se
 				contextHint += tasks
 			}
 		}
+	}
+	var toolCategories []string
+	if sel != nil && !sel.Fallback {
+		toolCategories = sel.ToolCategories
 	}
 	_, _ = s.runAgent(ctx, acct, profile, target, pol, runOptions{
 		initiator:           initiator,
@@ -760,6 +789,7 @@ func (s *Service) processSession(msgs []core.IncomingMessage, pol chatPolicy, se
 		selectedContextHint: contextHint,
 		foreground:          foreground,
 		toolAllowlist:       toolAllowlist,
+		toolCategories:      toolCategories,
 	})
 	s.markTurn(last.AccountID, last.ChatID, batchIDs, "silent")
 }
@@ -936,6 +966,10 @@ type runOptions struct {
 	taskResumed    bool
 	foreground     bool
 	toolAllowlist  []string
+	// toolCategories from the merged context-select judgment: when
+	// non-empty the tool selector narrows by category deterministically
+	// instead of its own model call.
+	toolCategories []string
 	checkpointLLM  func(iter int, content string, toolCalls []string, promptTokens, completionTokens int)
 }
 
@@ -1144,7 +1178,11 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 			})
 		}
 	}
-	deps.ToolSelector = s.makeToolSelector(ctx, acct)
+	if len(opts.toolCategories) > 0 && len(opts.toolAllowlist) == 0 {
+		deps.ToolSelector = categoryToolSelector(opts.toolCategories)
+	} else {
+		deps.ToolSelector = s.makeToolSelector(ctx, acct)
+	}
 	if deps.RequestApproval == nil {
 		deps.RequestApproval = s.RequestApproval
 	}
