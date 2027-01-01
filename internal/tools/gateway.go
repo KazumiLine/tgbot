@@ -153,6 +153,19 @@ type Deps struct {
 	// MemoryGrant reports whether an approval grant auto-approves a
 	// memory proposal of this scope (pipeline.CheckGrant wiring).
 	MemoryGrant func(accountID string, chatID int64, scope string) bool
+	// TaintGrant reports whether a scoped grant (kind='taint')
+	// covers this exact external-send pattern (taint.go).
+	TaintGrant func(accountID string, chatID int64, pattern string) bool
+	// TaintOnceConsume consumes a one-time taint approval token for
+	// the pattern if present and unexpired.
+	TaintOnceConsume func(accountID, pattern string) bool
+	// ParkTaskForApproval parks the background task owning this run
+	// in waiting_approval linked to the approval id, so the
+	// operator's approve/deny signals it (taint gate).
+	ParkTaskForApproval func(tc core.ToolContext, approvalID, question string) error
+	// WatchManage manages the proactive watchlist (watch_manage
+	// tool; pipeline enforces operator-only).
+	WatchManage func(ctx context.Context, tc core.ToolContext, action, id, title, prompt string, intervalHours int, enabled bool) (string, error)
 	// NotifyMemoryReview sends the 記憶待審 notice (with approve/deny
 	// buttons when the helper bot is available) to the operator DM.
 	// Nil = fall back to the plain-text NotifyOperator notice.
@@ -193,6 +206,8 @@ type runState struct {
 	warnings         int
 	stopReason       string // "", "repeating", "no_progress", "cycle"
 	handoffCount     int
+	// taint sources read this run (taint.go).
+	taint map[string]bool
 
 	// Browser retry early-stop guardrail (browser_retry_guard.go).
 	bURL           string // last observed page URL
@@ -648,6 +663,9 @@ func executeMultiInner(ctx context.Context, d *Deps, tc core.ToolContext, spec S
 	if err := validateToolArgs(spec, args); err != nil {
 		return nil, err
 	}
+	if err := d.taintGate(ctx, tc, spec, args); err != nil {
+		return nil, err
+	}
 	rs := d.runStateFor(tc.RunID)
 	callKey := spec.Name + "\x00" + canonicalJSON(args)
 	d.mu.Lock()
@@ -657,6 +675,9 @@ func executeMultiInner(ctx context.Context, d *Deps, tc core.ToolContext, spec S
 		return nil, fmt.Errorf("重複呼叫已封鎖：%s 以相同參數已得到相同結果兩次，請用現有資料作答，不要再呼叫此工具", spec.Name)
 	}
 	res, err := spec.RunMulti(ctx, d, tc, args)
+	if err == nil {
+		d.afterToolSuccess(tc, spec)
+	}
 	summary := summarizeToolResult(res)
 	errText := ""
 	if err != nil {
@@ -808,6 +829,11 @@ func executeInner(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, 
 	if err := validateToolArgs(spec, args); err != nil {
 		return "", err
 	}
+	if spec.Name != "call_tool" {
+		if err := d.taintGate(ctx, tc, spec, args); err != nil {
+			return "", err
+		}
+	}
 	rs := d.runStateFor(tc.RunID)
 	var solver *letta.ToolRuleSolver
 	if spec.Name != "call_tool" && tc.RunID != "" {
@@ -835,6 +861,9 @@ func executeInner(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, 
 	out, err := runWithToolTimeout(ctx, spec.Name, func(tctx context.Context) (string, error) {
 		return spec.Run(tctx, d, tc, args)
 	})
+	if err == nil && spec.Name != "call_tool" {
+		d.afterToolSuccess(tc, spec)
+	}
 	warn := ""
 	if spec.Name != "call_tool" {
 		if err == nil && solver != nil {

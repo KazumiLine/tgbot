@@ -184,6 +184,34 @@ func dispatchSpecs() []Spec {
 			},
 		},
 		{
+			Name:     "watch_manage",
+			Category: CatChat,
+			Desc: "Manage the proactive watchlist （關注清單）: items the heartbeat patrols on an interval with a read-only background task " +
+				"(silent unless something anomalous is found). Operator only. Actions: add (title+prompt+interval_hours), list, remove (id), toggle (id+enabled). " +
+				"Patrols require dispatch_proactive_enabled=1 and are daily-capped.",
+			Schema: objSchema(
+				`"action":`+strProp("add|list|remove|toggle")+
+					`,"id":`+strProp("watch item id (remove/toggle)")+
+					`,"title":`+strProp("short title (add)")+
+					`,"prompt":`+strProp("what to check each patrol (add); read-only checks only")+
+					`,"interval_hours":`+intProp("patrol interval hours, min 1, default 24 (add)")+
+					`,"enabled":`+boolProp("toggle target state"),
+				"action",
+			),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				if d.WatchManage == nil {
+					return "", fmt.Errorf("watch_manage unavailable in this runtime")
+				}
+				return d.WatchManage(ctx, tc,
+					strings.TrimSpace(argStr(args, "action")),
+					strings.TrimSpace(argStr(args, "id")),
+					strings.TrimSpace(argStr(args, "title")),
+					strings.TrimSpace(argStr(args, "prompt")),
+					int(argInt(args, "interval_hours")),
+					argBool(args, "enabled"))
+			},
+		},
+		{
 			Name:     "history_search",
 			Category: CatChat,
 			ReadOnly: true,
