@@ -4,6 +4,7 @@ import type { Account } from './types';
 import { ErrorBox, Field, Loading } from './ui';
 import DashboardPage from './pages/Dashboard';
 import JobsPage from './pages/Jobs';
+import DispatchPage from './pages/Dispatch';
 import AccountsPage from './pages/Accounts';
 import ModelsPage from './pages/Models';
 import { ChatsPage, McpPage, SkillsPage, ToolsPage } from './pages/AccountScoped';
@@ -17,6 +18,7 @@ import { ApprovalGrantsPage, MemoriesPage, ObservabilityPage, RoutinesPage, Sett
 const NAV = [
   { key: 'dashboard', label: '儀表板', icon: '▦' },
   { key: 'jobs', label: 'Jobs 任務追蹤', icon: '⚡' },
+  { key: 'dispatch', label: '調度總覽', icon: '⧉' },
   { key: 'accounts', label: 'TG 帳號', icon: '◎' },
   { key: 'models', label: '模型 Profiles', icon: '⬡' },
   { key: 'memory-persona', label: '記憶與人格', icon: '▤' },
@@ -315,6 +317,7 @@ export default function App() {
           <SectionPanel tab={route.tab}>
             {view === 'dashboard' && <DashboardPage go={go} />}
             {view === 'jobs' && <JobsPage />}
+            {view === 'dispatch' && <DispatchPage />}
             {view === 'accounts' && <AccountsPage accounts={accounts} reloadAccounts={reloadAccounts} />}
             {view === 'models' && <ModelsPage />}
             {view === 'skills' && <SkillsPage {...scoped} />}

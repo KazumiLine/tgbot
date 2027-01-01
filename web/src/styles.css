@@ -337,3 +337,40 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
   .chat-settings-desktop { display: none; }
   .chat-table-wrap td:first-child { min-width: 100px; }
 }
+
+/* ---------- dispatch overview ---------- */
+.dispatch-tree { display: flex; flex-direction: column; gap: 10px; margin-bottom: 16px; }
+.dispatch-node { min-width: 0; }
+.dispatch-node .job-item { cursor: default; }
+.dispatch-budget { display: flex; align-items: center; gap: 10px; margin: 6px 0; flex-wrap: wrap; }
+.dispatch-budget-track {
+  flex: 1 1 160px; height: 8px; border-radius: 999px;
+  background: var(--bg); border: 1px solid var(--border); overflow: hidden;
+}
+.dispatch-budget-fill { height: 100%; background: var(--accent); border-radius: 999px; }
+.dispatch-budget-fill.warn { background: var(--warn); }
+.dispatch-budget-fill.over { background: var(--err); }
+.dispatch-waiting {
+  font-size: 13px; color: #fcd34d; background: rgba(245, 158, 11, 0.08);
+  border: 1px solid rgba(245, 158, 11, 0.4); border-radius: 8px;
+  padding: 7px 10px; margin-bottom: 8px; word-break: break-word;
+}
+.dispatch-detail { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border); }
+.dispatch-detail p { margin: 0 0 8px; }
+.dispatch-account { padding: 10px 0; border-bottom: 1px solid var(--border); }
+.dispatch-account:last-child { border-bottom: none; padding-bottom: 0; }
+.dispatch-account-head { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.dispatch-watch {
+  display: flex; justify-content: space-between; align-items: flex-start; gap: 12px;
+  padding: 10px 0; border-bottom: 1px solid var(--border);
+}
+.dispatch-watch:last-child { border-bottom: none; padding-bottom: 0; }
+.dispatch-switch {
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 7px 0; border-bottom: 1px solid var(--border);
+}
+.dispatch-switch:last-of-type { border-bottom: none; }
+@media (max-width: 860px) {
+  .dispatch-node { margin-left: 0 !important; }
+  .dispatch-budget-track { flex-basis: 100%; }
+}

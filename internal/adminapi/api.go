@@ -179,6 +179,12 @@ func (s *Server) Handler() http.Handler {
 	// via the watch_manage Telegram tool.
 	mux.HandleFunc("GET /api/dispatch/watchlist", s.auth(s.listWatchlist))
 	mux.HandleFunc("DELETE /api/dispatch/watchlist/{id}", s.auth(s.deleteWatchItem))
+	// Dispatch overview （調度總覽）: read-only registry view + cancel
+	// via RequestCancel. Steer/answer need the pipeline Manager and
+	// stay on the Telegram task_* tools.
+	mux.HandleFunc("GET /api/dispatch/overview", s.auth(s.dispatchOverview))
+	mux.HandleFunc("GET /api/dispatch/tasks/{id}", s.auth(s.dispatchTaskDetail))
+	mux.HandleFunc("POST /api/dispatch/tasks/{id}/cancel", s.auth(s.dispatchTaskCancel))
 	mux.HandleFunc("GET /api/audit", s.auth(s.audit))
 	mux.HandleFunc("GET /api/usage", s.auth(s.usage))
 	mux.HandleFunc("GET /api/logs", s.auth(s.logs))

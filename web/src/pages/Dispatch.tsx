@@ -1,0 +1,557 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { api, asArray, errMsg } from '../api';
+import { Badge, Empty, ErrorBox, Loading, PageHead, confirmDelete, fmtNum, fmtTime } from '../ui';
+
+// 調度總覽：durable task registry 的唯讀視圖（取消除外）。
+// 資料來自 GET /api/dispatch/overview；watchlist 走既有 API。
+
+interface DispatchTask {
+  id: string;
+  parent_task_id?: string;
+  job_id?: string;
+  account_id: string;
+  chat_id: number;
+  chat_type?: string;
+  sender_name?: string;
+  initiator?: string;
+  kind: string;
+  status: string;
+  title: string;
+  depth: number;
+  read_only: boolean;
+  full_access: boolean;
+  token_budget: number;
+  token_used: number;
+  token_used_cursor: number;
+  token_used_utility: number;
+  iter_budget: number;
+  iter_used: number;
+  progress_note?: string;
+  progress_at?: string;
+  lease_until?: string;
+  lease_active: boolean;
+  attempts: number;
+  max_attempts: number;
+  cancel_requested: boolean;
+  wake_at?: string;
+  deadline_at?: string;
+  waiting_reason?: string;
+  delivered_at?: string;
+  delivery_mode?: string;
+  outbox_pending: number;
+  error_class?: string;
+  created_at: string;
+  started_at?: string;
+  finished_at?: string;
+  updated_at?: string;
+}
+
+interface AccountBudget {
+  account_id: string;
+  name: string;
+  daily_budget: number;
+  effective_budget: number;
+  budget_source: string;
+  used_today: number;
+  reserved_active: number;
+  foreground_reserve: number;
+  background_remaining: number;
+}
+
+interface SwitchView {
+  value: string;
+  effective: boolean | number | string;
+  default: boolean | number | string;
+}
+
+interface Overview {
+  generated_at: string;
+  settings: Record<string, SwitchView | string>;
+  summary: {
+    status_counts: Record<string, number>;
+    total: number;
+    today: string;
+    ledger_tokens: number;
+    ledger_by_cat: Record<string, number>;
+    accounts: AccountBudget[];
+    proactive: { today_count: number; daily_cap: number };
+    outbox_pending: number;
+    inbox_pending: number;
+  };
+  tasks: DispatchTask[];
+}
+
+interface WatchItem {
+  id: string;
+  account_id: string;
+  chat_id: number;
+  title: string;
+  prompt: string;
+  interval_hours: number;
+  enabled: number;
+  last_run_at?: string;
+  last_task_id?: string;
+  created_at: string;
+}
+
+interface TaskDetail {
+  task: DispatchTask;
+  goal: string;
+  done_criteria: string;
+  output_format: string;
+  tool_allowlist: string[] | null;
+  result_summary: string;
+  result_ref: string;
+  error_text: string;
+  children: { id: string; title: string; kind: string; status: string }[];
+  steps: { step_name: string; seq: number; output_summary: string; error_text: string; token_used: number; created_at: string }[];
+  events: { from_status: string; to_status: string; kind: string; detail: string; created_at: string }[];
+}
+
+const STATUS_LABELS: Record<string, string> = {
+  queued: '排隊中',
+  running: '執行中',
+  waiting_input: '等回覆',
+  waiting_approval: '等審批',
+  paused: '已暫停',
+  done: '已完成',
+  failed: '失敗',
+  cancelled: '已取消',
+};
+
+const KIND_LABELS: Record<string, string> = {
+  subagent: 'Subagent',
+  cursor: 'Cursor',
+  foreground: '前台',
+  routine: '排程',
+  handoff: '轉交',
+};
+
+const INITIATOR_LABELS: Record<string, string> = {
+  operator: '操作者',
+  person: '群成員',
+  routine: '排程',
+  heartbeat: '巡檢',
+  dispatch: '調度',
+  subagent: 'Subagent',
+};
+
+function statusTone(status: string): 'ok' | 'warn' | 'err' | 'muted' | 'info' {
+  switch (status) {
+    case 'running':
+      return 'info';
+    case 'waiting_input':
+    case 'waiting_approval':
+    case 'paused':
+      return 'warn';
+    case 'done':
+      return 'ok';
+    case 'failed':
+      return 'err';
+    default:
+      return 'muted';
+  }
+}
+
+function BudgetBar({ used, budget, label }: { used: number; budget: number; label: string }) {
+  const pct = budget > 0 ? Math.min(100, (used / budget) * 100) : 0;
+  const over = budget > 0 && used > budget;
+  return (
+    <div className="dispatch-budget">
+      <div className="dispatch-budget-track">
+        <div
+          className={`dispatch-budget-fill${over ? ' over' : pct > 80 ? ' warn' : ''}`}
+          style={{ width: `${pct}%` }}
+        />
+      </div>
+      <span className="small muted">
+        {label} {fmtNum(used)} / {budget > 0 ? fmtNum(budget) : '未設上限'}
+        {budget > 0 ? `（${pct.toFixed(0)}%）` : ''}
+      </span>
+    </div>
+  );
+}
+
+const SWITCH_LABELS: [string, string][] = [
+  ['dispatcher_enabled', '調度層'],
+  ['dispatch_proactive_enabled', '主動巡檢 / Digest'],
+  ['dispatch_report_judge', '回報判斷（judge）'],
+  ['dispatch_proposal_autoapprove', '記憶提案自動核准'],
+  ['taint_lite_enabled', 'Taint-lite'],
+  ['dispatch_stale_steer_first', 'Stale 先 steer'],
+];
+
+export default function DispatchPage() {
+  const [data, setData] = useState<Overview | null>(null);
+  const [watchlist, setWatchlist] = useState<WatchItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [filter, setFilter] = useState('');
+  const [expanded, setExpanded] = useState<string>('');
+  const [detail, setDetail] = useState<TaskDetail | null>(null);
+  const [busy, setBusy] = useState('');
+  const timer = useRef<number | null>(null);
+
+  const reload = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
+    try {
+      const [ov, wl] = await Promise.all([
+        api.get<Overview>('/api/dispatch/overview?limit=200'),
+        api.get<WatchItem[]>('/api/dispatch/watchlist').then(asArray),
+      ]);
+      setData(ov);
+      setWatchlist(wl);
+      setError('');
+    } catch (e) {
+      if (!silent) setError(errMsg(e));
+    } finally {
+      if (!silent) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void reload();
+    timer.current = window.setInterval(() => void reload(true), 15000);
+    return () => {
+      if (timer.current) window.clearInterval(timer.current);
+    };
+  }, [reload]);
+
+  const toggleDetail = async (id: string) => {
+    if (expanded === id) {
+      setExpanded('');
+      setDetail(null);
+      return;
+    }
+    setExpanded(id);
+    setDetail(null);
+    try {
+      setDetail(await api.get<TaskDetail>(`/api/dispatch/tasks/${encodeURIComponent(id)}`));
+    } catch (e) {
+      setError(errMsg(e));
+    }
+  };
+
+  const cancelTask = async (t: DispatchTask) => {
+    const note =
+      t.status === 'running'
+        ? '執行中的任務會在下一個 step 邊界 checkpoint 後取消，不會硬中斷。'
+        : '任務會立即取消。';
+    if (!window.confirm(`確定要取消「${t.title || t.id}」嗎？${note}`)) return;
+    setBusy(t.id);
+    try {
+      await api.post(`/api/dispatch/tasks/${encodeURIComponent(t.id)}/cancel`);
+      await reload(true);
+    } catch (e) {
+      setError(errMsg(e));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const deleteWatch = async (w: WatchItem) => {
+    if (!confirmDelete(w.title || w.id)) return;
+    setBusy(w.id);
+    try {
+      await api.del(`/api/dispatch/watchlist/${encodeURIComponent(w.id)}`);
+      await reload(true);
+    } catch (e) {
+      setError(errMsg(e));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  // 任務樹：父任務不在清單內（被 limit 截斷或已完成清理）時視為根。
+  const tree = useMemo(() => {
+    const tasks = (data?.tasks ?? []).filter((t) => !filter || t.status === filter);
+    const ids = new Set(tasks.map((t) => t.id));
+    const children = new Map<string, DispatchTask[]>();
+    const roots: DispatchTask[] = [];
+    for (const t of tasks) {
+      if (t.parent_task_id && ids.has(t.parent_task_id) && t.parent_task_id !== t.id) {
+        const arr = children.get(t.parent_task_id) ?? [];
+        arr.push(t);
+        children.set(t.parent_task_id, arr);
+      } else {
+        roots.push(t);
+      }
+    }
+    const flat: { task: DispatchTask; level: number }[] = [];
+    const seen = new Set<string>();
+    const walk = (t: DispatchTask, level: number) => {
+      if (seen.has(t.id)) return;
+      seen.add(t.id);
+      flat.push({ task: t, level });
+      for (const c of children.get(t.id) ?? []) walk(c, level + 1);
+    };
+    for (const r of roots) walk(r, 0);
+    for (const t of tasks) walk(t, 0); // 環狀父子關係的保底
+    return flat;
+  }, [data, filter]);
+
+  if (loading && !data) return <Loading text="載入調度狀態…" />;
+  const s = data?.summary;
+  const counts = s?.status_counts ?? {};
+  const waiting = (counts.waiting_input ?? 0) + (counts.waiting_approval ?? 0);
+
+  return (
+    <div>
+      <PageHead
+        title="調度總覽"
+        desc="前台調度與背景 subagent 的即時狀態：任務樹、預算、等待原因與回報投遞。唯讀為主，取消除外；steer / 回覆審批請走 Telegram。"
+        actions={
+          <button className="btn btn-sm" onClick={() => void reload()}>
+            重新整理
+          </button>
+        }
+      />
+      <ErrorBox message={error} />
+
+      <div className="grid-stats">
+        <div className="stat">
+          <div className="stat-label">執行中</div>
+          <div className="stat-value">{counts.running ?? 0}</div>
+          <div className="stat-sub">排隊 {counts.queued ?? 0} · 暫停 {counts.paused ?? 0}</div>
+        </div>
+        <div className="stat">
+          <div className="stat-label">等待中</div>
+          <div className="stat-value">{waiting}</div>
+          <div className="stat-sub">
+            等回覆 {counts.waiting_input ?? 0} · 等審批 {counts.waiting_approval ?? 0}
+          </div>
+        </div>
+        <div className="stat">
+          <div className="stat-label">今日 token 帳（{s?.today ?? '—'}）</div>
+          <div className="stat-value">{fmtNum(s?.ledger_tokens ?? 0)}</div>
+          <div className="stat-sub">
+            {Object.entries(s?.ledger_by_cat ?? {})
+              .map(([k, v]) => `${k} ${fmtNum(v)}`)
+              .join(' · ') || '尚無消耗'}
+          </div>
+        </div>
+        <div className="stat">
+          <div className="stat-label">主動會計桶（今日）</div>
+          <div className="stat-value">
+            {s?.proactive.today_count ?? 0} / {s?.proactive.daily_cap ?? 0}
+          </div>
+          <div className="stat-sub">巡檢 · 通知 · digest 共用上限</div>
+        </div>
+        <div className="stat">
+          <div className="stat-label">待投遞</div>
+          <div className="stat-value">{s?.outbox_pending ?? 0}</div>
+          <div className="stat-sub">outbox 未送 · inbox 未處理 {s?.inbox_pending ?? 0}</div>
+        </div>
+      </div>
+
+      {(s?.accounts ?? []).length > 0 && (
+        <div className="card">
+          <h3>帳號日預算與前台保留額</h3>
+          {s!.accounts.map((a) => (
+            <div key={a.account_id} className="dispatch-account">
+              <div className="dispatch-account-head">
+                <strong>{a.name || a.account_id}</strong>
+                <span className="small muted">
+                  日預算 {fmtNum(a.effective_budget)}
+                  {a.budget_source === 'default' ? '（未設定，守門預設）' : ''} · 前台保留{' '}
+                  {fmtNum(a.foreground_reserve)} · 背景剩餘 {fmtNum(a.background_remaining)} · 進行中預留{' '}
+                  {fmtNum(a.reserved_active)}
+                </span>
+              </div>
+              <BudgetBar used={a.used_today} budget={a.effective_budget} label="今日已用" />
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="toolbar">
+        <div className="tabs" style={{ marginBottom: 0 }}>
+          <button className={`tab${filter === '' ? ' active' : ''}`} onClick={() => setFilter('')}>
+            全部（{s?.total ?? 0}）
+          </button>
+          {Object.keys(STATUS_LABELS).map((st) => (
+            <button key={st} className={`tab${filter === st ? ' active' : ''}`} onClick={() => setFilter(st)}>
+              {STATUS_LABELS[st]}（{counts[st] ?? 0}）
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {tree.length === 0 ? (
+        <Empty text="目前沒有調度任務。派工後（dispatch_task / cursor_task / 巡檢）會出現在這裡。" />
+      ) : (
+        <div className="dispatch-tree">
+          {tree.map(({ task: t, level }) => {
+            const terminal = ['done', 'failed', 'cancelled'].includes(t.status);
+            return (
+              <div key={t.id} className="dispatch-node" style={{ marginLeft: Math.min(level, 4) * 22 }}>
+                <div className={`job-item${expanded === t.id ? ' active' : ''}${t.status === 'running' ? ' live' : ''}`}>
+                  <div className="job-item-head">
+                    <div className="job-item-status">
+                      {t.status === 'running' && <span className="pulse-dot" />}
+                      <Badge tone={statusTone(t.status)}>{STATUS_LABELS[t.status] ?? t.status}</Badge>
+                      <Badge tone={t.kind === 'cursor' ? 'warn' : 'muted'}>{KIND_LABELS[t.kind] ?? t.kind}</Badge>
+                      {t.initiator && <Badge>{INITIATOR_LABELS[t.initiator] ?? t.initiator}</Badge>}
+                      {t.read_only && <Badge>唯讀</Badge>}
+                      {t.full_access && <Badge tone="warn">full-access</Badge>}
+                      {t.cancel_requested && <Badge tone="err">取消中</Badge>}
+                      {t.outbox_pending > 0 && <Badge tone="warn">待投遞 {t.outbox_pending}</Badge>}
+                    </div>
+                    <span className="small muted">{fmtTime(t.created_at)}</span>
+                  </div>
+                  <div className="job-item-title" title={t.title}>
+                    {level > 0 ? '↳ ' : ''}
+                    {t.title || '(無標題)'}
+                  </div>
+                  {t.waiting_reason && (
+                    <div className="dispatch-waiting">等待：{t.waiting_reason}</div>
+                  )}
+                  {!t.waiting_reason && t.progress_note && (
+                    <div className="job-item-prompt">{t.progress_note}</div>
+                  )}
+                  <BudgetBar used={t.token_used} budget={t.token_budget} label="token" />
+                  <div className="job-item-meta">
+                    <span className="mono">{t.id}</span>
+                    <span>
+                      iter {t.iter_used}/{t.iter_budget || '—'} · 嘗試 {t.attempts}/{t.max_attempts}
+                      {t.lease_active ? ' · lease 有效' : ''}
+                      {t.delivered_at ? ' · 已回報' : ''}
+                    </span>
+                  </div>
+                  <div className="job-item-actions">
+                    <button className="btn btn-sm btn-ghost" onClick={() => void toggleDetail(t.id)}>
+                      {expanded === t.id ? '收起' : '詳情'}
+                    </button>
+                    {!terminal && (
+                      <button
+                        className="btn btn-sm btn-danger"
+                        disabled={busy === t.id || t.cancel_requested}
+                        onClick={() => void cancelTask(t)}
+                      >
+                        取消
+                      </button>
+                    )}
+                  </div>
+                  {expanded === t.id && (
+                    <div className="dispatch-detail">
+                      {!detail ? (
+                        <Loading text="載入詳情…" />
+                      ) : (
+                        <>
+                          {detail.goal && (
+                            <p className="pre-wrap">
+                              <strong>目標：</strong>
+                              {detail.goal}
+                            </p>
+                          )}
+                          {detail.done_criteria && (
+                            <p className="pre-wrap">
+                              <strong>完成標準：</strong>
+                              {detail.done_criteria}
+                            </p>
+                          )}
+                          {detail.result_summary && (
+                            <p className="pre-wrap">
+                              <strong>結果：</strong>
+                              {detail.result_summary}
+                            </p>
+                          )}
+                          {detail.error_text && (
+                            <p className="pre-wrap">
+                              <strong>錯誤：</strong>
+                              {detail.error_text}
+                            </p>
+                          )}
+                          <p className="small muted">
+                            工具 allowlist：{(detail.tool_allowlist ?? []).join(', ') || '—'}
+                            {t.wake_at ? ` · wake_at ${fmtTime(t.wake_at)}` : ''}
+                            {t.deadline_at ? ` · deadline ${fmtTime(t.deadline_at)}` : ''}
+                            {t.progress_at ? ` · 最後進度 ${fmtTime(t.progress_at)}` : ''}
+                            {t.finished_at ? ` · 結束 ${fmtTime(t.finished_at)}` : ''}
+                          </p>
+                          {detail.steps.length > 0 && (
+                            <div className="step-timeline">
+                              {detail.steps.map((st, i) => (
+                                <div key={i} className={`step-row${st.error_text ? ' is-error' : ''}`}>
+                                  <div className="step-head">
+                                    <span className="step-tool">{st.step_name}</span>
+                                    <span className="small muted">
+                                      {st.token_used ? `${fmtNum(st.token_used)} tokens · ` : ''}
+                                      {fmtTime(st.created_at)}
+                                    </span>
+                                  </div>
+                                  {(st.output_summary || st.error_text) && (
+                                    <div className="step-summary pre-wrap">{st.error_text || st.output_summary}</div>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                          {detail.events.length > 0 && (
+                            <p className="small muted" style={{ marginTop: 8 }}>
+                              狀態軌跡：
+                              {detail.events
+                                .map((e) => `${STATUS_LABELS[e.to_status] ?? e.to_status}`)
+                                .join(' → ')}
+                            </p>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      <div className="grid-2">
+        <div className="card">
+          <h3>關注清單 Watchlist</h3>
+          {watchlist.length === 0 ? (
+            <p className="muted small">尚無關注事項。用 Telegram 的 watch_manage 工具新增，巡檢結果無異常時保持沉默。</p>
+          ) : (
+            watchlist.map((w) => (
+              <div key={w.id} className="dispatch-watch">
+                <div>
+                  <strong>{w.title || '(無標題)'}</strong>{' '}
+                  <Badge tone={w.enabled ? 'ok' : 'muted'}>{w.enabled ? '啟用' : '停用'}</Badge>
+                  <div className="small muted">
+                    每 {w.interval_hours} 小時 · 上次巡檢 {fmtTime(w.last_run_at)}
+                    {w.last_task_id ? ` · 任務 ${w.last_task_id}` : ''}
+                  </div>
+                  <div className="small pre-wrap">{w.prompt}</div>
+                </div>
+                <button
+                  className="btn btn-sm btn-danger"
+                  disabled={busy === w.id}
+                  onClick={() => void deleteWatch(w)}
+                >
+                  刪除
+                </button>
+              </div>
+            ))
+          )}
+        </div>
+
+        <div className="card">
+          <h3>調度開關（唯讀）</h3>
+          {SWITCH_LABELS.map(([key, label]) => {
+            const v = data?.settings?.[key];
+            const eff = typeof v === 'object' ? v.effective : undefined;
+            return (
+              <div key={key} className="dispatch-switch">
+                <span>{label}</span>
+                <Badge tone={eff === true ? 'ok' : 'muted'}>{eff === true ? '開' : '關'}</Badge>
+              </div>
+            );
+          })}
+          <p className="small muted" style={{ marginTop: 10 }}>
+            開關在設定頁或 settings 表調整；dispatcher_enabled 切換即時生效（關閉時既有任務只做投遞收尾）。
+          </p>
+        </div>
+      </div>
+    </div>
+  );
+}
