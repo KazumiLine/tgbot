@@ -175,6 +175,10 @@ func (s *Server) Handler() http.Handler {
 	// revoked here; granting happens through Telegram approval flow.
 	mux.HandleFunc("GET /api/approval-grants", s.auth(s.listApprovalGrants))
 	mux.HandleFunc("DELETE /api/approval-grants/{id}", s.auth(s.deleteApprovalGrant))
+	// Proactive watchlist (Phase 3): inspect/delete here, manage
+	// via the watch_manage Telegram tool.
+	mux.HandleFunc("GET /api/dispatch/watchlist", s.auth(s.listWatchlist))
+	mux.HandleFunc("DELETE /api/dispatch/watchlist/{id}", s.auth(s.deleteWatchItem))
 	mux.HandleFunc("GET /api/audit", s.auth(s.audit))
 	mux.HandleFunc("GET /api/usage", s.auth(s.usage))
 	mux.HandleFunc("GET /api/logs", s.auth(s.logs))

@@ -957,9 +957,39 @@ func (s *Server) listRoutines(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, rs)
 }
 
+// proactive watchlist: operator-maintained via the watch_manage
+// Telegram tool; the backend can inspect and delete items.
+func (s *Server) listWatchlist(w http.ResponseWriter, r *http.Request) {
+	rows, err := queryMaps(s.Store.DB(),
+		`SELECT id,account_id,chat_id,title,prompt,interval_hours,enabled,
+		        last_run_at,last_task_id,created_at
+		 FROM dispatch_watchlist ORDER BY created_at ASC LIMIT ?`,
+		limitParam(r, 200))
+	if err != nil {
+		// Table is created lazily by the dispatch registry; an
+		// untouched install simply has no watchlist yet.
+		writeJSON(w, 200, []any{})
+		return
+	}
+	writeJSON(w, 200, rows)
+}
+
+func (s *Server) deleteWatchItem(w http.ResponseWriter, r *http.Request) {
+	res, err := s.Store.DB().Exec(`DELETE FROM dispatch_watchlist WHERE id=?`, r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		writeJSON(w, 404, map[string]any{"error": "watch item not found"})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
 // approval grants: standing approvals created through the Telegram
-// approval flow. The backend can inspect and revoke them; it cannot
-// create them.
+// approval flow (including kind='taint' scoped grants). The backend
+// can inspect and revoke them; it cannot create them.
 func (s *Server) listApprovalGrants(w http.ResponseWriter, r *http.Request) {
 	rows, err := queryMaps(s.Store.DB(),
 		`SELECT id,account_id,kind,scope,chat_id,pattern,created_at
