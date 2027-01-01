@@ -42,7 +42,7 @@ func TestDecideReportTable(t *testing.T) {
 		{"cancelled-notify", mk(StatusCancelled, func(t *Task) { t.Brief.Notify = true }), day, ReportNow, true},
 		{"done-day", mk(StatusDone, nil), day, ReportMerge, false},
 		{"done-night-inactive", mk(StatusDone, nil), night, ReportDefer, false},
-		{"done-night-active", mk(StatusDone, nil), nightActive, ReportMerge, false},
+		{"done-night-active", mk(StatusDone, nil), nightActive, ReportDefer, false}, // defer is OR: quiet hours alone defers (M21)
 		{"done-explicit-notify-night", mk(StatusDone, func(t *Task) { t.Brief.Notify = true }), night, ReportNow, true},
 		{"done-silent-mode", mk(StatusDone, func(t *Task) { t.DeliveryMode = "silent" }), day, ReportSilent, false},
 		{"patrol-ok", mk(StatusDone, func(t *Task) {
@@ -184,7 +184,8 @@ func TestHeartbeatActions(t *testing.T) {
 		if _, ok, err := reg.ClaimTask(st.ID, 10, time.Hour); err != nil || !ok {
 			t.Fatalf("stale claim %v %v", ok, err)
 		}
-		if _, err := reg.db.Exec(`UPDATE agent_tasks SET updated_at=?, lease_until=? WHERE id=?`,
+		if _, err := reg.db.Exec(`UPDATE agent_tasks SET progress_at=?, started_at=?, lease_until=? WHERE id=?`,
+			now.Add(-30*time.Minute).Format(time.RFC3339),
 			now.Add(-30*time.Minute).Format(time.RFC3339),
 			now.Add(time.Hour).Format(time.RFC3339), st.ID); err != nil {
 			t.Fatal(err)

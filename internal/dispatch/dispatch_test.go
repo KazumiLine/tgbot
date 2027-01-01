@@ -34,7 +34,7 @@ func mkTask(idem string) *Task {
 	return &Task{
 		AccountID: "a1", ChatID: 100, ChatType: "private", SenderID: 7,
 		Initiator: "operator", Kind: KindSubagent, Title: "test",
-		Brief:          Brief{Goal: "do it", DoneCriteria: "done", TokenBudget: 60000},
+		Brief:          Brief{Goal: "do it", DoneCriteria: "done", OutputFormat: "summary", TokenBudget: 60000},
 		TokenBudget:    60000,
 		MaxAttempts:    3,
 		DeliveryMode:   "wake",
@@ -89,9 +89,13 @@ func TestEnvelopeVersioning(t *testing.T) {
 			t.Fatal(err)
 		}
 		env, err := ParseEnvelope(raw)
-		if err != nil || env.Version != 1 || env.Kind != kind {
+		if err != nil || env.Version != PayloadVersion || env.Kind != kind {
 			t.Fatalf("envelope %s: %v %+v", kind, err, env)
 		}
+	}
+	// v1 payloads already stored in old DBs remain readable.
+	if env, err := ParseEnvelope(`{"v":1,"kind":"handoff","task_id":"sub_x","data":{"a":1}}`); err != nil || env.Version != 1 {
+		t.Fatalf("v1 envelope must stay readable: %v %+v", err, env)
 	}
 	if _, err := ParseEnvelope(`{"v":99,"kind":"handoff"}`); err == nil {
 		t.Fatal("unknown version must be rejected")
@@ -290,7 +294,7 @@ func TestGuard(t *testing.T) {
 	readOnly := map[string]bool{"memory_search": true}
 	full := map[string]bool{"bash": true}
 	base := GuardInput{
-		Brief: Brief{Goal: "g", DoneCriteria: "d"}, ParentFullAccess: true,
+		Brief: Brief{Goal: "g", DoneCriteria: "d", OutputFormat: "summary"}, ParentFullAccess: true,
 		KnownTools: known, ReadOnlyTools: readOnly, FullAccessTools: full,
 	}
 	if _, err := GuardDispatch(base); err != nil {
@@ -301,10 +305,16 @@ func TestGuard(t *testing.T) {
 	if _, err := GuardDispatch(bad); err == nil {
 		t.Fatal("missing goal must be refused")
 	}
+	// Completeness is AND: either missing field alone refuses.
 	bad = base
-	bad.Brief = Brief{Goal: "g"}
+	bad.Brief = Brief{Goal: "g", OutputFormat: "summary"}
 	if _, err := GuardDispatch(bad); err == nil {
-		t.Fatal("missing done criteria/output format must be refused")
+		t.Fatal("missing done_criteria must be refused (AND completeness)")
+	}
+	bad = base
+	bad.Brief = Brief{Goal: "g", DoneCriteria: "d"}
+	if _, err := GuardDispatch(bad); err == nil {
+		t.Fatal("missing output_format must be refused (AND completeness)")
 	}
 	bad = base
 	bad.ParentDepth = 2

@@ -256,6 +256,107 @@ func (r *Registry) ProactiveActionsToday(accountID, date, prefix string) int {
 	return n
 }
 
+// Unified proactive accounting (audit M6): stale/queued notices,
+// patrol dispatches, deadline actions and the digest all draw from
+// ONE daily bucket (§8: non-must-report proactive ≤ cap/day).
+// Must-report classes (waiting question, approval, failure-needs-
+// human, explicit notify) never record under these prefixes and are
+// exempt by construction. Dates are Asia/Taipei (ProactiveDate).
+var proactivePrefixes = []string{
+	"heartbeat-notice",   // stale + queued-stuck operator notices
+	"proactive-patrol",   // watchlist patrol dispatches
+	"heartbeat-deadline", // deadline steer/notice
+	"proactive-digest",   // morning digest
+}
+
+// ProactiveCountToday is the unified daily proactive count.
+func (r *Registry) ProactiveCountToday(accountID, date string) int {
+	total := 0
+	for _, p := range proactivePrefixes {
+		total += r.ProactiveActionsToday(accountID, date, p)
+	}
+	return total
+}
+
+// TryRecordProactive records one proactive action only if the
+// unified daily cap still has room. Returns (recorded, capped):
+// capped=true means the cap held it (nothing recorded, so a later
+// day/slot can still fire); recorded=false,capped=false means the
+// dedupe key already existed. cap is hard-clamped (negative = 0).
+func (r *Registry) TryRecordProactive(accountID string, chatID int64, taskID, dedupeKey, reason string, capN int, date string) (recorded, capped bool) {
+	if r.ProactiveCountToday(accountID, date) >= ClampProactiveCap(capN) {
+		return false, true
+	}
+	return r.RecordProactiveAction(accountID, chatID, taskID, dedupeKey, reason), false
+}
+
+// PatrolSlotKey is the accounting record key for one patrol slot:
+// interval-bucketed, so an interval <24h patrols multiple times a
+// day (audit M7; the old date-only key compressed it to daily).
+// The unified cap still bounds the total.
+func PatrolSlotKey(w *WatchItem, now time.Time) string {
+	interval := time.Duration(w.IntervalHours) * time.Hour
+	if interval < MinWatchIntervalHours*time.Hour {
+		interval = DefaultWatchIntervalHours * time.Hour
+	}
+	slotStart := now.Unix() / int64(interval/time.Second) * int64(interval/time.Second)
+	return fmt.Sprintf("proactive-patrol:%s:%s:%s:%d",
+		w.AccountID, ProactiveDate(now), w.ID, slotStart)
+}
+
+// PatrolReservation is the two-phase patrol slot (audit M7):
+// Reserve checks due/cap/slot WITHOUT recording anything, so a
+// guard failure afterwards consumes neither slot nor cap; Commit
+// records the slot + marks the run once dispatch is decided.
+type PatrolReservation struct {
+	Item    *WatchItem
+	SlotKey string
+	Date    string
+	Cap     int
+	At      time.Time
+}
+
+// ReservePatrol checks whether a patrol may dispatch now. It
+// records nothing. ok=false with capped=true means the unified
+// daily cap is exhausted; ok=false,capped=false means not due or
+// this slot already dispatched.
+func (r *Registry) ReservePatrol(w *WatchItem, now time.Time, capN int) (res *PatrolReservation, capped bool, ok bool) {
+	if !WatchDue(w, now) {
+		return nil, false, false
+	}
+	date := ProactiveDate(now)
+	if r.ProactiveCountToday(w.AccountID, date) >= ClampProactiveCap(capN) {
+		return nil, true, false
+	}
+	slotKey := PatrolSlotKey(w, now)
+	if !r.LastProactiveActionAt(slotKey).IsZero() {
+		return nil, false, false // slot already dispatched
+	}
+	return &PatrolReservation{Item: w, SlotKey: slotKey, Date: date, Cap: capN, At: now}, false, true
+}
+
+// CommitPatrol records the reserved slot (cap re-checked) and marks
+// the watch item run. False means another dispatcher won the slot
+// or the cap filled meanwhile — the caller must not dispatch (or
+// relies on the task idempotency key WatchSlotKey to dedupe).
+func (r *Registry) CommitPatrol(res *PatrolReservation, taskID string) bool {
+	if res == nil {
+		return false
+	}
+	recorded, _ := r.TryRecordProactive(res.Item.AccountID, res.Item.ChatID, taskID,
+		res.SlotKey, "patrol", res.Cap, res.Date)
+	if !recorded {
+		return false
+	}
+	r.MarkWatchRun(res.Item.ID, taskID, res.At)
+	return true
+}
+
+// ReleasePatrol abandons a reservation (e.g. guard refused). By
+// construction nothing was recorded, so slot and cap are intact
+// for the next attempt.
+func (r *Registry) ReleasePatrol(res *PatrolReservation) {}
+
 // LastProactiveActionAt returns when the dedupe key was recorded
 // (zero when never).
 func (r *Registry) LastProactiveActionAt(dedupeKey string) time.Time {
@@ -294,6 +395,87 @@ func DecideStaleAction(now, lastSteerAt time.Time, staleAfter time.Duration) Sta
 
 // --- Feed digest ------------------------------------------------------
 
+// DigestClaimLease bounds how long a digest claim may sit unsent
+// before another pass may reclaim and resend it (audit L6).
+const DigestClaimLease = 10 * time.Minute
+
+// ClaimDigest claims today's digest for an account under the
+// unified proactive cap. Send-then-mark: the caller sends, then
+// MarkDigestSent; if it crashes in between, the claim lease expires
+// and a later pass reclaims (new token) and resends instead of the
+// date being silently lost. Returns the claim token.
+func (r *Registry) ClaimDigest(accountID, date string, capN int) (token string, ok bool) {
+	if err := r.EnsureSchema(); err != nil {
+		return "", false
+	}
+	now := r.now()
+	nowS := r.nowStr()
+	var claimedAt, sentAt string
+	err := r.db.QueryRow(`SELECT claimed_at, sent_at FROM dispatch_digest_claims
+		WHERE account_id=? AND date=?`, accountID, date).Scan(&claimedAt, &sentAt)
+	if err == nil {
+		if sentAt != "" {
+			return "", false // already sent today
+		}
+		if t, perr := time.Parse(time.RFC3339, claimedAt); perr == nil &&
+			now.Sub(t) < DigestClaimLease {
+			return "", false // another pass holds the lease
+		}
+		// Expired claim: reclaim. The proactive-digest accounting
+		// row already exists from the first claim, so the unified
+		// count does not double-charge.
+		token = newID("digest_")
+		res, uerr := r.db.Exec(`UPDATE dispatch_digest_claims SET claim_token=?, claimed_at=?
+			WHERE account_id=? AND date=? AND sent_at=''`, token, nowS, accountID, date)
+		if uerr != nil {
+			return "", false
+		}
+		n, _ := res.RowsAffected()
+		return token, n > 0
+	}
+	// First claim today: draw from the unified cap and record the
+	// accounting row exactly once.
+	recorded, capped := r.TryRecordProactive(accountID, 0, "",
+		"proactive-digest:"+accountID+":"+date+":digest", "digest", capN, date)
+	if capped || !recorded {
+		return "", false
+	}
+	token = newID("digest_")
+	if _, ierr := r.db.Exec(`INSERT INTO dispatch_digest_claims(account_id,date,claim_token,claimed_at)
+		VALUES(?,?,?,?)`, accountID, date, token, nowS); ierr != nil {
+		return "", false
+	}
+	return token, true
+}
+
+// MarkDigestSent stamps a claimed digest sent (token must match).
+func (r *Registry) MarkDigestSent(accountID, date, token string) bool {
+	res, err := r.db.Exec(`UPDATE dispatch_digest_claims SET sent_at=?
+		WHERE account_id=? AND date=? AND claim_token=? AND sent_at=''`,
+		r.nowStr(), accountID, date, token)
+	if err != nil {
+		return false
+	}
+	n, _ := res.RowsAffected()
+	return n > 0
+}
+
+// ReleaseDigestClaim drops an unsent claim (e.g. digest rendered
+// empty: nothing to send, and the date must not stay claimed).
+// The accounting row remains only if a digest actually went out;
+// releasing also removes it so an empty digest costs no cap.
+func (r *Registry) ReleaseDigestClaim(accountID, date, token string) {
+	res, err := r.db.Exec(`DELETE FROM dispatch_digest_claims
+		WHERE account_id=? AND date=? AND claim_token=? AND sent_at=''`,
+		accountID, date, token)
+	if err == nil {
+		if n, _ := res.RowsAffected(); n > 0 {
+			_, _ = r.db.Exec(`DELETE FROM inbox WHERE dedupe_key=?`,
+				"proactive-digest:"+accountID+":"+date+":digest")
+		}
+	}
+}
+
 // DigestInput is everything one morning digest renders. All fields
 // are registry/settings truth; rendering is deterministic.
 type DigestInput struct {
@@ -304,13 +486,36 @@ type DigestInput struct {
 	PausedOrFailed   []*Task
 	WatchResults     []*Task // recent patrol completions (anomaly or not)
 	PendingProposals int
+	// ConflictProposals are memory proposals in conflict with
+	// approved values: they need an operator decision and are
+	// counted in the digest (audit L6).
+	ConflictProposals int
+	// AlreadyReportedIDs are tasks already surfaced via the
+	// deferred-report flush; BuildDigest excludes them so the
+	// digest never repeats a deferred report (audit L6).
+	AlreadyReportedIDs map[string]bool
 }
 
 // Empty reports whether the digest has nothing worth sending
 // （沒事不吵）.
 func (d *DigestInput) Empty() bool {
-	return len(d.Completed)+len(d.Running)+len(d.Waiting)+
-		len(d.PausedOrFailed)+len(d.WatchResults) == 0 && d.PendingProposals == 0
+	return len(d.visibleTasks()) == 0 &&
+		d.PendingProposals == 0 && d.ConflictProposals == 0
+}
+
+func (d *DigestInput) visibleTasks() []*Task {
+	seen := map[string]bool{}
+	var out []*Task
+	for _, list := range [][]*Task{d.Waiting, d.PausedOrFailed, d.Completed, d.Running, d.WatchResults} {
+		for _, t := range list {
+			if t == nil || seen[t.ID] || d.AlreadyReportedIDs[t.ID] {
+				continue
+			}
+			seen[t.ID] = true
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 // DigestDue reports whether the daily digest should be composed at
@@ -362,13 +567,24 @@ func BuildDigest(d *DigestInput) string {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "晨間彙報（%s）\n", d.Date)
+	// Each task renders once (first section wins) and never repeats
+	// an already-reported deferred task (audit L6).
+	seen := map[string]bool{}
 	section := func(title string, tasks []*Task) {
-		if len(tasks) == 0 {
+		var visible []*Task
+		for _, t := range tasks {
+			if t == nil || seen[t.ID] || d.AlreadyReportedIDs[t.ID] {
+				continue
+			}
+			seen[t.ID] = true
+			visible = append(visible, t)
+		}
+		if len(visible) == 0 {
 			return
 		}
-		sortTasks(tasks)
-		fmt.Fprintf(&b, "\n%s（%d）：\n", title, len(tasks))
-		for _, t := range tasks {
+		sortTasks(visible)
+		fmt.Fprintf(&b, "\n%s（%d）：\n", title, len(visible))
+		for _, t := range visible {
 			b.WriteString(digestTaskLine(t) + "\n")
 		}
 	}
@@ -377,6 +593,9 @@ func BuildDigest(d *DigestInput) string {
 	section("已完成", d.Completed)
 	section("進行中", d.Running)
 	section("關注巡檢", d.WatchResults)
+	if d.ConflictProposals > 0 {
+		fmt.Fprintf(&b, "\n衝突待審記憶提案：%d 件（與現行核准值衝突，需你決定，不會自動核准）\n", d.ConflictProposals)
+	}
 	if d.PendingProposals > 0 {
 		fmt.Fprintf(&b, "\n待審記憶提案：%d 件（後台或 approve/deny 處理）\n", d.PendingProposals)
 	}

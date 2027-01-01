@@ -63,7 +63,11 @@ CREATE TABLE IF NOT EXISTS agent_tasks(
  created_at TEXT NOT NULL,
  started_at TEXT NOT NULL DEFAULT '',
  finished_at TEXT NOT NULL DEFAULT '',
- updated_at TEXT NOT NULL DEFAULT '');
+ updated_at TEXT NOT NULL DEFAULT '',
+ progress_at TEXT NOT NULL DEFAULT '',
+ iter_used INTEGER NOT NULL DEFAULT 0,
+ token_used_cursor INTEGER NOT NULL DEFAULT 0,
+ token_used_utility INTEGER NOT NULL DEFAULT 0);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_tasks_idem ON agent_tasks(idempotency_key) WHERE idempotency_key<>'';
 CREATE INDEX IF NOT EXISTS idx_agent_tasks_status ON agent_tasks(status, wake_at, created_at);
 CREATE INDEX IF NOT EXISTS idx_agent_tasks_chat ON agent_tasks(account_id, chat_id, created_at DESC);
@@ -115,11 +119,53 @@ CREATE TABLE IF NOT EXISTS task_events(
  detail TEXT NOT NULL DEFAULT '',
  created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_task_events_task ON task_events(task_id, id);
+-- Daily token ledger (audit M13): every AddTokenUsed lands here with
+-- its Asia/Taipei day + category so account daily budgets and the
+-- foreground reserve are real accounting, not per-task sums.
+CREATE TABLE IF NOT EXISTS dispatch_token_ledger(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ account_id TEXT NOT NULL DEFAULT '',
+ task_id TEXT NOT NULL DEFAULT '',
+ category TEXT NOT NULL DEFAULT 'main',
+ tokens INTEGER NOT NULL DEFAULT 0,
+ day TEXT NOT NULL DEFAULT '',
+ created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_token_ledger_day ON dispatch_token_ledger(account_id, day);
+-- Digest claim with lease (audit L6): claim -> send -> mark sent;
+-- a crashed claim expires and may be reclaimed instead of losing
+-- the day's digest.
+CREATE TABLE IF NOT EXISTS dispatch_digest_claims(
+ account_id TEXT NOT NULL,
+ date TEXT NOT NULL,
+ claim_token TEXT NOT NULL DEFAULT '',
+ claimed_at TEXT NOT NULL DEFAULT '',
+ sent_at TEXT NOT NULL DEFAULT '',
+ PRIMARY KEY(account_id, date));
 `
 
 // Registry is the durable task store over the shared SQLite database.
 type Registry struct {
 	db *sql.DB
+	// nowFn overrides the clock (tests inject a fake clock so stale/
+	// lease sequences run through production paths without backdating
+	// rows by hand).
+	nowFn func() time.Time
+}
+
+// SetClock injects the registry clock (tests only; nil restores real time).
+func (r *Registry) SetClock(fn func() time.Time) { r.nowFn = fn }
+
+func (r *Registry) now() time.Time {
+	if r.nowFn != nil {
+		return r.nowFn()
+	}
+	return time.Now()
+}
+
+func (r *Registry) nowStr() string { return r.now().UTC().Format(time.RFC3339) }
+
+func (r *Registry) nowPlusStr(d time.Duration) string {
+	return r.now().UTC().Add(d).Format(time.RFC3339)
 }
 
 // NewRegistry wraps db and ensures the dispatch schema exists. Safe on a
@@ -132,13 +178,51 @@ func NewRegistry(db *sql.DB) (*Registry, error) {
 	return r, nil
 }
 
-// EnsureSchema creates the dispatch tables if missing.
+// EnsureSchema creates the dispatch tables if missing and migrates
+// pre-existing databases: columns added after the first release
+// (progress_at, iter_used, categorized token counters) are ALTERed
+// in when absent, so an old DB upgrades in place.
 func (r *Registry) EnsureSchema() error {
-	_, err := r.db.Exec(schema)
+	if _, err := r.db.Exec(schema); err != nil {
+		return fmt.Errorf("dispatch migrate: %w", err)
+	}
+	cols, err := r.tableColumns("agent_tasks")
 	if err != nil {
 		return fmt.Errorf("dispatch migrate: %w", err)
 	}
+	for col, ddl := range map[string]string{
+		"progress_at":        `ALTER TABLE agent_tasks ADD COLUMN progress_at TEXT NOT NULL DEFAULT ''`,
+		"iter_used":          `ALTER TABLE agent_tasks ADD COLUMN iter_used INTEGER NOT NULL DEFAULT 0`,
+		"token_used_cursor":  `ALTER TABLE agent_tasks ADD COLUMN token_used_cursor INTEGER NOT NULL DEFAULT 0`,
+		"token_used_utility": `ALTER TABLE agent_tasks ADD COLUMN token_used_utility INTEGER NOT NULL DEFAULT 0`,
+	} {
+		if !cols[col] {
+			if _, err := r.db.Exec(ddl); err != nil {
+				return fmt.Errorf("dispatch migrate %s: %w", col, err)
+			}
+		}
+	}
 	return nil
+}
+
+func (r *Registry) tableColumns(table string) (map[string]bool, error) {
+	rows, err := r.db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	cols := map[string]bool{}
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notNull, pk int
+		var dflt any
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			return nil, err
+		}
+		cols[name] = true
+	}
+	return cols, rows.Err()
 }
 
 // DB exposes the underlying handle for the few callers that need raw SQL.
@@ -164,7 +248,7 @@ func idPrefix(k Kind) string {
 	}
 }
 
-const taskCols = `id,parent_task_id,parent_job_id,job_id,account_id,chat_id,chat_type,sender_id,sender_name,initiator,kind,status,version,title,brief_json,context_pack_json,tool_allowlist_json,read_only,full_access,depth,priority,model_profile_id,token_budget,token_used,iter_budget,result_summary,result_ref,error_class,error_text,progress_note,lease_owner,lease_until,attempts,max_attempts,cancel_requested,wake_at,deadline_at,delivered_at,delivery_mode,idempotency_key,created_at,started_at,finished_at,updated_at`
+const taskCols = `id,parent_task_id,parent_job_id,job_id,account_id,chat_id,chat_type,sender_id,sender_name,initiator,kind,status,version,title,brief_json,context_pack_json,tool_allowlist_json,read_only,full_access,depth,priority,model_profile_id,token_budget,token_used,iter_budget,result_summary,result_ref,error_class,error_text,progress_note,lease_owner,lease_until,attempts,max_attempts,cancel_requested,wake_at,deadline_at,delivered_at,delivery_mode,idempotency_key,created_at,started_at,finished_at,updated_at,progress_at,iter_used,token_used_cursor,token_used_utility`
 
 type rowScanner interface{ Scan(dest ...any) error }
 
@@ -179,7 +263,8 @@ func scanTask(row rowScanner) (*Task, error) {
 		&t.ResultSummary, &t.ResultRef, &t.ErrorClass, &t.ErrorText, &t.ProgressNote,
 		&t.LeaseOwner, &t.LeaseUntil, &t.Attempts, &t.MaxAttempts, &cancelReq,
 		&t.WakeAt, &t.DeadlineAt, &t.DeliveredAt, &t.DeliveryMode, &t.IdempotencyKey,
-		&t.CreatedAt, &t.StartedAt, &t.FinishedAt, &t.UpdatedAt)
+		&t.CreatedAt, &t.StartedAt, &t.FinishedAt, &t.UpdatedAt,
+		&t.ProgressAt, &t.IterUsed, &t.TokenUsedCursor, &t.TokenUsedUtility)
 	if err != nil {
 		return nil, err
 	}
@@ -224,7 +309,29 @@ func (r *Registry) CreateTask(t *Task) (stored *Task, created bool, err error) {
 	if t.Title == "" {
 		t.Title = TruncateRunes(t.Brief.Goal, 120)
 	}
-	now := Now()
+	// Parent-plan producer (audit M3): derive the recitation digest
+	// from the parent row when the foreground did not supply one.
+	if t.Brief.ParentPlan == "" && t.ParentTaskID != "" {
+		if parent, perr := r.GetTask(t.ParentTaskID); perr == nil {
+			plan := "parent 任務「" + parent.Title + "」目標：" + TruncateRunes(parent.Brief.Goal, 300)
+			if parent.ProgressNote != "" {
+				plan += "；parent 進度：" + TruncateRunes(parent.ProgressNote, 200)
+			}
+			t.Brief.ParentPlan = plan
+		}
+	}
+	// Deadline: only a parseable brief deadline becomes deadline_at
+	// (heartbeat compares it lexicographically); free text stays in
+	// the brief for the model but never drives scheduling (L2).
+	if t.DeadlineAt == "" && t.Brief.Deadline != "" {
+		if dl, ok := ParseDeadline(t.Brief.Deadline); ok {
+			t.DeadlineAt = dl.UTC().Format(time.RFC3339)
+		}
+	}
+	if t.IterBudget == 0 && t.Brief.IterBudget != 0 {
+		t.IterBudget = t.Brief.IterBudget
+	}
+	now := r.nowStr()
 	t.CreatedAt = now
 	t.UpdatedAt = now
 	briefJSON, _ := json.Marshal(t.Brief)
@@ -235,7 +342,7 @@ func (r *Registry) CreateTask(t *Task) (stored *Task, created bool, err error) {
 		packJSON = string(raw)
 	}
 	res, err := r.db.Exec(`INSERT INTO agent_tasks(`+taskCols+`)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO NOTHING`,
 		t.ID, t.ParentTaskID, t.ParentJobID, t.JobID, t.AccountID, t.ChatID, t.ChatType,
 		t.SenderID, t.SenderName, t.Initiator, string(t.Kind), string(t.Status), t.Version,
@@ -244,7 +351,8 @@ func (r *Registry) CreateTask(t *Task) (stored *Task, created bool, err error) {
 		t.TokenUsed, t.IterBudget, t.ResultSummary, t.ResultRef, t.ErrorClass, t.ErrorText,
 		t.ProgressNote, t.LeaseOwner, t.LeaseUntil, t.Attempts, t.MaxAttempts,
 		boolInt(t.CancelRequested), t.WakeAt, t.DeadlineAt, t.DeliveredAt, t.DeliveryMode,
-		t.IdempotencyKey, t.CreatedAt, t.StartedAt, t.FinishedAt, t.UpdatedAt)
+		t.IdempotencyKey, t.CreatedAt, t.StartedAt, t.FinishedAt, t.UpdatedAt,
+		t.ProgressAt, t.IterUsed, t.TokenUsedCursor, t.TokenUsedUtility)
 	if err != nil {
 		// The partial unique index on idempotency_key is not a conflict
 		// target SQLite can infer from ON CONFLICT(id); a duplicate key
@@ -266,14 +374,9 @@ func (r *Registry) CreateTask(t *Task) (stored *Task, created bool, err error) {
 	}
 	// The dispatch event itself lands in the inbox (dedupe by task) so the
 	// protocol trail is complete even if the process dies right after.
-	_, _ = r.AddInbox(InboxEvent{
-		AccountID: t.AccountID, ChatID: t.ChatID, TaskID: t.ID, Kind: EventDispatch,
-		DedupeKey: "dispatch:" + t.ID,
-		PayloadJSON: mustEnvelope(EventDispatch, t.ID, map[string]any{
-			"title": t.Title, "kind": string(t.Kind), "depth": t.Depth,
-			"token_budget": t.TokenBudget, "delivery_mode": t.DeliveryMode,
-		}),
-	})
+	// Emit enriches it with the §5.2 design fields (brief summary,
+	// pack ref, allowlist, deadline, budgets).
+	_, _ = r.Emit(t, EventDispatch, "dispatch:"+t.ID, nil)
 	return t, true, nil
 }
 
@@ -291,14 +394,27 @@ func isUniqueErr(err error) bool {
 func mustEnvelope(kind EventKind, taskID string, data any) string {
 	raw, err := MarshalEnvelope(kind, taskID, data)
 	if err != nil {
-		return "{}"
+		// Never store a bare "{}" (audit L7): fall back to a minimal
+		// but valid envelope so consumers can always ParseEnvelope.
+		return fmt.Sprintf(`{"v":%d,"kind":%q,"task_id":%q,"at":%q}`,
+			PayloadVersion, string(kind), taskID, Now())
 	}
 	return raw
 }
 
+// DeliverNoticeEnvelope builds the legal envelope payload for a
+// delivery-notice inbox row (audit L7: pipeline previously stored
+// "{}"). Pipeline should use this instead of a literal.
+func DeliverNoticeEnvelope(t *Task) string {
+	return mustEnvelope(EventProgress, t.ID, map[string]any{
+		"deliver_notice": true, "status": string(t.Status), "version": t.Version,
+		"note": TruncateRunes(t.ProgressNote, ProgressNoteMaxRunes),
+	})
+}
+
 func (r *Registry) logEvent(taskID string, from, to Status, kind, detail string) {
 	_, _ = r.db.Exec(`INSERT INTO task_events(task_id,from_status,to_status,kind,detail,created_at)
-		VALUES(?,?,?,?,?,?)`, taskID, string(from), string(to), kind, TruncateRunes(detail, 500), Now())
+		VALUES(?,?,?,?,?,?)`, taskID, string(from), string(to), kind, TruncateRunes(detail, 500), r.nowStr())
 }
 
 // GetTask loads one task.
@@ -362,7 +478,7 @@ func (r *Registry) ListTasks(accountID string, chatID int64, limit int, statuses
 func (r *Registry) ActiveCount() int {
 	var n int
 	_ = r.db.QueryRow(`SELECT COUNT(*) FROM agent_tasks
-		WHERE status='running' AND lease_until>?`, Now()).Scan(&n)
+		WHERE status='running' AND lease_until>?`, r.nowStr()).Scan(&n)
 	return n
 }
 
@@ -378,7 +494,7 @@ func (r *Registry) claimTx(taskID string, capN int, leaseDur time.Duration) (*Ta
 	if _, err := tx.Exec(`SELECT 1 FROM agent_tasks LIMIT 1`); err != nil {
 		return nil, err
 	}
-	now := Now()
+	now := r.nowStr()
 	var candID string
 	if taskID != "" {
 		candID = taskID
@@ -408,22 +524,26 @@ func (r *Registry) claimTx(taskID string, capN int, leaseDur time.Duration) (*Ta
 	if !claimable || cur.Attempts >= cur.MaxAttempts {
 		return nil, nil
 	}
-	if capN > 0 && cur.Status == StatusQueued {
-		var active int
-		if err := tx.QueryRow(`SELECT COUNT(*) FROM agent_tasks
-			WHERE status='running' AND lease_until>?`, now).Scan(&active); err != nil {
-			return nil, err
-		}
-		if active >= capN {
-			return nil, nil
-		}
+	// Concurrency cap applies to expired-lease reclaim too (audit
+	// M12: reclaim previously bypassed the cap and could reach
+	// cap+1 running). The candidate itself is excluded from the
+	// active count; capN is hard-clamped (audit M14).
+	capN = ClampConcurrency(capN)
+	var active int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM agent_tasks
+		WHERE status='running' AND lease_until>? AND id<>?`, now, candID).Scan(&active); err != nil {
+		return nil, err
+	}
+	if active >= capN {
+		return nil, nil
 	}
 	owner := NewLeaseOwner()
-	until := nowPlus(leaseDur)
+	until := r.nowPlusStr(leaseDur)
 	res, err := tx.Exec(`UPDATE agent_tasks SET status='running', lease_owner=?, lease_until=?,
 		attempts=attempts+1, version=version+1, cancel_requested=0, delivered_at='',
-		started_at=CASE WHEN started_at='' THEN ? ELSE started_at END, updated_at=?
-		WHERE id=? AND version=?`, owner, until, now, now, candID, cur.Version)
+		started_at=CASE WHEN started_at='' THEN ? ELSE started_at END, updated_at=?,
+		progress_at=?
+		WHERE id=? AND version=?`, owner, until, now, now, now, candID, cur.Version)
 	if err != nil {
 		return nil, err
 	}
@@ -451,13 +571,21 @@ func (r *Registry) ClaimNext(capN int, leaseDur time.Duration) (*Task, error) {
 	return r.claimTx("", capN, leaseDur)
 }
 
-// RenewLease extends the lease (heartbeat) and optionally records progress.
-// A fenced owner gets ErrFenced and must stop executing.
+// RenewLease extends the lease (heartbeat) and optionally records
+// progress. A bare renewal touches ONLY lease_until: it must not
+// refresh updated_at/progress_at, or stale detection (progress_at
+// based) would never fire for a wedged-but-renewing executor
+// (audit M1). A non-empty progress note is real progress and stamps
+// progress_at. A fenced owner gets ErrFenced and must stop.
 func (r *Registry) RenewLease(taskID, owner string, leaseDur time.Duration, progress string) error {
-	res, err := r.db.Exec(`UPDATE agent_tasks SET lease_until=?, updated_at=?,
-		progress_note=CASE WHEN ?<>'' THEN ? ELSE progress_note END
+	progress = TruncateRunes(progress, ProgressNoteMaxRunes)
+	now := r.nowStr()
+	res, err := r.db.Exec(`UPDATE agent_tasks SET lease_until=?,
+		progress_note=CASE WHEN ?<>'' THEN ? ELSE progress_note END,
+		progress_at=CASE WHEN ?<>'' THEN ? ELSE progress_at END,
+		updated_at=CASE WHEN ?<>'' THEN ? ELSE updated_at END
 		WHERE id=? AND lease_owner=? AND status='running'`,
-		nowPlus(leaseDur), Now(), progress, progress, taskID, owner)
+		r.nowPlusStr(leaseDur), progress, progress, progress, now, progress, now, taskID, owner)
 	if err != nil {
 		return err
 	}
@@ -471,7 +599,7 @@ func (r *Registry) RenewLease(taskID, owner string, leaseDur time.Duration, prog
 // tasks hold no goroutine and no lease).
 func (r *Registry) ReleaseLease(taskID, owner string) {
 	_, _ = r.db.Exec(`UPDATE agent_tasks SET lease_owner='', lease_until='', updated_at=?
-		WHERE id=? AND lease_owner=?`, Now(), taskID, owner)
+		WHERE id=? AND lease_owner=?`, r.nowStr(), taskID, owner)
 }
 
 // TransitionOpts carries the fields a state transition may stamp.
@@ -499,10 +627,22 @@ func (r *Registry) Transition(taskID string, to Status, opts TransitionOpts) (*T
 	if opts.LeaseOwner != "" && cur.LeaseOwner != opts.LeaseOwner {
 		return nil, ErrFenced
 	}
-	now := Now()
+	now := r.nowStr()
 	finished := cur.FinishedAt
 	if to.Terminal() {
 		finished = now
+	}
+	// Waiting tasks always get a real wake_at (audit L2): a missing
+	// or free-text/unparseable deadline falls back to now+24h so
+	// heartbeat can park it instead of waiting forever. The brief
+	// deadline is consulted when opts carries none.
+	wakeAt := opts.WakeAt
+	if to.Waiting() {
+		deadline := wakeAt
+		if deadline == "" {
+			deadline = cur.Brief.Deadline
+		}
+		wakeAt = WaitingWakeAt(deadline, r.now())
 	}
 	clearLease := to.Terminal() || to.Waiting() || to == StatusPaused || to == StatusQueued
 	q := `UPDATE agent_tasks SET status=?, version=version+1, updated_at=?, finished_at=?,
@@ -511,11 +651,12 @@ func (r *Registry) Transition(taskID string, to Status, opts TransitionOpts) (*T
 		error_class=CASE WHEN ?<>'' THEN ? ELSE error_class END,
 		error_text=CASE WHEN ?<>'' THEN ? ELSE error_text END,
 		progress_note=CASE WHEN ?<>'' THEN ? ELSE progress_note END,
+		progress_at=CASE WHEN ?<>'' THEN ? ELSE progress_at END,
 		wake_at=?`
 	args := []any{string(to), now, finished,
 		opts.ResultSummary, opts.ResultSummary, opts.ResultRef, opts.ResultRef,
 		opts.ErrorClass, opts.ErrorClass, opts.ErrorText, opts.ErrorText,
-		opts.ProgressNote, opts.ProgressNote, opts.WakeAt}
+		opts.ProgressNote, opts.ProgressNote, opts.ProgressNote, now, wakeAt}
 	if clearLease {
 		q += `, lease_owner='', lease_until=''`
 	}
@@ -539,28 +680,73 @@ func (r *Registry) Transition(taskID string, to Status, opts TransitionOpts) (*T
 	return r.GetTask(taskID)
 }
 
-// UpdateProgress stamps a progress note without a state change.
-func (r *Registry) UpdateProgress(taskID, owner, note string) error {
-	note = TruncateRunes(note, 200)
-	q := `UPDATE agent_tasks SET progress_note=?, updated_at=? WHERE id=?`
-	args := []any{note, Now(), taskID}
-	if owner != "" {
-		q += ` AND lease_owner=? AND status='running'`
-		args = append(args, owner)
+// ParkTask parks a running task in waiting_input/waiting_approval
+// fenced to its lease owner (audit M12). This is the entry point
+// question/approval tools must use; an unfenced Transition from a
+// stale executor could otherwise park a reclaimed task. opts.WakeAt
+// may be empty/free-text: Transition substitutes the 24h default.
+func (r *Registry) ParkTask(taskID, owner string, to Status, opts TransitionOpts) (*Task, error) {
+	if !to.Waiting() {
+		return nil, fmt.Errorf("dispatch: ParkTask target must be waiting_*, got %s", to)
 	}
+	if owner == "" {
+		return nil, ErrFenced
+	}
+	opts.LeaseOwner = owner
+	return r.Transition(taskID, to, opts)
+}
+
+// fenceClause builds the owner condition for executor writes. With
+// an owner, the write is fenced to that lease holder. Without one
+// (legacy wrapper callers), the write is allowed only when the task
+// is NOT running under a lease — the wrapper must not remain a
+// fencing hole (audit M12).
+func fenceClause(owner string) (string, []any) {
+	if owner != "" {
+		return ` AND lease_owner=? AND status='running'`, []any{owner}
+	}
+	return ` AND NOT (status='running' AND lease_owner<>'')`, nil
+}
+
+// UpdateProgress stamps a progress note (and progress_at) without a
+// state change. This is the clean progress interface pipeline
+// executors call per step/iter (via ExecEnv.Progress).
+func (r *Registry) UpdateProgress(taskID, owner, note string) error {
+	note = TruncateRunes(note, ProgressNoteMaxRunes)
+	now := r.nowStr()
+	fence, fargs := fenceClause(owner)
+	q := `UPDATE agent_tasks SET progress_note=?, progress_at=?, updated_at=? WHERE id=?` + fence
+	args := append([]any{note, now, now, taskID}, fargs...)
 	res, err := r.db.Exec(q, args...)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 && owner != "" {
+	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrFenced
 	}
 	return nil
 }
 
-// AddTokenUsed accumulates model token spend against the task budget and
-// returns the new total. Fenced when owner is set.
+// Token categories for AddTokenUsedCategory (audit M13: cursor and
+// utility spend count against the same budgets as main-loop spend).
+const (
+	TokenCategoryMain    = "main"
+	TokenCategoryCursor  = "cursor"
+	TokenCategoryUtility = "utility"
+)
+
+// AddTokenUsed accumulates main-loop token spend; see
+// AddTokenUsedCategory.
 func (r *Registry) AddTokenUsed(taskID, owner string, n int64) (int64, error) {
+	return r.AddTokenUsedCategory(taskID, owner, TokenCategoryMain, n)
+}
+
+// AddTokenUsedCategory is the single entry point for recording token
+// spend: it bumps the task total (plus the cursor/utility subset
+// counter) and appends a dated ledger row for account daily-budget
+// accounting. Returns the new task total. Fenced to the lease owner
+// (ownerless writes are refused while a lease is held).
+func (r *Registry) AddTokenUsedCategory(taskID, owner, category string, n int64) (int64, error) {
 	if n <= 0 {
 		t, err := r.GetTask(taskID)
 		if err != nil {
@@ -568,40 +754,164 @@ func (r *Registry) AddTokenUsed(taskID, owner string, n int64) (int64, error) {
 		}
 		return t.TokenUsed, nil
 	}
-	q := `UPDATE agent_tasks SET token_used=token_used+?, updated_at=? WHERE id=?`
-	args := []any{n, Now(), taskID}
-	if owner != "" {
-		q += ` AND lease_owner=?`
-		args = append(args, owner)
+	switch category {
+	case TokenCategoryCursor, TokenCategoryUtility:
+	default:
+		category = TokenCategoryMain
 	}
+	extra := ""
+	if category == TokenCategoryCursor {
+		extra = `, token_used_cursor=token_used_cursor+?`
+	} else if category == TokenCategoryUtility {
+		extra = `, token_used_utility=token_used_utility+?`
+	}
+	fence, fargs := fenceClause(owner)
+	q := `UPDATE agent_tasks SET token_used=token_used+?` + extra + `, updated_at=? WHERE id=?` + fence
+	args := []any{n}
+	if extra != "" {
+		args = append(args, n)
+	}
+	args = append(args, r.nowStr(), taskID)
+	args = append(args, fargs...)
 	res, err := r.db.Exec(q, args...)
 	if err != nil {
 		return 0, err
 	}
-	if rows, _ := res.RowsAffected(); rows == 0 && owner != "" {
+	if rows, _ := res.RowsAffected(); rows == 0 {
 		return 0, ErrFenced
 	}
 	t, err := r.GetTask(taskID)
 	if err != nil {
 		return 0, err
 	}
+	_, _ = r.db.Exec(`INSERT INTO dispatch_token_ledger(account_id,task_id,category,tokens,day,created_at)
+		VALUES(?,?,?,?,?,?)`, t.AccountID, taskID, category, n,
+		ProactiveDate(r.now()), r.nowStr())
 	return t.TokenUsed, nil
+}
+
+// AccountDailyTokenUsed sums the ledger for one account on one
+// Asia/Taipei date (empty date = today per the registry clock).
+func (r *Registry) AccountDailyTokenUsed(accountID, date string) int64 {
+	if date == "" {
+		date = ProactiveDate(r.now())
+	}
+	var n int64
+	_ = r.db.QueryRow(`SELECT COALESCE(SUM(tokens),0) FROM dispatch_token_ledger
+		WHERE account_id=? AND day=?`, accountID, date).Scan(&n)
+	return n
+}
+
+// TreeTokenUsed sums token_used over a task and all its descendants
+// (parent_task_id tree) — the whole-tree shared budget gauge (§6.2).
+func (r *Registry) TreeTokenUsed(rootTaskID string) int64 {
+	var n int64
+	_ = r.db.QueryRow(`WITH RECURSIVE tree(id) AS (
+		SELECT id FROM agent_tasks WHERE id=?
+		UNION ALL
+		SELECT t.id FROM agent_tasks t JOIN tree ON t.parent_task_id=tree.id)
+		SELECT COALESCE(SUM(token_used),0) FROM agent_tasks WHERE id IN (SELECT id FROM tree)`,
+		rootTaskID).Scan(&n)
+	return n
+}
+
+// StepTokenUsed sums checkpoint-recorded step tokens for a task
+// (cross-check against token_used; steps carry their own counts).
+func (r *Registry) StepTokenUsed(taskID string) int64 {
+	var n int64
+	_ = r.db.QueryRow(`SELECT COALESCE(SUM(token_used),0) FROM task_steps WHERE task_id=?`,
+		taskID).Scan(&n)
+	return n
+}
+
+// RecordIteration increments iter_used (fenced) and reports whether
+// the iter budget is now exceeded. Pipeline calls this (via
+// ExecEnv.PreIterCheck) BEFORE each model iteration so an over-iter
+// task pauses instead of burning another call (audit M13).
+func (r *Registry) RecordIteration(taskID, owner string) (iterUsed int, exceeded bool, err error) {
+	fence, fargs := fenceClause(owner)
+	res, err := r.db.Exec(`UPDATE agent_tasks SET iter_used=iter_used+1, updated_at=? WHERE id=?`+fence,
+		append([]any{r.nowStr(), taskID}, fargs...)...)
+	if err != nil {
+		return 0, false, err
+	}
+	if rows, _ := res.RowsAffected(); rows == 0 {
+		return 0, false, ErrFenced
+	}
+	t, err := r.GetTask(taskID)
+	if err != nil {
+		return 0, false, err
+	}
+	return t.IterUsed, t.IterBudget > 0 && t.IterUsed > t.IterBudget, nil
+}
+
+// BudgetCheck is the pre-iteration budget verdict.
+type BudgetCheck struct {
+	OK         bool
+	Reason     string // token_budget|iter_budget|tree_budget
+	TokenUsed  int64
+	IterUsed   int
+	TreeUsed   int64
+	TreeBudget int64
+}
+
+// CheckBudgetPreIter decides whether another iteration may start:
+// per-task token budget, iter budget, and (when treeBudget>0) the
+// whole-tree shared budget rooted at rootTaskID (empty = the task
+// itself). Pure read; call before spending, not after.
+func (r *Registry) CheckBudgetPreIter(t *Task, rootTaskID string, treeBudget int64) BudgetCheck {
+	chk := BudgetCheck{OK: true, TokenUsed: t.TokenUsed, IterUsed: t.IterUsed, TreeBudget: treeBudget}
+	if t.TokenBudget > 0 && t.TokenUsed >= t.TokenBudget {
+		chk.OK, chk.Reason = false, "token_budget"
+		return chk
+	}
+	if t.IterBudget > 0 && t.IterUsed >= t.IterBudget {
+		chk.OK, chk.Reason = false, "iter_budget"
+		return chk
+	}
+	if treeBudget > 0 {
+		root := rootTaskID
+		if root == "" {
+			root = t.ID
+		}
+		chk.TreeUsed = r.TreeTokenUsed(root)
+		if chk.TreeUsed >= treeBudget {
+			chk.OK, chk.Reason = false, "tree_budget"
+		}
+	}
+	return chk
 }
 
 // SetJobID links the observability job row (agent_jobs) to the task.
 func (r *Registry) SetJobID(taskID, jobID string) {
-	_, _ = r.db.Exec(`UPDATE agent_tasks SET job_id=?, updated_at=? WHERE id=?`, jobID, Now(), taskID)
+	_, _ = r.db.Exec(`UPDATE agent_tasks SET job_id=?, updated_at=? WHERE id=?`, jobID, r.nowStr(), taskID)
 }
 
-// SetContextPack persists the assembled pack (recovery reuses it verbatim).
-func (r *Registry) SetContextPack(taskID string, pack *ContextPack) error {
+// SetContextPackOwned persists the assembled pack fenced to the
+// lease owner (audit M12). Executor callers must use this with
+// env.Owner.
+func (r *Registry) SetContextPackOwned(taskID, owner string, pack *ContextPack) error {
 	raw, err := json.Marshal(pack)
 	if err != nil {
 		return err
 	}
-	_, err = r.db.Exec(`UPDATE agent_tasks SET context_pack_json=?, updated_at=? WHERE id=?`,
-		string(raw), Now(), taskID)
-	return err
+	fence, fargs := fenceClause(owner)
+	res, err := r.db.Exec(`UPDATE agent_tasks SET context_pack_json=?, updated_at=? WHERE id=?`+fence,
+		append([]any{string(raw), r.nowStr(), taskID}, fargs...)...)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrFenced
+	}
+	return nil
+}
+
+// SetContextPack is the legacy ownerless wrapper. It refuses to
+// write while the task is running under a lease (that would be a
+// fencing hole); running executors must call SetContextPackOwned.
+func (r *Registry) SetContextPack(taskID string, pack *ContextPack) error {
+	return r.SetContextPackOwned(taskID, "", pack)
 }
 
 // CheckpointStep records one completed step. Re-checkpointing the same
@@ -609,36 +919,71 @@ func (r *Registry) SetContextPack(taskID string, pack *ContextPack) error {
 // a completed step is never re-executed or overwritten. When owner is set
 // the write is fenced to the current lease holder.
 func (r *Registry) CheckpointStep(taskID, owner string, step Step) (stored *Step, existed bool, err error) {
-	if owner != "" {
-		cur, gerr := r.GetTask(taskID)
-		if gerr != nil {
-			return nil, false, gerr
-		}
-		if cur.Status != StatusRunning || cur.LeaseOwner != owner {
-			return nil, false, ErrFenced
-		}
-	}
-	if existing, gerr := r.GetStep(taskID, step.StepName); gerr == nil {
-		return existing, true, nil
-	}
-	var seq int64
-	_ = r.db.QueryRow(`SELECT COALESCE(MAX(seq),0)+1 FROM task_steps WHERE task_id=?`, taskID).Scan(&seq)
 	step.TaskID = taskID
-	step.Seq = seq
-	step.CreatedAt = Now()
-	step.OutputSummary = TruncateRunes(step.OutputSummary, 8000)
-	_, err = r.db.Exec(`INSERT INTO task_steps(task_id,step_name,seq,input_digest,output_summary,output_ref,error_text,token_used,created_at)
-		VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(task_id,step_name) DO NOTHING`,
-		taskID, step.StepName, step.Seq, step.InputDigest, step.OutputSummary,
-		step.OutputRef, step.ErrorText, step.TokenUsed, step.CreatedAt)
+	step.CreatedAt = r.nowStr()
+	step.OutputSummary = TruncateRunes(step.OutputSummary, StepSummaryMaxRunes)
+	// Owner check and insert are one statement (audit M12): the
+	// conditional INSERT only lands while the caller still holds
+	// the lease, so a reclaim between check and insert cannot let a
+	// stale executor write. seq is computed inside the same insert.
+	// Ownerless calls are refused while a lease is held.
+	cond := `EXISTS (SELECT 1 FROM agent_tasks WHERE id=? AND NOT (status='running' AND lease_owner<>''))`
+	condArgs := []any{taskID}
+	if owner != "" {
+		cond = `EXISTS (SELECT 1 FROM agent_tasks WHERE id=? AND lease_owner=? AND status='running')`
+		condArgs = []any{taskID, owner}
+	}
+	args := []any{taskID, step.StepName, taskID, step.InputDigest,
+		step.OutputSummary, step.OutputRef, step.ErrorText, step.TokenUsed, step.CreatedAt}
+	args = append(args, condArgs...)
+	res, err := r.db.Exec(`INSERT INTO task_steps(task_id,step_name,seq,input_digest,output_summary,output_ref,error_text,token_used,created_at)
+		SELECT ?,?,(SELECT COALESCE(MAX(seq),0)+1 FROM task_steps WHERE task_id=?),?,?,?,?,?,?
+		WHERE `+cond+`
+		ON CONFLICT(task_id,step_name) DO NOTHING`, args...)
 	if err != nil {
 		return nil, false, err
 	}
+	inserted, _ := res.RowsAffected()
+	if inserted == 0 {
+		// Either the step already exists (idempotent replay) or the
+		// caller is fenced. An existing step returns as-is only to
+		// a caller that could have written it: verify fencing first
+		// when an owner was supplied.
+		if owner != "" {
+			cur, gerr := r.GetTask(taskID)
+			if gerr != nil {
+				return nil, false, gerr
+			}
+			if cur.Status != StatusRunning || cur.LeaseOwner != owner {
+				return nil, false, ErrFenced
+			}
+		}
+		existing, gerr := r.GetStep(taskID, step.StepName)
+		if gerr != nil {
+			return nil, false, ErrFenced
+		}
+		r.touchProgress(taskID, owner)
+		return existing, true, nil
+	}
+	// A checkpoint is real progress (audit M1).
+	r.touchProgress(taskID, owner)
 	stored, err = r.GetStep(taskID, step.StepName)
 	if err != nil {
 		return nil, false, err
 	}
-	return stored, stored.Seq != seq, nil
+	return stored, false, nil
+}
+
+// touchProgress stamps progress_at for a fenced executor write.
+func (r *Registry) touchProgress(taskID, owner string) {
+	now := r.nowStr()
+	if owner != "" {
+		_, _ = r.db.Exec(`UPDATE agent_tasks SET progress_at=?, updated_at=?
+			WHERE id=? AND lease_owner=? AND status='running'`, now, now, taskID, owner)
+		return
+	}
+	_, _ = r.db.Exec(`UPDATE agent_tasks SET progress_at=?, updated_at=? WHERE id=?
+		AND NOT (status='running' AND lease_owner<>'')`, now, now, taskID)
 }
 
 // GetStep loads one checkpoint.
@@ -680,7 +1025,12 @@ func (r *Registry) AddInbox(ev InboxEvent) (inserted bool, err error) {
 	if ev.Status == "" {
 		ev.Status = "pending"
 	}
-	ev.CreatedAt = Now()
+	// A bare "{}"/empty payload becomes a legal envelope (audit L7)
+	// so every stored row parses with ParseEnvelope.
+	if (ev.PayloadJSON == "" || ev.PayloadJSON == "{}") && ValidEventKind(ev.Kind) {
+		ev.PayloadJSON = mustEnvelope(ev.Kind, ev.TaskID, nil)
+	}
+	ev.CreatedAt = r.nowStr()
 	res, err := r.db.Exec(`INSERT INTO inbox(account_id,chat_id,task_id,kind,payload_json,dedupe_key,status,created_at)
 		VALUES(?,?,?,?,?,?,?,?)`,
 		ev.AccountID, ev.ChatID, ev.TaskID, string(ev.Kind), ev.PayloadJSON,
@@ -695,12 +1045,107 @@ func (r *Registry) AddInbox(ev InboxEvent) (inserted bool, err error) {
 	return n > 0, nil
 }
 
-// Emit records one protocol event for a task in the inbox.
+// Emit records one protocol event for a task in the inbox. Missing
+// §5.2 design fields are filled from the fresh task row (audit M9),
+// so partial producer maps still land complete v2 payloads: dispatch
+// gets brief summary/pack ref/allowlist/deadline, progress the
+// current token/iter counts (never a stale snapshot), question and
+// approval the waiting deadline, handoff structured proposal ids,
+// failure the completed-step list.
 func (r *Registry) Emit(t *Task, kind EventKind, dedupeKey string, data any) (bool, error) {
 	return r.AddInbox(InboxEvent{
 		AccountID: t.AccountID, ChatID: t.ChatID, TaskID: t.ID, Kind: kind,
-		DedupeKey: dedupeKey, PayloadJSON: mustEnvelope(kind, t.ID, data),
+		DedupeKey:   dedupeKey,
+		PayloadJSON: mustEnvelope(kind, t.ID, r.enrichEventData(t, kind, data)),
 	})
+}
+
+func (r *Registry) enrichEventData(t *Task, kind EventKind, data any) map[string]any {
+	out := map[string]any{}
+	if data != nil {
+		if raw, err := json.Marshal(data); err == nil {
+			_ = json.Unmarshal(raw, &out)
+		}
+	}
+	// Fresh row: token/iter/wake values must be current, not the
+	// caller's possibly stale snapshot.
+	cur := t
+	if fresh, err := r.GetTask(t.ID); err == nil {
+		cur = fresh
+	}
+	set := func(k string, v any) {
+		if _, ok := out[k]; !ok {
+			out[k] = v
+		}
+	}
+	switch kind {
+	case EventDispatch:
+		set("title", cur.Title)
+		set("kind", string(cur.Kind))
+		set("depth", cur.Depth)
+		set("brief_summary", TruncateRunes(cur.Brief.Goal, 300))
+		set("goal", cur.Brief.Goal)
+		set("done_criteria", cur.Brief.DoneCriteria)
+		set("output_format", cur.Brief.OutputFormat)
+		if cur.ContextPack != nil {
+			set("context_pack_ref", fmt.Sprintf("task:%s:pack:v%d:%dtok",
+				cur.ID, cur.ContextPack.Version, cur.ContextPack.EstTokens))
+		} else {
+			set("context_pack_ref", "task:"+cur.ID+":pack:pending")
+		}
+		allow := cur.ToolAllowlist
+		if len(allow) == 0 {
+			allow = cur.Brief.ToolAllowlist
+		}
+		set("tool_allowlist", allow)
+		deadline := cur.DeadlineAt
+		if deadline == "" {
+			deadline = cur.Brief.Deadline
+		}
+		set("deadline", deadline)
+		set("token_budget", cur.TokenBudget)
+		set("iter_budget", cur.IterBudget)
+		set("delivery_mode", cur.DeliveryMode)
+	case EventProgress:
+		out["token_used"] = cur.TokenUsed // always fresh (M9)
+		out["iter_used"] = cur.IterUsed
+		set("note", TruncateRunes(cur.ProgressNote, ProgressNoteMaxRunes))
+	case EventQuestion:
+		set("question", cur.ProgressNote)
+		set("deadline", cur.WakeAt)
+	case EventHandoff:
+		set("result_summary", cur.ResultSummary)
+		set("result_ref", cur.ResultRef)
+		if _, ok := out["memory_proposal_ids"]; !ok {
+			out["memory_proposal_ids"] = []string{}
+		}
+		out["token_used"] = cur.TokenUsed
+		out["iter_used"] = cur.IterUsed
+	case EventFailure:
+		set("error_class", cur.ErrorClass)
+		set("error", cur.ErrorText)
+		if _, ok := out["completed_steps"]; !ok {
+			steps, _ := r.ListSteps(cur.ID)
+			names := make([]string, 0, len(steps))
+			for _, s := range steps {
+				names = append(names, s.StepName)
+			}
+			out["completed_steps"] = names
+		}
+		out["token_used"] = cur.TokenUsed
+	case EventApprovalRequest:
+		set("question", cur.ProgressNote)
+		set("deadline", cur.WakeAt)
+		if _, ok := out["action"]; !ok {
+			action := ApprovalAction{Kind: "other", Summary: cur.ProgressNote}
+			if id, ok := out["approval_id"].(string); ok {
+				action.ApprovalID = id
+				action.Kind = "approval"
+			}
+			out["action"] = action
+		}
+	}
+	return out
 }
 
 // PendingInbox returns unprocessed events oldest first (recovery replay).
@@ -751,7 +1196,7 @@ func (r *Registry) queryInbox(where string, args ...any) ([]InboxEvent, error) {
 // MarkInboxProcessed stamps one event handled (idempotent).
 func (r *Registry) MarkInboxProcessed(id int64) {
 	_, _ = r.db.Exec(`UPDATE inbox SET status='processed', processed_at=?
-		WHERE id=? AND status='pending'`, Now(), id)
+		WHERE id=? AND status='pending'`, r.nowStr(), id)
 }
 
 // AddOutbox records a delivery intent before sending. Duplicate dedupe
@@ -760,7 +1205,14 @@ func (r *Registry) AddOutbox(ev OutboxEvent) (bool, error) {
 	if ev.Status == "" {
 		ev.Status = "pending"
 	}
-	ev.CreatedAt = Now()
+	if ev.PayloadJSON == "" || ev.PayloadJSON == "{}" {
+		kind := ev.Kind
+		if !ValidEventKind(kind) {
+			kind = EventHandoff
+		}
+		ev.PayloadJSON = mustEnvelope(kind, ev.TaskID, nil)
+	}
+	ev.CreatedAt = r.nowStr()
 	res, err := r.db.Exec(`INSERT INTO outbox(account_id,chat_id,task_id,payload_json,dedupe_key,status,created_at)
 		VALUES(?,?,?,?,?,?,?)`,
 		ev.AccountID, ev.ChatID, ev.TaskID, ev.PayloadJSON, ev.DedupeKey, ev.Status, ev.CreatedAt)
@@ -799,14 +1251,14 @@ func (r *Registry) PendingOutbox(limit int) ([]OutboxEvent, error) {
 
 // MarkOutboxSent stamps one delivery intent sent (idempotent).
 func (r *Registry) MarkOutboxSent(id int64) {
-	_, _ = r.db.Exec(`UPDATE outbox SET status='sent', sent_at=? WHERE id=? AND status='pending'`, Now(), id)
+	_, _ = r.db.Exec(`UPDATE outbox SET status='sent', sent_at=? WHERE id=? AND status='pending'`, r.nowStr(), id)
 }
 
 // MarkDelivered claims the single delivery slot for a task result:
 // exactly one caller ever sees true.
 func (r *Registry) MarkDelivered(taskID string) bool {
 	res, err := r.db.Exec(`UPDATE agent_tasks SET delivered_at=?, updated_at=?
-		WHERE id=? AND delivered_at=''`, Now(), Now(), taskID)
+		WHERE id=? AND delivered_at=''`, r.nowStr(), r.nowStr(), taskID)
 	if err != nil {
 		return false
 	}
@@ -844,7 +1296,7 @@ func (r *Registry) RequestCancel(taskID, reason string) (*Task, error) {
 	}
 	_, _ = r.Emit(t, EventCancel, "", map[string]any{"reason": reason})
 	if t.Status == StatusRunning {
-		_, err := r.db.Exec(`UPDATE agent_tasks SET cancel_requested=1, updated_at=? WHERE id=?`, Now(), taskID)
+		_, err := r.db.Exec(`UPDATE agent_tasks SET cancel_requested=1, updated_at=? WHERE id=?`, r.nowStr(), taskID)
 		if err != nil {
 			return nil, err
 		}
@@ -856,12 +1308,37 @@ func (r *Registry) RequestCancel(taskID, reason string) (*Task, error) {
 }
 
 // Resume requeues a paused/failed task (attempts reset is the caller's
-// choice via extraAttempts).
+// choice via extraAttempts). Already-queued is an idempotent no-op.
 func (r *Registry) Resume(taskID string, extraAttempts int) (*Task, error) {
 	if extraAttempts > 0 {
 		_, _ = r.db.Exec(`UPDATE agent_tasks SET max_attempts=max_attempts+? WHERE id=?`, extraAttempts, taskID)
 	}
+	cur, err := r.GetTask(taskID)
+	if err != nil {
+		return nil, err
+	}
+	if cur.Status == StatusQueued {
+		return cur, nil
+	}
 	return r.Transition(taskID, StatusQueued, TransitionOpts{Detail: "resume"})
+}
+
+// AddTokenBudget raises a task's token/iter budgets (operator resume
+// of a budget-paused task, audit M10/M13). Non-positive extras are
+// ignored; returns the updated task.
+func (r *Registry) AddTokenBudget(taskID string, extraTokens int64, extraIters int) (*Task, error) {
+	if extraTokens < 0 {
+		extraTokens = 0
+	}
+	if extraIters < 0 {
+		extraIters = 0
+	}
+	if _, err := r.db.Exec(`UPDATE agent_tasks SET token_budget=token_budget+?,
+		iter_budget=iter_budget+?, updated_at=? WHERE id=?`,
+		extraTokens, extraIters, r.nowStr(), taskID); err != nil {
+		return nil, err
+	}
+	return r.GetTask(taskID)
 }
 
 // Recovery is the startup scan result (§5.3 崩潰恢復).
@@ -879,12 +1356,17 @@ type Recovery struct {
 // waiting tasks park in paused, and unprocessed inbox/outbox rows are
 // returned for replay. It never deletes anything.
 func (r *Registry) Recover() (*Recovery, error) {
-	now := Now()
+	now := r.nowStr()
 	rec := &Recovery{}
 	// Poison / overdue parking first so the lists below are post-scan.
+	// Legacy waiting rows with no wake_at park after the default
+	// waiting deadline too (audit L2: never wait forever).
+	waitCutoff := r.now().UTC().Add(-DefaultWaitingDeadline).Format(time.RFC3339)
 	rows, err := r.db.Query(`SELECT `+taskCols+` FROM agent_tasks WHERE
 		(status='running' AND lease_until<>'' AND lease_until<=? AND attempts>=max_attempts)
-		OR (status IN ('waiting_input','waiting_approval') AND wake_at<>'' AND wake_at<=?)`, now, now)
+		OR (status IN ('waiting_input','waiting_approval') AND wake_at<>'' AND wake_at<=?)
+		OR (status IN ('waiting_input','waiting_approval') AND wake_at='' AND updated_at<=?)`,
+		now, now, waitCutoff)
 	if err != nil {
 		return nil, err
 	}

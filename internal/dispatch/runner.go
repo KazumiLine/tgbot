@@ -19,6 +19,11 @@ type Outcome struct {
 	Waiting         bool
 	WaitingApproval bool
 	Question        string
+	Options         []string        // question options (§5.2)
+	ApprovalAction  *ApprovalAction // structured approval action (§5.2)
+	// MemoryProposalIDs are the pending memory proposals this task
+	// created; they ride the handoff event structured (§5.2).
+	MemoryProposalIDs []string
 	// Paused parks the task for operator resume (budget/retry exhausted).
 	Paused bool
 }
@@ -89,9 +94,42 @@ func (e *ExecEnv) Progress(note string) {
 	if !emit {
 		return
 	}
+	// Emit fills token_used/iter_used from the fresh row (M9).
 	_, _ = e.Registry.Emit(e.Task, EventProgress, "", map[string]any{
-		"note": TruncateRunes(note, 200), "token_used": e.Task.TokenUsed,
+		"note": TruncateRunes(note, ProgressNoteMaxRunes),
 	})
+}
+
+// AddTokens records categorized token spend (main|cursor|utility)
+// through the single registry entry point and refreshes the local
+// snapshot so progress events carry current values.
+func (e *ExecEnv) AddTokens(category string, n int64) (int64, error) {
+	total, err := e.Registry.AddTokenUsedCategory(e.Task.ID, e.Owner, category, n)
+	if err == nil {
+		e.Task.TokenUsed = total
+	}
+	return total, err
+}
+
+// PreIterCheck is the pre-iteration budget gate pipeline calls
+// before each model iteration: it counts the iteration and checks
+// token/iter budgets BEFORE spending. ok=false means pause the
+// task (return a budget ExecError) instead of another model call.
+func (e *ExecEnv) PreIterCheck() (ok bool, reason string) {
+	cur, err := e.Registry.GetTask(e.Task.ID)
+	if err != nil {
+		return false, "fenced"
+	}
+	e.Task = cur
+	// Check BEFORE counting/spending: iter_used == iter_budget
+	// means the next iteration would exceed it.
+	if chk := e.Registry.CheckBudgetPreIter(cur, "", 0); !chk.OK {
+		return false, chk.Reason
+	}
+	if _, _, err := e.Registry.RecordIteration(e.Task.ID, e.Owner); err != nil {
+		return false, "fenced"
+	}
+	return true, ""
 }
 
 // progressStage extracts the stage prefix before ':'/'：' so a stage
@@ -188,6 +226,7 @@ type Manager struct {
 	wake       chan struct{}
 	stop       chan struct{}
 	stopped    bool
+	started    bool
 	wg         sync.WaitGroup // claim loop
 	execWg     sync.WaitGroup // executors
 	baseCtx    context.Context
@@ -195,17 +234,16 @@ type Manager struct {
 }
 
 func (m *Manager) capN() int {
-	if m.Cap > 0 {
-		return m.Cap
-	}
-	return GlobalConcurrency
+	// Hard-clamped: a configured override can never exceed
+	// MaxConcurrencyCap or disable the cap (audit M14/M17).
+	return ClampConcurrency(m.Cap)
 }
 
 func (m *Manager) leaseDur() time.Duration {
 	if m.LeaseDur > 0 {
 		return m.LeaseDur
 	}
-	return 90 * time.Second
+	return DefaultLeaseDuration
 }
 
 func (m *Manager) ensureInitLocked() {
@@ -234,10 +272,11 @@ func (m *Manager) Wake() {
 func (m *Manager) Start() {
 	m.mu.Lock()
 	m.ensureInitLocked()
-	if m.stopped {
+	if m.stopped || m.started {
 		m.mu.Unlock()
 		return
 	}
+	m.started = true
 	stop := m.stop
 	m.mu.Unlock()
 	m.wg.Add(1)
@@ -418,13 +457,13 @@ func (m *Manager) Recover() (*Recovery, error) {
 
 func (m *Manager) execute(base context.Context, task *Task) {
 	owner := task.LeaseOwner
-	timeout := 10 * time.Minute
+	timeout := DefaultTaskTimeout
 	if task.Brief.TimeoutMinutes > 0 {
 		timeout = time.Duration(task.Brief.TimeoutMinutes) * time.Minute
 	} else if task.Kind == KindCursor {
-		timeout = 35 * time.Minute
+		timeout = CursorTaskTimeout
 	} else if task.Kind == KindSubagent {
-		timeout = 5 * time.Minute
+		timeout = SubagentTaskTimeout
 	}
 	ctx, cancel := context.WithTimeout(base, timeout)
 	m.mu.Lock()
@@ -458,6 +497,23 @@ func (m *Manager) execute(base context.Context, task *Task) {
 	}()
 
 	env := &ExecEnv{Registry: m.Registry, Task: task, Owner: owner}
+	// Budget gate before spending (audit M13): a task already over
+	// its token/iter budget pauses instead of running another
+	// attempt. Per-iteration checks are env.PreIterCheck.
+	if chk := m.Registry.CheckBudgetPreIter(task, "", 0); !chk.OK {
+		if t, terr := m.Registry.Transition(task.ID, StatusPaused, TransitionOpts{
+			LeaseOwner: owner, ErrorClass: "budget",
+			ErrorText: "budget exceeded before execution: " + chk.Reason,
+			Detail:    "budget-paused-precheck",
+		}); terr == nil {
+			_, _ = m.Registry.Emit(t, EventFailure, "", map[string]any{
+				"error_class": "budget", "error": "budget exceeded: " + chk.Reason,
+				"suggestion": "resume",
+			})
+			m.deliver(t)
+		}
+		return
+	}
 	outcome, err := m.Executor(ctx, task, env)
 	renewCancel()
 
@@ -487,7 +543,7 @@ func (m *Manager) execute(base context.Context, task *Task) {
 		})
 		if t, terr := m.Registry.Transition(task.ID, StatusCancelled, TransitionOpts{
 			LeaseOwner: owner, ErrorClass: "permanent", ErrorText: "cancelled",
-			ResultSummary: TruncateRunes(outcome.Result, 2000), Detail: "cancel",
+			ResultSummary: TruncateRunes(outcome.Result, HandoffSummaryMaxRunes), Detail: "cancel",
 		}); terr == nil {
 			_, _ = m.Registry.Emit(t, EventFailure, "cancelled:"+task.ID, map[string]any{
 				"error_class": "permanent", "error": "cancelled", "suggestion": "abandon",
@@ -509,7 +565,7 @@ func (m *Manager) execute(base context.Context, task *Task) {
 		case class == "budget":
 			if t, terr := m.Registry.Transition(task.ID, StatusPaused, TransitionOpts{
 				LeaseOwner: owner, ErrorClass: class, ErrorText: err.Error(),
-				ResultSummary: TruncateRunes(outcome.Result, 2000), Detail: "budget-paused",
+				ResultSummary: TruncateRunes(outcome.Result, HandoffSummaryMaxRunes), Detail: "budget-paused",
 			}); terr == nil {
 				_, _ = m.Registry.Emit(t, EventFailure, "", map[string]any{
 					"error_class": class, "error": err.Error(), "suggestion": "resume",
@@ -519,7 +575,7 @@ func (m *Manager) execute(base context.Context, task *Task) {
 		case class == "transient" && cur.Attempts < cur.MaxAttempts && base.Err() == nil:
 			backoff := m.RetryBackoff
 			if backoff <= 0 {
-				backoff = 30 * time.Second
+				backoff = DefaultRetryBackoff
 			}
 			_, _ = m.Registry.Transition(task.ID, StatusQueued, TransitionOpts{
 				LeaseOwner: owner, ErrorClass: class, ErrorText: err.Error(),
@@ -530,7 +586,7 @@ func (m *Manager) execute(base context.Context, task *Task) {
 		default:
 			if t, terr := m.Registry.Transition(task.ID, StatusFailed, TransitionOpts{
 				LeaseOwner: owner, ErrorClass: class, ErrorText: err.Error(),
-				ResultSummary: TruncateRunes(outcome.Result, 2000), Detail: "failed",
+				ResultSummary: TruncateRunes(outcome.Result, HandoffSummaryMaxRunes), Detail: "failed",
 			}); terr == nil {
 				_, _ = m.Registry.Emit(t, EventFailure, "failure:"+task.ID, map[string]any{
 					"error_class": class, "error": err.Error(),
@@ -550,22 +606,28 @@ func (m *Manager) execute(base context.Context, task *Task) {
 			to = StatusWaitingApproval
 			kind = EventApprovalRequest
 		}
-		wakeAt := ""
-		if task.Brief.Deadline != "" {
-			wakeAt = task.Brief.Deadline
-		}
+		// Free-text/missing deadline -> default 24h wake (L2);
+		// Transition enforces the same rule for other callers.
+		wakeAt := WaitingWakeAt(task.Brief.Deadline, time.Now())
 		if t, terr := m.Registry.Transition(task.ID, to, TransitionOpts{
-			LeaseOwner: owner, ProgressNote: TruncateRunes(outcome.Question, 200),
+			LeaseOwner: owner, ProgressNote: TruncateRunes(outcome.Question, ProgressNoteMaxRunes),
 			WakeAt: wakeAt, Detail: "waiting",
 		}); terr == nil {
-			_, _ = m.Registry.Emit(t, kind, "", map[string]any{"question": outcome.Question})
+			data := map[string]any{"question": outcome.Question, "deadline": wakeAt}
+			if len(outcome.Options) > 0 {
+				data["options"] = outcome.Options
+			}
+			if outcome.ApprovalAction != nil {
+				data["action"] = *outcome.ApprovalAction
+			}
+			_, _ = m.Registry.Emit(t, kind, "", data)
 			m.deliver(t)
 		}
 		return
 	}
 	if outcome.Paused {
 		if t, terr := m.Registry.Transition(task.ID, StatusPaused, TransitionOpts{
-			LeaseOwner: owner, ResultSummary: TruncateRunes(outcome.Result, 2000),
+			LeaseOwner: owner, ResultSummary: TruncateRunes(outcome.Result, HandoffSummaryMaxRunes),
 			Detail: "paused",
 		}); terr == nil {
 			m.deliver(t)
@@ -573,7 +635,7 @@ func (m *Manager) execute(base context.Context, task *Task) {
 		return
 	}
 
-	summary := TruncateRunes(outcome.Result, 2000)
+	summary := TruncateRunes(outcome.Result, HandoffSummaryMaxRunes)
 	if summary == "" {
 		summary = "(empty result)"
 	}
@@ -584,9 +646,13 @@ func (m *Manager) execute(base context.Context, task *Task) {
 	if terr != nil {
 		return
 	}
+	proposalIDs := outcome.MemoryProposalIDs
+	if proposalIDs == nil {
+		proposalIDs = []string{}
+	}
 	_, _ = m.Registry.Emit(t, EventHandoff, "handoff:"+task.ID, map[string]any{
 		"result_summary": summary, "result_ref": outcome.ResultRef,
-		"token_used": t.TokenUsed,
+		"memory_proposal_ids": proposalIDs,
 	})
 	m.enqueueDelivery(t, EventHandoff)
 	m.deliver(t)
@@ -609,6 +675,7 @@ func (m *Manager) enqueueDelivery(t *Task, kind EventKind) {
 	_, _ = m.Registry.AddOutbox(OutboxEvent{
 		AccountID: t.AccountID, ChatID: t.ChatID, TaskID: t.ID,
 		DedupeKey: "deliver:" + t.ID,
+		Kind:      kind,
 		PayloadJSON: mustEnvelope(kind, t.ID, map[string]any{
 			"status": string(t.Status), "result_summary": t.ResultSummary,
 			"error": t.ErrorText,

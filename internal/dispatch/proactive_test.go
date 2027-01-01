@@ -100,11 +100,14 @@ func TestHeartbeatStaleSteerFirst(t *testing.T) {
 		t.Fatal("claim")
 	}
 	_ = claimed
-	// Backdate updated_at so the task is stale, lease stays valid.
+	// No progress since 30m ago (progress_at basis), lease valid.
+	// The real claim->renew->stale sequence is covered by
+	// TestStaleRealRenewalSequence; this fixture sets the progress
+	// basis directly to exercise steer-first policy.
 	now := time.Now()
 	staleAt := now.Add(-30 * time.Minute).UTC().Format(time.RFC3339)
-	if _, err := reg.db.Exec(`UPDATE agent_tasks SET updated_at=? WHERE id=?`,
-		staleAt, task.ID); err != nil {
+	if _, err := reg.db.Exec(`UPDATE agent_tasks SET progress_at=?, started_at=? WHERE id=?`,
+		staleAt, staleAt, task.ID); err != nil {
 		t.Fatal(err)
 	}
 	var steered, notified int

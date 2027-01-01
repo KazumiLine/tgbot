@@ -23,8 +23,9 @@ type HeartbeatConfig struct {
 	// delivered anyway (batcher lost it / digest overdue). Default
 	// MergeWindow+2m.
 	UndeliveredGrace time.Duration
-	// ProactiveDailyCap caps non-must-report heartbeat notices per
-	// account per day. Default 3 (§8); negative disables the cap.
+	// ProactiveDailyCap caps ALL non-must-report proactive actions
+	// per account per Asia/Taipei day (unified bucket, audit M6).
+	// Default 3 (§8); negative clamps to 0, never unlimited.
 	ProactiveDailyCap int
 	// StaleSteerFirst (Phase 3): steer the stale subagent to report
 	// progress before notifying the operator; the notice fires
@@ -44,21 +45,21 @@ func (c HeartbeatConfig) queuedStuckAfter() time.Duration {
 	if c.QueuedStuckAfter != 0 {
 		return c.QueuedStuckAfter
 	}
-	return 30 * time.Minute
+	return DefaultQueuedStuckAfter
 }
 
 func (c HeartbeatConfig) deadlineWarnBefore() time.Duration {
 	if c.DeadlineWarnBefore != 0 {
 		return c.DeadlineWarnBefore
 	}
-	return 30 * time.Minute
+	return DefaultDeadlineWarn
 }
 
 func (c HeartbeatConfig) staleAfter() time.Duration {
 	if c.StaleAfter > 0 {
 		return c.StaleAfter
 	}
-	return 15 * time.Minute
+	return DefaultStaleAfter
 }
 
 func (c HeartbeatConfig) undeliveredGrace() time.Duration {
@@ -70,9 +71,11 @@ func (c HeartbeatConfig) undeliveredGrace() time.Duration {
 
 func (c HeartbeatConfig) proactiveCap() int {
 	if c.ProactiveDailyCap == 0 {
-		return 3
+		return DefaultProactiveCap
 	}
-	return c.ProactiveDailyCap
+	// Negative clamps to 0 (no proactive notices), never unlimited
+	// (audit M17).
+	return ClampProactiveCap(c.ProactiveDailyCap)
 }
 
 // HeartbeatScan is the raw candidate set from one DB scan.
@@ -126,12 +129,22 @@ func (r *Registry) HeartbeatScanAt(now time.Time, cfg HeartbeatConfig) (*Heartbe
 		`status='running' AND lease_until<>'' AND lease_until<=?`, nowS); err != nil {
 		return nil, err
 	}
+	// Waiting past deadline, including legacy rows with no wake_at
+	// (park after the default waiting deadline; audit L2).
+	waitCutoff := now.Add(-DefaultWaitingDeadline).UTC().Format(time.RFC3339)
 	if scan.WaitingOverdue, err = r.scanTasks(
-		`status IN ('waiting_input','waiting_approval') AND wake_at<>'' AND wake_at<=?`, nowS); err != nil {
+		`status IN ('waiting_input','waiting_approval')
+		 AND ((wake_at<>'' AND wake_at<=?) OR (wake_at='' AND updated_at<=?))`,
+		nowS, waitCutoff); err != nil {
 		return nil, err
 	}
+	// Stale = valid lease but no real progress: basis is
+	// progress_at, falling back to started_at/created_at for rows
+	// predating progress_at. Lease renewals never move progress_at,
+	// so a wedged-but-renewing executor still goes stale (M1).
 	if scan.Stale, err = r.scanTasks(
-		`status='running' AND lease_until>? AND updated_at<>'' AND updated_at<=?`,
+		`status='running' AND lease_until>?
+		 AND COALESCE(NULLIF(progress_at,''), NULLIF(started_at,''), created_at)<=?`,
 		nowS, staleS); err != nil {
 		return nil, err
 	}
@@ -258,11 +271,18 @@ func (m *Manager) HeartbeatOnce(now time.Time, cfg HeartbeatConfig,
 	// Stale running: one proactive notice per task per day, capped.
 	// Phase 3 steer-first: ask the subagent before bothering the
 	// operator; notify only if still stale another window later.
-	date := now.Format("2006-01-02")
+	// Unified proactive bucket, Asia/Taipei date (audit M6): stale,
+	// queued, deadline, patrol and digest share one daily cap.
+	date := ProactiveDate(now)
+	capN := cfg.proactiveCap()
 	for _, t := range scan.Stale {
 		if cfg.StaleSteerFirst {
+			progressBasis := t.ProgressAt
+			if progressBasis == "" {
+				progressBasis = t.StartedAt
+			}
 			steerKey := fmt.Sprintf("heartbeat-steer:%s:%s:%s:%s",
-				t.AccountID, date, t.ID, t.UpdatedAt)
+				t.AccountID, date, t.ID, progressBasis)
 			lastSteer := m.Registry.LastProactiveActionAt(steerKey)
 			switch DecideStaleAction(now, lastSteer, cfg.staleAfter()) {
 			case StaleSteer:
@@ -282,12 +302,9 @@ func (m *Manager) HeartbeatOnce(now time.Time, cfg HeartbeatConfig,
 				// fall through to the capped operator notice
 			}
 		}
-		if cap := cfg.proactiveCap(); cap >= 0 &&
-			m.Registry.ProactiveNoticesToday(t.AccountID, date) >= cap {
-			res.StaleSuppressed++
-			continue
-		}
-		if !m.Registry.RecordProactiveNotice(t, date, "stale") {
+		if recorded, _ := m.Registry.TryRecordProactive(t.AccountID, t.ChatID, t.ID,
+			fmt.Sprintf("heartbeat-notice:%s:%s:%s:stale", t.AccountID, date, t.ID),
+			"stale", capN, date); !recorded {
 			res.StaleSuppressed++
 			continue
 		}
@@ -303,11 +320,9 @@ func (m *Manager) HeartbeatOnce(now time.Time, cfg HeartbeatConfig,
 		m.Wake()
 	}
 	for _, t := range scan.QueuedStuck {
-		if cap := cfg.proactiveCap(); cap >= 0 &&
-			m.Registry.ProactiveNoticesToday(t.AccountID, date) >= cap {
-			continue
-		}
-		if !m.Registry.RecordProactiveNotice(t, date, "queued-stuck") {
+		if recorded, _ := m.Registry.TryRecordProactive(t.AccountID, t.ChatID, t.ID,
+			fmt.Sprintf("heartbeat-notice:%s:%s:%s:queued-stuck", t.AccountID, date, t.ID),
+			"queued-stuck", capN, date); !recorded {
 			continue
 		}
 		if m.OnQueuedStuck != nil {
@@ -320,7 +335,10 @@ func (m *Manager) HeartbeatOnce(now time.Time, cfg HeartbeatConfig,
 	for _, t := range scan.DeadlineSoon {
 		key := fmt.Sprintf("heartbeat-deadline:%s:%s:%s:%s",
 			t.AccountID, date, t.ID, t.DeadlineAt)
-		if !m.Registry.RecordProactiveAction(t.AccountID, t.ChatID, t.ID, key, "deadline") {
+		// Deadline actions draw from the same unified cap (M6:
+		// previously unlimited).
+		if recorded, _ := m.Registry.TryRecordProactive(t.AccountID, t.ChatID, t.ID,
+			key, "deadline", capN, date); !recorded {
 			continue
 		}
 		overdue := false

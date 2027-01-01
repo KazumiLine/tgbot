@@ -41,12 +41,62 @@ type ReportContext struct {
 	// (quiet-hours rule disabled).
 	LocalHour int
 	// QuietStart/QuietEnd bound quiet hours [start,end) local.
-	// Defaults 0..7 when both zero.
-	QuietStart int
-	QuietEnd   int
+	// Defaults 0..7 when both zero (zero-value context). To disable
+	// quiet hours entirely set QuietDisabled (audit M17: the old
+	// 0,0 setting could not turn quiet hours off); pipeline should
+	// build these via ParseQuietWindow from raw settings.
+	QuietStart    int
+	QuietEnd      int
+	QuietDisabled bool
 	// InactiveAfter: a done report defers when the user has been
-	// inactive this long AND it is quiet hours. Default 6h.
+	// inactive this long OR it is quiet hours (§7, audit M21).
+	// Default 6h.
 	InactiveAfter time.Duration
+	// ActiveChatID is the chat the user is currently active in
+	// (0 = unknown). A group result for a different chat defers to
+	// that chat's next interaction (§7 相關性）.
+	ActiveChatID int64
+}
+
+// Report timing constants (§7).
+const (
+	// FreshReportWindow: finished within this long while the user
+	// is recently active reports immediately.
+	FreshReportWindow = 10 * time.Minute
+	// DefaultInactiveAfter is the long-inactivity defer threshold.
+	DefaultInactiveAfter = 6 * time.Hour
+	DefaultQuietStart    = 0
+	DefaultQuietEnd      = 7
+)
+
+// ParseQuietWindow converts raw dispatch_quiet_start/_end settings
+// into (start, end, disabled). Empty = defaults 0..7; an explicit
+// "0","0" (or any start==end) disables quiet hours; values clamp
+// to 0..23. This is how an operator turns quiet hours off.
+func ParseQuietWindow(startRaw, endRaw string) (int, int, bool) {
+	parse := func(s string, def int) int {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return def
+		}
+		n := 0
+		for _, c := range s {
+			if c < '0' || c > '9' {
+				return def
+			}
+			n = n*10 + int(c-'0')
+		}
+		if n > 23 {
+			n = 23
+		}
+		return n
+	}
+	start := parse(startRaw, DefaultQuietStart)
+	end := parse(endRaw, DefaultQuietEnd)
+	if strings.TrimSpace(startRaw) != "" && strings.TrimSpace(endRaw) != "" && start == end {
+		return start, end, true
+	}
+	return start, end, false
 }
 
 // ReportDecision is one policy verdict.
@@ -95,14 +145,17 @@ func IsPatrol(t *Task) bool {
 }
 
 func (c ReportContext) quiet() bool {
-	if c.LocalHour < 0 {
+	if c.QuietDisabled || c.LocalHour < 0 {
 		return false
 	}
 	start, end := c.QuietStart, c.QuietEnd
 	if start == 0 && end == 0 {
-		end = 7
+		end = DefaultQuietEnd // zero-value context default window
 	}
-	if start <= end {
+	if start == end {
+		return false // empty window = disabled
+	}
+	if start < end {
 		return c.LocalHour >= start && c.LocalHour < end
 	}
 	return c.LocalHour >= start || c.LocalHour < end
@@ -110,13 +163,26 @@ func (c ReportContext) quiet() bool {
 
 func (c ReportContext) inactiveLong() bool {
 	if c.LastUserAt.IsZero() {
-		return true
+		return false // unknown activity is not proof of inactivity
 	}
 	after := c.InactiveAfter
 	if after <= 0 {
-		after = 6 * time.Hour
+		after = DefaultInactiveAfter
 	}
 	return c.Now.Sub(c.LastUserAt) > after
+}
+
+// freshAndActive: finished within FreshReportWindow and the user
+// messaged within the same window (§7 時效：即時）.
+func (c ReportContext) freshAndActive(t *Task) bool {
+	if c.LastUserAt.IsZero() || c.Now.Sub(c.LastUserAt) > FreshReportWindow {
+		return false
+	}
+	finished, err := time.Parse(time.RFC3339, t.FinishedAt)
+	if err != nil {
+		return false
+	}
+	return c.Now.Sub(finished) <= FreshReportWindow
 }
 
 // DecideReport applies the §7 table to one task in its current state.
@@ -160,8 +226,27 @@ func DecideReport(t *Task, ctx ReportContext) ReportDecision {
 		}
 		return ReportDecision{Action: ReportSilent, Reason: "patrol-ok"}
 	}
-	if ctx.quiet() && ctx.inactiveLong() {
-		return ReportDecision{Action: ReportDefer, Reason: "quiet-hours-inactive"}
+	// Relevance (§7): a group result surfaces in its own chat; when
+	// the user is active in a different chat it defers to that
+	// chat's next interaction / digest. Private (operator) tasks
+	// always surface.
+	if ctx.ActiveChatID != 0 && t.ChatID != ctx.ActiveChatID && t.ChatType != "private" {
+		return ReportDecision{Action: ReportDefer, Reason: "other-chat-inactive"}
+	}
+	// Timeliness (§7): fresh completion + recently active user
+	// reports immediately, even inside quiet hours.
+	if ctx.freshAndActive(t) {
+		return ReportDecision{Action: ReportNow, Reason: "fresh-active"}
+	}
+	// Defer is OR (§7, audit M21): quiet hours OR long inactivity
+	// holds the report for the digest / next interaction. (Phase 2
+	// shipped AND; that narrowed the design and is reverted here.)
+	if ctx.quiet() || ctx.inactiveLong() {
+		reason := "inactive-long"
+		if ctx.quiet() {
+			reason = "quiet-hours"
+		}
+		return ReportDecision{Action: ReportDefer, Reason: reason}
 	}
 	return ReportDecision{Action: ReportMerge, Reason: "done-merge-window"}
 }
