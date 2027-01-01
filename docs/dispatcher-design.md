@@ -1,6 +1,6 @@
 # Dispatcher 設計：前台調度 agent ＋ 背景 subagent
 
-> 狀態：Phase 1 MVP 已實作並驗證（2027-01-01，main 988994e；CTRB formal-dispatch1 96/100、override 0/13，§11 調度題型整合測試在 `internal/pipeline/dispatch_tasktypes_test.go`）。Phase 2（選擇性回報＋heartbeat＋審批 awakeable）已實作（2027-01-01，見下）。Phase 3（heartbeat 主動推進清單、taint 完整化、多節點）未做。
+> 狀態：Phase 1 MVP 已實作並驗證（2027-01-01，main 988994e；CTRB formal-dispatch1 96/100、override 0/13，§11 調度題型整合測試在 `internal/pipeline/dispatch_tasktypes_test.go`）。Phase 2（選擇性回報＋heartbeat＋審批 awakeable）已實作（2027-01-01，見下）。Phase 3（主動推進＋taint-lite）已實作（2027-01-01，見下）；裝置節點 delegate 未做（有需求再做）、統計版 CTRB 未跑。
 >
 > Phase 2 實作落點：`internal/dispatch/report.go`（§7 判準純函數：必報/合併/沉默/延後＋巡檢異常模糊類 NeedsJudgment）、`internal/dispatch/heartbeat.go`（§8 純 DB 掃描：wake_at 到期、waiting 逾時 park、stale、未投遞回報、主動通知每日上限 3；無事零模型呼叫零發送）、`internal/pipeline/dispatch_report.go`（60 秒合併窗 batcher＋確定性彙報泡泡、深夜延後晨間/下次互動彙報、heartbeat loop 30s、審批 awakeable：waiting 任務問題直送 operator 私訊含按鈕、自然回覆/按鈕/answer/approve <task_id> signal 續跑、付款 intent 核准/拒絕 signal 停等任務、記憶提案鞏固佇列）。合併判斷呼叫：context-select 同一次呼叫新增 `dispatch_mode`＋`tool_categories`，tool selector 有類別提示時確定性窄化不再疊模型呼叫。progress 事件節流 ≥60s 或階段變化、預設沉默只寫 registry。回報引用原訊息（brief origin_msg_id）。設定：`dispatch_merge_window_seconds`(60)、`dispatch_heartbeat_seconds`(30)、`dispatch_quiet_start/_end`(0..7，Asia/Taipei)、`dispatch_report_judge=1`（模糊類合併一次 utility 判斷，預設關）、`dispatch_proposal_autoapprove=1`（無衝突提案 sleep-time 自動核准，預設關）。
 >
@@ -10,6 +10,13 @@
 > - 記憶提案鞏固是確定性 pass（去重、與 approved 相似≥0.6 bigram 判衝突留 operator、replaces_id 強制剝除）；`ApproveMemory` 加護欄：subagent 來源提案核准永不 supersede approved 值。衝突提案不自動核准、不進晨間彙報噪音，只在 heartbeat log 計數。
 > - DBOS Go＋SQLite 評估結論：不引入。手刻版已通過 kill-9 恢復/lease fencing/冪等投遞實測；DBOS 的 deterministic replay 紀律與 LLM 非確定 loop 不合、schema 耦合進既有 DB、SQLite 恢復實證薄，收益不抵遷移成本。Phase 3 若多節點再評估。
 > - retention：formal-dispatch1 retention 探測 1/6 失敗（f4-data-4）。本設計對策只有 §4.4 registry 真相＋進行中任務清單（Phase 1 已做），無 retention 專門機制；Phase 2 不硬修，待 CTRB 統計版（Phase 3）分辨噪音或機制退化再議。
+>
+> Phase 3 實作落點：`internal/dispatch/proactive.go`（關注清單 watchlist 表＋due/槽位冪等、主動動作會計、stale steer-first 判準、Feed digest due/渲染，純函數＋registry 查詢、零模型呼叫）、heartbeat 擴充（stale 先 steer subagent、再一窗未進度才通知 operator；queued 卡住 >30m 通知；deadline 30m 內/逾期 steer＋通知；全部 dedupe＋每日上限）、`internal/pipeline/dispatch_proactive.go`（watch_manage 工具 operator-only、巡檢派工 read-only＋initiator=heartbeat 走 §7 巡檢沉默判準＋每日上限預設 3＋per-patrol 預算 20k＋前台保留額 guard、晨間 digest 每日一次空內容沉默、taint park hook）、`internal/tools/taint.go`（taint-lite：people private_notes/vault/wallet 讀取標記 taint——per-run＋per-(account,chat) 2 小時滑動窗落 settings；對外傳送 sink＝tg_send_*/send_buttons 到其他 chat、message_bot 到其他帳號、cursor_task/followup 到外部 Cursor；scoped grant 沿用 approval_grants kind='taint' pattern 帶收件人、後台可查可撤、approve chat/always 建立、approve once 發 30 分鐘 once-token、背景任務 park waiting_approval 等 approve/deny signal、audit 全程留痕）。
+>
+> Phase 3 取捨/差異：
+> - 主動巡檢＋digest 預設關（`dispatch_proactive_enabled=1` 才開，與 judge/autoapprove 同紀律）；stale steer-first 預設開（只 steer subagent 不吵 operator，`dispatch_stale_steer_first=0` 回 Phase 2 立即通知）。taint-lite 預設開（安全機制，`taint_lite_enabled=0` 關）。
+> - Taint 不是完整追蹤引擎：browser 表單送出、bash 網路呼叫不在 sink 範圍（bash 沿用毀滅性/sudo 閘門）；記憶搜尋不算 source（核心功能，標了會癱瘓正常外送）；同 chat 傳送不攔（私人資料本就在該 chat 歷史）。
+> - 裝置節點 delegate 未做（§10 原定有需求再做）；統計版 CTRB（3 runs＋第二模型）未跑，retention 1/6 仍待分辨。
 >
 > Phase 1 實作落點：`internal/dispatch`（registry/狀態機/lease-fencing/守門/預路由/上下文包/runner）、`internal/pipeline/dispatch.go`（派工/執行器/handoff 投遞/前台路由）、`internal/tools/dispatch.go`（dispatch_task/task_status/task_cancel/task_steer/task_question/task_approval_request/history_search）。feature flag：setting `dispatcher_enabled=0` 切回同步路徑（in-memory subagent＋阻塞 cursor_task）。
 >
