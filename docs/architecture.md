@@ -88,3 +88,7 @@ web/                  React+Vite+TS 後台，build 產物 go:embed
 - v2：TG 長尾工具逐項對照 Teleton 清單勾銷（stories/folders/stickers/poll/quiz 等）、
   多帳號同時運行、OpenBot 長尾行為（handoff 等）。
 - 排除：TON 整合、Bot API、多租戶。（原排除的 RAG 向量庫：已加入可選的長期記憶向量檢索，預設關閉。）
+
+## Dispatcher（Phase 1）
+
+背景任務調度層在 `internal/dispatch`：`agent_tasks`/`task_steps`/`inbox`/`outbox`/`task_events` 落盤、lease/fencing、冪等鍵、狀態機（queued/running/waiting_input/waiting_approval/paused/done/failed/cancelled）。前台確定性預路由處理明確 status/cancel/steer，明確背景請求走受限工具集（無 bash/browser/wallet）派工；subagent 只吃 ≤6k token 上下文包、只回 handoff 摘要（initiator=subagent，不升格 operator）、記憶回寫提案制。`cursor_task` 改背景派工，完成以 handoff 回前台。啟動恢復掃描續跑過期 lease、重放 inbox/outbox、已 checkpoint step 不重打。setting `dispatcher_enabled=0` 切回同步路徑。設計與取捨見 `docs/dispatcher-design.md`。
