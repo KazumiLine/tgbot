@@ -205,7 +205,7 @@ func (s *Service) learnFromRun(ctx context.Context, acct *Account, msg core.Inco
 				continue
 			}
 			s.Memory.EmbedMemoryAsync(lt.ID)
-			s.GrantHitAudit(acct.ID, "learning", "memory", MemoryPattern(scope), "memory "+lt.ID)
+			s.GrantHitAudit(acct.ID, "learning", "memory", MemoryPattern(scope), "memory "+lt.ID, "")
 			s.Store.LogChat("info", acct.ID, msg.ChatID,
 				fmt.Sprintf("auto-learn: memory approved by grant id=%s scope=%s: %s", lt.ID, scope, content))
 			continue

@@ -830,7 +830,7 @@ func (s *Service) handleOperatorCommand(msg core.IncomingMessage) bool {
 			// One-time token for the immediate retry (any scope),
 			// and wake a task parked on this approval.
 			if approve {
-				s.MintTaintOnce(accountID, PatternFor(kind, payload))
+				s.MintTaintOnce(accountID, originChat, meta.TaskID, PatternFor(kind, payload))
 			}
 			s.signalTaskAnswer(id, reply, !approve)
 		}

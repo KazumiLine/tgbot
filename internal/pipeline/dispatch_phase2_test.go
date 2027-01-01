@@ -242,7 +242,7 @@ func TestPhase2ApprovalAwakeableE2E(t *testing.T) {
 	svc, bridge = phase2Svc(t, fr)
 	_ = svc.Store.SetSetting("dispatch_merge_window_seconds", "0")
 	out, err := svc.dispatchTaskTool(context.Background(), verifyTC(), dispatch.Brief{
-		Goal: "需要決策的任務", DoneCriteria: "依回答完成",
+		Goal: "需要決策的任務", DoneCriteria: "依回答完成", OutputFormat: "結論一句",
 	}, "subagent", 0)
 	if err != nil {
 		t.Fatal(err)

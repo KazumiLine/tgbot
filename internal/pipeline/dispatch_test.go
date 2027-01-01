@@ -90,7 +90,7 @@ func TestDispatchContextPackIsolationAndHandoff(t *testing.T) {
 	tc := core.ToolContext{AccountID: "a1", ChatID: 100, ChatType: "private",
 		SenderID: 100, SenderName: "Boss", Initiator: "operator", FullAccess: true}
 	out, err := svc.dispatchTaskTool(context.Background(), tc, dispatch.Brief{
-		Goal: "研究 X", DoneCriteria: "給結論", SelectedMessageIDs: []int64{selectedID},
+		Goal: "研究 X", DoneCriteria: "給結論", OutputFormat: "研究摘要", SelectedMessageIDs: []int64{selectedID},
 	}, "subagent", 0)
 	if err != nil {
 		t.Fatal(err)
@@ -231,7 +231,7 @@ func TestDispatchGuardsAndFeatureFlag(t *testing.T) {
 	svc, st := setupDispatchSvc(t, fr)
 	tc := core.ToolContext{AccountID: "a1", ChatID: 100, ChatType: "private",
 		SenderID: 100, Initiator: "operator", FullAccess: true}
-	if _, err := svc.spawnSubagent(context.Background(), tc, "too deep", "x", true, 2); err == nil {
+	if _, err := svc.spawnSubagent(context.Background(), tc, "too deep", "x", true, nil, 2); err == nil {
 		t.Fatal("depth 2 parent must not spawn (max depth 2)")
 	}
 	if _, err := svc.dispatchTaskTool(context.Background(), tc,
@@ -249,7 +249,7 @@ func TestDispatchGuardsAndFeatureFlag(t *testing.T) {
 		dispatch.Brief{Goal: "g", DoneCriteria: "d"}, "subagent", 0); err == nil {
 		t.Fatal("dispatch must refuse while flag off")
 	}
-	out, err := svc.spawnSubagent(context.Background(), tc, "legacy work", "summary", true, 0)
+	out, err := svc.spawnSubagent(context.Background(), tc, "legacy work", "summary", true, nil, 0)
 	if err != nil || !strings.Contains(out, "sub_") {
 		t.Fatalf("legacy spawn fallback: %q err=%v", out, err)
 	}

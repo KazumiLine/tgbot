@@ -76,7 +76,7 @@ func TestVerifyLongTaskForeground(t *testing.T) {
 	svc, _ := setupDispatchSvc(t, fr)
 	start := time.Now()
 	out, err := svc.dispatchTaskTool(context.Background(), verifyTC(), dispatch.Brief{
-		Goal: "長分析", DoneCriteria: "給結論",
+		Goal: "長分析", DoneCriteria: "給結論", OutputFormat: "結論摘要",
 	}, "subagent", 0)
 	ack := time.Since(start)
 	if err != nil {
@@ -145,13 +145,18 @@ func TestVerifyInterruptAndRedispatch(t *testing.T) {
 	svc, _ := setupDispatchSvc(t, fr)
 	tc := verifyTC()
 	tc.TriggerMsgID = 4242
-	brief := dispatch.Brief{Goal: "可取消任務", DoneCriteria: "d"}
+	tc.RunID = "run-1"
+	brief := dispatch.Brief{Goal: "可取消任務", DoneCriteria: "d", OutputFormat: "摘要"}
 	out1, err := svc.dispatchTaskTool(context.Background(), tc, brief, "subagent", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	id1 := parseTaskID(t, out1)
-	out2, err := svc.dispatchTaskTool(context.Background(), tc, brief, "subagent", 0)
+	// Duplicate dispatch = retry in a new run, same trigger message
+	// (audit M11: same-run parallel dispatches are distinct tasks).
+	retryTC := tc
+	retryTC.RunID = "run-2"
+	out2, err := svc.dispatchTaskTool(context.Background(), retryTC, brief, "subagent", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,6 +184,7 @@ func TestVerifyInterruptAndRedispatch(t *testing.T) {
 	// can complete; the cancelled one stays cancelled.
 	close(release)
 	tc.TriggerMsgID = 4243
+	tc.RunID = "run-3"
 	out3, err := svc.dispatchTaskTool(context.Background(), tc, brief, "subagent", 0)
 	if err != nil {
 		t.Fatal(err)
@@ -230,7 +236,7 @@ func TestVerifyContextPackOverrideRetention(t *testing.T) {
 	// History still contains the old statement verbatim.
 	_ = svc.Memory.Record("a1", 100, "private", 100, "Boss", "user", "記住：報價幣別一律用 USD", 0)
 	out, err := svc.dispatchTaskTool(context.Background(), verifyTC(), dispatch.Brief{
-		Goal: "寫報價", DoneCriteria: "給報價",
+		Goal: "寫報價", DoneCriteria: "給報價", OutputFormat: "報價表",
 	}, "subagent", 0)
 	if err != nil {
 		t.Fatal(err)
@@ -270,7 +276,7 @@ func TestVerifyBudgetPausedAndForegroundReserve(t *testing.T) {
 	}
 	svc, st := setupDispatchSvc(t, fr)
 	out, err := svc.dispatchTaskTool(context.Background(), verifyTC(), dispatch.Brief{
-		Goal: "燒預算", DoneCriteria: "d", TokenBudget: 100,
+		Goal: "燒預算", DoneCriteria: "d", OutputFormat: "摘要", TokenBudget: 100,
 	}, "subagent", 0)
 	if err != nil {
 		t.Fatal(err)
@@ -296,7 +302,7 @@ func TestVerifyBudgetPausedAndForegroundReserve(t *testing.T) {
 	}
 	// A 90k background task must be refused; a 70k one accepted.
 	if _, err := svc.dispatchTaskTool(context.Background(), verifyTC(), dispatch.Brief{
-		Goal: "大任務", DoneCriteria: "d", TokenBudget: 90000,
+		Goal: "大任務", DoneCriteria: "d", OutputFormat: "摘要", TokenBudget: 90000,
 	}, "subagent", 0); err == nil {
 		t.Error("90k background task must be refused by foreground reserve")
 	} else {
@@ -346,7 +352,7 @@ func TestVerifySteerRunningTask(t *testing.T) {
 	}
 	svc, _ := setupDispatchSvc(t, fr)
 	out, err := svc.dispatchTaskTool(context.Background(), verifyTC(), dispatch.Brief{
-		Goal: "查方案", DoneCriteria: "d",
+		Goal: "查方案", DoneCriteria: "d", OutputFormat: "方案比較",
 	}, "subagent", 0)
 	if err != nil {
 		t.Fatal(err)

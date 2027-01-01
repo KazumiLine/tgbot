@@ -384,10 +384,11 @@ func TestApproveSudoChatGrantThenAutoExec(t *testing.T) {
 	if n != 1 {
 		t.Fatalf("sudo audit rows=%d", n)
 	}
-	// Next same-pattern request in that chat auto-executes via grant.
-	env.svc.setActive("a1", activeRun{ChatID: 555, Initiator: "member", RunID: "r1"})
-	defer env.svc.clearActive("a1", "r1")
-	_, err := env.svc.RequestApproval(context.Background(), "a1", "sudo", "echo second-run")
+	// Next same-pattern request from that chat (bound via the
+	// calling run's ToolContext) auto-executes via grant.
+	sudoTC := core.ToolContext{AccountID: "a1", ChatID: 555, ChatType: "group",
+		SenderID: 42, Initiator: "member"}
+	_, err := env.svc.RequestApproval(context.Background(), sudoTC, "sudo", "echo second-run")
 	if err == nil || !strings.Contains(err.Error(), "second-run") ||
 		!strings.Contains(err.Error(), "勿重跑") {
 		t.Fatalf("grant auto-exec err=%v", err)
@@ -397,7 +398,7 @@ func TestApproveSudoChatGrantThenAutoExec(t *testing.T) {
 		t.Fatalf("grant hit audit rows=%d", n)
 	}
 	// Identical re-run is deduped (no second execution/audit intent).
-	_, err = env.svc.RequestApproval(context.Background(), "a1", "sudo", "echo second-run")
+	_, err = env.svc.RequestApproval(context.Background(), sudoTC, "sudo", "echo second-run")
 	if err == nil || !strings.Contains(err.Error(), "second-run") {
 		t.Fatalf("dedupe err=%v", err)
 	}

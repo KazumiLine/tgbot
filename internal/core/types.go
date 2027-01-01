@@ -139,6 +139,10 @@ type ToolContext struct {
 	// checkpoints may be served from the checkpoint cache once instead
 	// of re-executing side effects.
 	TaskResumed bool
+	// TaskLeaseOwner is the dispatch lease owner of the owning task
+	// attempt (empty outside background tasks); question/approval
+	// parking is fenced to it (dispatch.Registry.ParkTask).
+	TaskLeaseOwner string
 }
 
 // EventSink receives agent run events (for logging/usage).

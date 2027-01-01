@@ -35,7 +35,7 @@ func setupTaint(t *testing.T) *taintEnv {
 	env := &taintEnv{st: st, grants: map[string]bool{}, once: map[string]bool{}}
 	env.d = &Deps{
 		Store: st,
-		RequestApproval: func(_ context.Context, accountID, kind, payload string) (string, error) {
+		RequestApproval: func(_ context.Context, tc core.ToolContext, kind, payload string) (string, error) {
 			env.approvals = append(env.approvals, kind+"|"+payload)
 			id := "appr" + string(rune('0'+len(env.approvals)))
 			_, err := st.DB().Exec(`INSERT INTO approvals(id,kind,payload,status,created_at)
@@ -45,7 +45,7 @@ func setupTaint(t *testing.T) *taintEnv {
 		TaintGrant: func(_ string, _ int64, pattern string) bool {
 			return env.grants[pattern]
 		},
-		TaintOnceConsume: func(_ string, pattern string) bool {
+		TaintOnceConsume: func(_ string, _ int64, _ string, pattern string) bool {
 			if env.once[pattern] {
 				delete(env.once, pattern)
 				return true
@@ -171,8 +171,25 @@ func TestTaintParksBackgroundTask(t *testing.T) {
 	tc.TaskID = "sub_1"
 	tc.Initiator = "subagent"
 	_, _ = Execute(ctx, env.d, tc, env.sourceSpec(), json.RawMessage(`{}`))
+	// Audit H2: a subagent's direct Telegram send is blocked
+	// outright, before the taint gate — no park, no approval.
 	_, err := Execute(ctx, env.d, tc, env.sinkSpec(),
 		json.RawMessage(`{"chat_id":200,"text":"x"}`))
+	if err == nil || !strings.Contains(err.Error(), "cannot send Telegram messages directly") {
+		t.Fatalf("expected direct-send block, got %v", err)
+	}
+	if len(env.parked) != 0 {
+		t.Fatalf("direct-send block parked: %v", env.parked)
+	}
+	// A sink a subagent can still reach (cursor brief leaves the
+	// machine, audit H1) parks the task for approval instead.
+	cursorSpec := Spec{Name: "dispatch_task", Category: CatChat,
+		Run: func(_ context.Context, _ *Deps, _ core.ToolContext, args json.RawMessage) (string, error) {
+			env.sent = append(env.sent, string(args))
+			return "dispatched", nil
+		}}
+	_, err = Execute(ctx, env.d, tc, cursorSpec,
+		json.RawMessage(`{"kind":"cursor","goal":"改程式","workspace":"/tmp/ws"}`))
 	if err == nil || !strings.Contains(err.Error(), "停等核准") {
 		t.Fatalf("expected park message, got %v", err)
 	}

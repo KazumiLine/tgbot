@@ -86,10 +86,20 @@ func (s *Service) dispatchManager() *dispatch.Manager {
 // lazily starts the loop on first use so tests need no wiring.
 func (s *Service) StartDispatcher() {
 	if !s.dispatcherEnabled() {
+		// Flag off: no claim loop and no new dispatch, but the
+		// heartbeat loop always runs — its tick degrades to
+		// delivery-only收尾 for existing tasks and picks the flag
+		// back up without a restart (audit M16).
+		if s.Store != nil {
+			s.startHeartbeatLoop()
+		}
 		return
 	}
 	mgr := s.dispatchManager()
 	if mgr == nil {
+		if s.Store != nil {
+			s.startHeartbeatLoop()
+		}
 		return
 	}
 	if rec, err := mgr.Recover(); err == nil && s.Store != nil &&
@@ -129,16 +139,98 @@ func toolCatalogMaps() (known, readOnly, fullAccess map[string]bool) {
 	return known, readOnly, fullAccess
 }
 
-func dispatchIdempotencyKey(tc core.ToolContext, kind string, brief dispatch.Brief) string {
+// dispatchIdempotencyKey derives the派工冪等鍵 (design §5.3:
+// dispatch:<parent_msg_id>:<序號>). The sequence counts dispatches
+// of the same kind+goal inside one foreground run, so two
+// legitimate parallel dispatches from one message get distinct
+// keys, while a retry of the first call (new run, same trigger
+// message) reproduces the first key and dedupes against the
+// still-active task. Without a trigger message or run id there is
+// nothing stable to dedupe a retry against, so the key carries a
+// per-service sequence instead: every such dispatch is a new task
+// (explicitly no dedupe, rather than swallowing parallel work).
+func (s *Service) dispatchIdempotencyKey(tc core.ToolContext, kind string, brief dispatch.Brief) string {
 	sum := sha256.Sum256([]byte(kind + "\x00" + brief.Goal + "\x00" + brief.ExtraStr("workspace")))
 	h := hex.EncodeToString(sum[:])[:16]
-	if tc.TriggerMsgID > 0 {
-		return fmt.Sprintf("dispatch:%s:%d:%d:%s", tc.AccountID, tc.ChatID, tc.TriggerMsgID, h)
+	var base string
+	switch {
+	case tc.TriggerMsgID > 0:
+		base = fmt.Sprintf("dispatch:%s:%d:%d:%s", tc.AccountID, tc.ChatID, tc.TriggerMsgID, h)
+	case tc.RunID != "":
+		base = fmt.Sprintf("dispatch:%s:%s", tc.RunID, h)
+	default:
+		base = fmt.Sprintf("dispatch:%s:%d:nokey:%s", tc.AccountID, tc.ChatID, h)
 	}
-	if tc.RunID != "" {
-		return fmt.Sprintf("dispatch:%s:%s", tc.RunID, h)
+	s.dispatchSeqMu.Lock()
+	if s.dispatchSeq == nil || len(s.dispatchSeq) > 10000 {
+		s.dispatchSeq = map[string]int{}
 	}
-	return ""
+	seqKey := tc.RunID + "|" + base
+	s.dispatchSeq[seqKey]++
+	seq := s.dispatchSeq[seqKey]
+	s.dispatchSeqMu.Unlock()
+	if seq <= 1 && tc.TriggerMsgID > 0 {
+		return base // first dispatch keeps the legacy key shape
+	}
+	return fmt.Sprintf("%s:%d", base, seq)
+}
+
+// createDispatchTask persists a task under its idempotency key. A
+// duplicate key against a non-terminal task is a retry: return the
+// original. A duplicate against a terminal task is a legitimate
+// re-dispatch after completion: mint the next key in the series
+// instead of swallowing it (audit M11).
+func createDispatchTask(reg *dispatch.Registry, task *dispatch.Task) (*dispatch.Task, bool, error) {
+	base := task.IdempotencyKey
+	for attempt := 0; attempt < 8; attempt++ {
+		stored, created, err := reg.CreateTask(task)
+		if err != nil || created || base == "" || !stored.Status.Terminal() {
+			return stored, created, err
+		}
+		task.ID = ""
+		task.IdempotencyKey = fmt.Sprintf("%s:r%d", base, attempt+2)
+	}
+	return reg.CreateTask(task)
+}
+
+// recordTGInbox lands one Telegram message in the dispatch inbox
+// before handling (signal 先落 inbox, §5.2). It returns a done
+// func marking the row processed, and dup=true when this
+// (account, chat, message) was already recorded — a redelivered
+// update the caller must drop. Button callbacks (repeated clicks
+// share a message id), synthetic messages and the flag-off legacy
+// path are not recorded and never deduped.
+func (s *Service) recordTGInbox(msg core.IncomingMessage) (done func(), dup bool) {
+	if !s.dispatcherEnabled() || msg.MsgID <= 0 || msg.IsButtonCallback {
+		return nil, false
+	}
+	reg := s.dispatchRegistry()
+	if reg == nil {
+		return nil, false
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"v": 1, "kind": "tg_message", "chat_id": msg.ChatID,
+		"message_id": msg.MsgID, "sender_id": msg.SenderID,
+		"sender_name": msg.SenderName, "chat_type": msg.ChatType,
+		"text": dispatch.TruncateRunes(msg.Text, 2000),
+	})
+	inserted, err := reg.AddInbox(dispatch.InboxEvent{
+		AccountID:   msg.AccountID,
+		ChatID:      msg.ChatID,
+		Kind:        dispatch.EventKind("tg_message"),
+		DedupeKey:   fmt.Sprintf("tg:%s:%d:%d", msg.AccountID, msg.ChatID, msg.MsgID),
+		PayloadJSON: string(payload),
+	})
+	if err != nil {
+		return nil, false // inbox is a dedupe aid, never a gate on handling
+	}
+	if !inserted {
+		return nil, true
+	}
+	var id int64
+	_ = s.Store.DB().QueryRow(`SELECT id FROM inbox WHERE dedupe_key=?`,
+		fmt.Sprintf("tg:%s:%d:%d", msg.AccountID, msg.ChatID, msg.MsgID)).Scan(&id)
+	return func() { reg.MarkInboxProcessed(id) }, false
 }
 
 // dispatchTaskTool is the dispatch_task implementation: guard, persist,
@@ -153,12 +245,42 @@ func (s *Service) dispatchTaskTool(ctx context.Context, tc core.ToolContext, bri
 		return "", fmt.Errorf("dispatch_task unavailable: no store")
 	}
 	known, readOnlyTools, fullAccessTools := toolCatalogMaps()
-	brief.FullAccess = brief.FullAccess || (tc.FullAccess && !brief.ReadOnly && kind == "cursor")
+	// Cursor dispatch is a full-access capability (audit H1): a
+	// non-full-access chat must not reach a full-access Cursor run
+	// through dispatch_task, and a read-only parent never dispatches
+	// an editing agent. Refuse outright rather than silently
+	// downgrading — Cursor has no read-only mode to downgrade to.
+	if kind == "cursor" {
+		if !tc.FullAccess || tc.ReadOnly || brief.ReadOnly {
+			return "", fmt.Errorf("dispatch refused: kind=cursor requires a full-access parent chat (this chat is not full-access)")
+		}
+		brief.FullAccess = true
+	} else if tc.FullAccess && !brief.ReadOnly && !tc.ReadOnly {
+		// A full-access parent's subagent inherits full access,
+		// bounded by its allowlist (default minimal set below).
+		brief.FullAccess = true
+	}
+	// Empty allowlist = default minimal set, never all tools;
+	// a specified allowlist force-merges the read-only escape
+	// hatch (audit H2, design §4.2/§9).
+	brief.ToolAllowlist = tools.MergeSubagentAllowlist(
+		brief.ToolAllowlist, brief.ReadOnly || tc.ReadOnly, brief.FullAccess, parentDepth+1)
+	var dailyBudget int64
+	if acct, aerr := s.LoadAccount(tc.AccountID); aerr == nil {
+		dailyBudget = acct.DailyTokenBudget
+	}
 	guarded, err := dispatch.GuardDispatch(dispatch.GuardInput{
 		Brief: brief, ParentDepth: parentDepth,
 		ParentFullAccess: tc.FullAccess, ParentReadOnly: tc.ReadOnly,
 		KnownTools: known, ReadOnlyTools: readOnlyTools, FullAccessTools: fullAccessTools,
 		DailyRemaining: s.dailyBudgetRemaining(tc.AccountID),
+		// Ledger-backed daily accounting (audit M13): when
+		// DailyRemaining is 0 (no configured budget) the guard
+		// derives the background share from DailyBudget (safe
+		// default when unconfigured) minus today's ledger use,
+		// protecting the 20% foreground reserve either way.
+		DailyBudget:    dailyBudget,
+		DailyUsedToday: reg.AccountDailyTokenUsed(tc.AccountID, ""),
 	})
 	if err != nil {
 		return "", err
@@ -170,7 +292,6 @@ func (s *Service) dispatchTaskTool(ctx context.Context, tc core.ToolContext, bri
 	taskKind := dispatch.KindSubagent
 	if kind == "cursor" {
 		taskKind = dispatch.KindCursor
-		brief.FullAccess = true
 	}
 	initiator := tc.Initiator
 	if initiator == "" {
@@ -196,7 +317,7 @@ func (s *Service) dispatchTaskTool(ctx context.Context, tc core.ToolContext, bri
 		IterBudget:     brief.IterBudget,
 		MaxAttempts:    2,
 		DeliveryMode:   "wake",
-		IdempotencyKey: dispatchIdempotencyKey(tc, kind, brief),
+		IdempotencyKey: s.dispatchIdempotencyKey(tc, kind, brief),
 	}
 	if taskKind == dispatch.KindCursor {
 		task.MaxAttempts = 3
@@ -206,7 +327,7 @@ func (s *Service) dispatchTaskTool(ctx context.Context, tc core.ToolContext, bri
 	if dl, perr := time.Parse(time.RFC3339, strings.TrimSpace(brief.Deadline)); perr == nil {
 		task.DeadlineAt = dl.UTC().Format(time.RFC3339)
 	}
-	stored, created, err := reg.CreateTask(task)
+	stored, created, err := createDispatchTask(reg, task)
 	if err != nil {
 		return "", err
 	}
@@ -268,12 +389,9 @@ func (s *Service) taskStatusTool(_ context.Context, tc core.ToolContext, taskID 
 		return "", fmt.Errorf("task_status unavailable: no store")
 	}
 	if taskID != "" {
-		t, err := reg.GetTask(taskID)
+		t, err := s.ownedTask(tc, taskID)
 		if err != nil {
 			return "", err
-		}
-		if t.AccountID != tc.AccountID {
-			return "", fmt.Errorf("task %s not found", taskID)
 		}
 		return jsonOut(taskStatusView(t))
 	}
@@ -283,6 +401,9 @@ func (s *Service) taskStatusTool(_ context.Context, tc core.ToolContext, taskID 
 	}
 	views := make([]map[string]any, 0, len(tasks))
 	for _, t := range tasks {
+		if !taskVisibleTo(tc, t) {
+			continue
+		}
 		views = append(views, taskStatusView(t))
 	}
 	return jsonOut(map[string]any{"tasks": views})
@@ -295,6 +416,9 @@ func taskStatusView(t *dispatch.Task) map[string]any {
 		"progress": t.ProgressNote, "token_used": t.TokenUsed,
 		"token_budget": t.TokenBudget, "created_at": t.CreatedAt,
 		"started_at": t.StartedAt, "finished_at": t.FinishedAt,
+	}
+	if bv, ok := t.Brief.Extra["brief_version"]; ok {
+		v["brief_version"] = bv
 	}
 	if t.ResultSummary != "" {
 		v["result_summary"] = t.ResultSummary
@@ -333,17 +457,146 @@ func (s *Service) taskSteerTool(_ context.Context, tc core.ToolContext, taskID, 
 	if mgr == nil {
 		return "", fmt.Errorf("task_steer unavailable: no store")
 	}
-	if _, err := s.ownedTask(tc, taskID); err != nil {
+	t, err := s.ownedTask(tc, taskID)
+	if err != nil {
 		return "", err
 	}
 	if strings.TrimSpace(text) == "" {
 		return "", fmt.Errorf("task_steer requires non-empty text")
 	}
+	if t.Status.Terminal() {
+		return "", fmt.Errorf("task_steer refused: task %s is %s (terminal); dispatch a new task or task_resume a failed one", taskID, t.Status)
+	}
+	// The brief itself carries the correction with a bumped
+	// brief_version (§5.4: steer updates the brief, not only the
+	// inbox), so a resumed attempt and task_status both see it.
+	s.appendBriefSteer(t, text)
 	updated, err := mgr.SignalTask(taskID, dispatch.EventSteer, "", map[string]any{"text": text})
 	if err != nil {
 		return "", err
 	}
+	if fresh, ferr := s.dispatchRegistry().GetTask(taskID); ferr == nil {
+		updated = fresh
+	}
 	return jsonOut(taskStatusView(updated))
+}
+
+// appendBriefSteer records a steer correction in the task brief
+// (Extra.steer_history + Extra.brief_version) with an optimistic
+// version check, retrying once against a concurrent transition.
+func (s *Service) appendBriefSteer(t *dispatch.Task, text string) {
+	reg := s.dispatchRegistry()
+	if reg == nil || s.Store == nil {
+		return
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		cur, err := reg.GetTask(t.ID)
+		if err != nil {
+			return
+		}
+		brief := cur.Brief
+		if brief.Extra == nil {
+			brief.Extra = map[string]any{}
+		}
+		hist, _ := brief.Extra["steer_history"].([]any)
+		brief.Extra["steer_history"] = append(hist, text)
+		version := 1
+		if v, ok := brief.Extra["brief_version"].(float64); ok {
+			version = int(v) + 1
+		}
+		brief.Extra["brief_version"] = version
+		raw, merr := json.Marshal(brief)
+		if merr != nil {
+			return
+		}
+		res, uerr := s.Store.DB().Exec(
+			`UPDATE agent_tasks SET brief_json=?, version=version+1, updated_at=? WHERE id=? AND version=?`,
+			string(raw), store.Now(), t.ID, cur.Version)
+		if uerr == nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				return
+			}
+		}
+	}
+}
+
+// taskResumeTool requeues a paused or transiently-failed task from
+// its last checkpoint, optionally appending token budget/attempts
+// (§5.4 續作). Ownership is the same check as cancel/steer.
+func (s *Service) taskResumeTool(_ context.Context, tc core.ToolContext, taskID string, extraTokenBudget int64, extraAttempts int, force bool) (string, error) {
+	mgr := s.dispatchManager()
+	reg := s.dispatchRegistry()
+	if mgr == nil || reg == nil {
+		return "", fmt.Errorf("task_resume unavailable: no store")
+	}
+	t, err := s.ownedTask(tc, taskID)
+	if err != nil {
+		return "", err
+	}
+	switch {
+	case t.Status == dispatch.StatusPaused:
+		// budget/retry/waiting-deadline pause: resumable.
+	case t.Status == dispatch.StatusFailed && (t.ErrorClass == "transient" || force):
+		// transient failure, or operator-forced rerun.
+	default:
+		return "", fmt.Errorf("task_resume refused: task %s is %s (error_class=%q); only paused or transiently-failed tasks resume (force=true overrides a permanent failure)",
+			taskID, t.Status, t.ErrorClass)
+	}
+	if extraTokenBudget < 0 || extraAttempts < 0 {
+		return "", fmt.Errorf("task_resume refused: extra_token_budget/extra_attempts must be >= 0")
+	}
+	if extraTokenBudget > 0 && s.Store != nil {
+		if _, err := s.Store.DB().Exec(
+			`UPDATE agent_tasks SET token_budget=token_budget+?, updated_at=? WHERE id=?`,
+			extraTokenBudget, store.Now(), taskID); err != nil {
+			return "", err
+		}
+	}
+	// Guarantee at least one claimable attempt remains.
+	if need := t.Attempts - t.MaxAttempts + 1; need > extraAttempts {
+		extraAttempts = need
+	}
+	updated, err := reg.Resume(taskID, extraAttempts)
+	if err != nil {
+		return "", err
+	}
+	if s.Store != nil {
+		s.Store.AuditTask(tc.AccountID, "dispatch", "task_resume",
+			fmt.Sprintf("task=%s extra_token_budget=%d extra_attempts=%d force=%v",
+				taskID, extraTokenBudget, extraAttempts, force), "", "", taskID)
+	}
+	_, _ = mgr.ClaimAndStart(taskID)
+	mgr.Start()
+	if fresh, ferr := reg.GetTask(taskID); ferr == nil {
+		updated = fresh
+	}
+	return jsonOut(taskStatusView(updated))
+}
+
+// taskVisibleTo is the ownership rule for task_status/cancel/
+// steer/resume (audit H4): a task belongs to its dispatching
+// chat+sender. The operator may manage tasks from the same chat,
+// and from their private DM may manage any of the account's tasks
+// (operator 私訊管理自己任務). A member of another accepted chat —
+// or another member of the same chat — gets "not found", never a
+// cross-chat handle on someone else's task. Background subagents
+// may only touch tasks in their own chat (nested dispatch control).
+func taskVisibleTo(tc core.ToolContext, t *dispatch.Task) bool {
+	if t.AccountID != tc.AccountID {
+		return false
+	}
+	if tc.Initiator == "operator" {
+		// Operator private DM manages the account's tasks; in a
+		// group the operator manages that group's tasks.
+		return tc.ChatType == "private" || t.ChatID == tc.ChatID
+	}
+	if t.ChatID != tc.ChatID {
+		return false
+	}
+	if tc.Initiator == "subagent" || tc.TaskID != "" {
+		return true // nested control inside the owning chat
+	}
+	return t.SenderID == 0 || tc.SenderID == 0 || t.SenderID == tc.SenderID
 }
 
 func (s *Service) ownedTask(tc core.ToolContext, taskID string) (*dispatch.Task, error) {
@@ -355,7 +608,7 @@ func (s *Service) ownedTask(tc core.ToolContext, taskID string) (*dispatch.Task,
 	if err != nil {
 		return nil, err
 	}
-	if t.AccountID != tc.AccountID {
+	if !taskVisibleTo(tc, t) {
 		return nil, fmt.Errorf("task %s not found", taskID)
 	}
 	return t, nil
@@ -380,15 +633,17 @@ func (s *Service) taskQuestionTool(_ context.Context, tc core.ToolContext, quest
 		to = dispatch.StatusWaitingApproval
 		kind = dispatch.EventApprovalRequest
 	}
-	wakeAt := ""
-	if t.Brief.Deadline != "" {
-		wakeAt = t.Brief.Deadline
-	} else {
-		wakeAt = time.Now().UTC().Add(24 * time.Hour).Format(time.RFC3339)
+	// Park fenced to this attempt's lease owner (audit M12): the
+	// owner rides ToolContext from the executor; fall back to the
+	// task row for direct callers. WakeAt: Transition substitutes
+	// the 24h default for a missing/free-text deadline (L2).
+	owner := tc.TaskLeaseOwner
+	if owner == "" {
+		owner = t.LeaseOwner
 	}
-	updated, err := reg.Transition(tc.TaskID, to, dispatch.TransitionOpts{
+	updated, err := reg.ParkTask(tc.TaskID, owner, to, dispatch.TransitionOpts{
 		ProgressNote: dispatch.TruncateRunes(question, 200),
-		WakeAt:       wakeAt,
+		WakeAt:       t.Brief.Deadline,
 		Detail:       string(kind),
 	})
 	if err != nil {
@@ -496,7 +751,13 @@ func (s *Service) assembleContextPack(ctx context.Context, task *dispatch.Task, 
 		}
 	}
 	// Recent history window: selected ids + last 10, elided.
+	// Selected ids may be message row ids or TG msg ids; they are
+	// normalized to row ids, and any selected id outside the recent
+	// window is fetched by id (audit M3: selected history must not
+	// silently drop just because it aged out of Recent(30)).
 	var hist []dispatch.HistoryInput
+	var replyChain []dispatch.HistoryInput
+	selectedIDs := append([]int64{}, task.Brief.SelectedMessageIDs...)
 	if s.Memory != nil {
 		elider := s.newHistoryElider(task.AccountID, task.ChatID, task.ChatType, "dispatch-pack")
 		selected := map[int64]bool{}
@@ -512,12 +773,19 @@ func (s *Service) assembleContextPack(ctx context.Context, task *dispatch.Task, 
 			}
 		}
 		added := map[int64]bool{}
+		selectedIDs = selectedIDs[:0]
 		for _, id := range task.Brief.SelectedMessageIDs {
-			if e, ok := byID[id]; ok && !added[e.ID] {
-				hist = append(hist, dispatch.HistoryInput{
-					ID: e.ID, Sender: e.Sender, Content: elider.elide(e.Content), Selected: true,
-				})
-				added[e.ID] = true
+			if e, ok := byID[id]; ok {
+				selectedIDs = append(selectedIDs, e.ID)
+				if !added[e.ID] {
+					hist = append(hist, dispatch.HistoryInput{
+						ID: e.ID, Sender: e.Sender, Content: elider.elide(e.Content),
+						Selected: true, ReplyToID: int64(e.ReplyToID),
+					})
+					added[e.ID] = true
+				}
+			} else {
+				selectedIDs = append(selectedIDs, id)
 			}
 		}
 		recent := entries
@@ -530,28 +798,125 @@ func (s *Service) assembleContextPack(ctx context.Context, task *dispatch.Task, 
 			}
 			hist = append(hist, dispatch.HistoryInput{
 				ID: e.ID, Sender: e.Sender, Content: elider.elide(e.Content),
-				Selected: selected[e.ID] || selected[int64(e.TGMsgID)],
+				Selected:  selected[e.ID] || selected[int64(e.TGMsgID)],
+				ReplyToID: int64(e.ReplyToID),
 			})
 			added[e.ID] = true
 		}
+		// Fetch selected ids the recent window missed, by id.
+		probe := dispatch.PackInput{History: hist, SelectedMessageIDs: selectedIDs}
+		for _, id := range dispatch.MissingSelectedIDs(probe) {
+			e := s.messageByAnyID(task.AccountID, task.ChatID, id)
+			if e == nil || added[e.ID] {
+				continue
+			}
+			hist = append(hist, dispatch.HistoryInput{
+				ID: e.ID, Sender: e.Sender, Content: elider.elide(e.Content),
+				Selected: true, ReplyToID: int64(e.ReplyToID),
+			})
+			added[e.ID] = true
+			for i, sid := range selectedIDs {
+				if sid == id {
+					selectedIDs[i] = e.ID
+				}
+			}
+		}
 		sort.SliceStable(hist, func(i, j int) bool { return hist[i].ID < hist[j].ID })
+		replyChain = s.replyChainFor(task, elider)
 	}
 	identity := s.personContext(acct, msg)
+	brief := task.Brief
+	brief.SelectedMessageIDs = selectedIDs
 	return dispatch.AssembleContextPack(dispatch.PackInput{
-		TaskID:        task.ID,
-		Brief:         task.Brief,
-		Rules:         rules,
-		Memories:      mems,
-		History:       hist,
-		PinnedDigest:  s.pinnedDigest(acct, msg),
-		Identity:      identity,
-		ToolAllowlist: task.ToolAllowlist,
-		ReadOnly:      task.ReadOnly,
-		FullAccess:    task.FullAccess,
-		TokenBudget:   task.TokenBudget,
-		Depth:         task.Depth,
-		InjectFormat:  plan.injectFormat,
+		TaskID:             task.ID,
+		Brief:              brief,
+		Rules:              rules,
+		Memories:           mems,
+		History:            hist,
+		PinnedDigest:       s.pinnedDigest(acct, msg),
+		Identity:           identity,
+		ToolAllowlist:      task.ToolAllowlist,
+		ReadOnly:           task.ReadOnly,
+		FullAccess:         task.FullAccess,
+		TokenBudget:        task.TokenBudget,
+		Depth:              task.Depth,
+		InjectFormat:       plan.injectFormat,
+		SelectedMessageIDs: selectedIDs,
+		ReplyChain:         replyChain,
 	})
+}
+
+// messageByAnyID fetches one recorded message by row id or TG msg
+// id within a chat (context-pack selected/reply lookups).
+func (s *Service) messageByAnyID(accountID string, chatID, id int64) *memory.Entry {
+	if s.Store == nil || id <= 0 {
+		return nil
+	}
+	var e memory.Entry
+	err := s.Store.DB().QueryRow(`SELECT id,role,sender_name,sender_id,content,tg_msg_id,reply_to_id,reply_quote,media_path,media_mime,created_at
+		FROM messages WHERE account_id=? AND chat_id=? AND (id=? OR tg_msg_id=?)
+		ORDER BY CASE WHEN id=? THEN 0 ELSE 1 END, id DESC LIMIT 1`,
+		accountID, chatID, id, id, id).Scan(&e.ID, &e.Role, &e.Sender, &e.SenderID,
+		&e.Content, &e.TGMsgID, &e.ReplyToID, &e.ReplyQuote, &e.MediaPath,
+		&e.MediaMIME, &e.CreatedAt)
+	if err != nil {
+		return nil
+	}
+	return &e
+}
+
+// messageByTGID fetches one recorded message by TG msg id
+// (origin/reply ids are TG ids; a row-id collision must not
+// shadow them), falling back to row id when no TG match exists.
+func (s *Service) messageByTGID(accountID string, chatID, tgID int64) *memory.Entry {
+	if s.Store == nil || tgID <= 0 {
+		return nil
+	}
+	var e memory.Entry
+	err := s.Store.DB().QueryRow(`SELECT id,role,sender_name,sender_id,content,tg_msg_id,reply_to_id,reply_quote,media_path,media_mime,created_at
+		FROM messages WHERE account_id=? AND chat_id=? AND tg_msg_id=?
+		ORDER BY id DESC LIMIT 1`,
+		accountID, chatID, tgID).Scan(&e.ID, &e.Role, &e.Sender, &e.SenderID,
+		&e.Content, &e.TGMsgID, &e.ReplyToID, &e.ReplyQuote, &e.MediaPath,
+		&e.MediaMIME, &e.CreatedAt)
+	if err != nil {
+		return s.messageByAnyID(accountID, chatID, tgID)
+	}
+	return &e
+}
+
+// replyChainFor walks the reply chain of the task's originating
+// message (brief reply_to, else origin msg) oldest-first, bounded
+// and cycle-safe. Empty when no chain data was recorded.
+func (s *Service) replyChainFor(task *dispatch.Task, elider *historyElider) []dispatch.HistoryInput {
+	start := int64(task.Brief.ReplyToMsgID)
+	if start == 0 {
+		start = int64(task.Brief.OriginMsgID)
+	}
+	if start == 0 {
+		return nil
+	}
+	var chain []dispatch.HistoryInput
+	seen := map[int64]bool{}
+	for id := start; id > 0 && len(chain) < 10; {
+		e := s.messageByTGID(task.AccountID, task.ChatID, id)
+		if e == nil || seen[e.ID] {
+			break
+		}
+		seen[e.ID] = true
+		chain = append(chain, dispatch.HistoryInput{
+			ID: e.ID, Sender: e.Sender, Content: elider.elide(e.Content),
+			Selected: true, ReplyToID: int64(e.ReplyToID), ReplyChain: true,
+		})
+		id = int64(e.ReplyToID)
+	}
+	if len(chain) < 2 {
+		return nil // origin alone is already in the recent window
+	}
+	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
+		chain[i], chain[j] = chain[j], chain[i]
+	}
+	return chain
 }
 
 func tagsIntersect(a, b []string) bool {
@@ -565,6 +930,60 @@ func tagsIntersect(a, b []string) bool {
 		}
 	}
 	return false
+}
+
+type steerEvent struct {
+	id   int64
+	text string
+}
+
+// pendingSteerEvents returns unprocessed steer/answer events for a
+// task without marking them: callers mark processed only after the
+// run that consumed them finishes, so a crash mid-run replays the
+// steer on the next attempt instead of losing it, and processed
+// history is never re-appended (audit M10).
+func (s *Service) pendingSteerEvents(taskID string) []steerEvent {
+	reg := s.dispatchRegistry()
+	if reg == nil {
+		return nil
+	}
+	events, err := reg.InboxForTask(taskID, dispatch.EventSteer)
+	if err != nil {
+		return nil
+	}
+	var out []steerEvent
+	for _, ev := range events {
+		if ev.Status != "pending" {
+			continue
+		}
+		env, perr := dispatch.ParseEnvelope(ev.PayloadJSON)
+		if perr != nil {
+			continue
+		}
+		var data struct {
+			Text   string `json:"text"`
+			Answer string `json:"answer"`
+		}
+		_ = json.Unmarshal(env.Data, &data)
+		text := data.Text
+		if text == "" {
+			text = data.Answer
+		}
+		if text != "" {
+			out = append(out, steerEvent{id: ev.ID, text: text})
+		}
+	}
+	return out
+}
+
+func (s *Service) markSteerProcessed(events []steerEvent) {
+	reg := s.dispatchRegistry()
+	if reg == nil {
+		return
+	}
+	for _, ev := range events {
+		reg.MarkInboxProcessed(ev.id)
+	}
 }
 
 // executeDispatchTask is the manager executor: subagent tasks run the
@@ -583,13 +1002,14 @@ func (s *Service) executeDispatchTask(ctx context.Context, task *dispatch.Task, 
 		return dispatch.Outcome{}, &dispatch.ExecError{Class: "permanent", Err: fmt.Errorf("model profile unavailable: %v", err)}
 	}
 	reg := s.dispatchRegistry()
+	env.Progress(fmt.Sprintf("started: attempt %d", task.Attempts))
 	pack := task.ContextPack
 	if pack == nil {
 		tc := core.ToolContext{AccountID: task.AccountID, ChatID: task.ChatID, ChatType: task.ChatType,
 			SenderID: task.SenderID, Initiator: task.Initiator}
 		pack = s.assembleContextPack(ctx, task, tc)
 		if pack != nil && reg != nil {
-			_ = reg.SetContextPack(task.ID, pack)
+			_ = reg.SetContextPackOwned(task.ID, env.Owner, pack)
 		}
 	}
 	prompt := ""
@@ -609,21 +1029,18 @@ func (s *Service) executeDispatchTask(ctx context.Context, task *dispatch.Task, 
 			prompt += "\n\n[已完成步驟（checkpoint，不要重做，從這裡續作）]\n" + strings.Join(lines, "\n")
 		}
 	}
-	if reg != nil {
-		if events, eerr := reg.InboxForTask(task.ID, dispatch.EventSteer); eerr == nil {
-			for _, ev := range events {
-				if env2, perr := dispatch.ParseEnvelope(ev.PayloadJSON); perr == nil {
-					var data struct {
-						Text string `json:"text"`
-					}
-					_ = json.Unmarshal(env2.Data, &data)
-					if data.Text != "" {
-						prompt += "\n\n[補充/修正（steer）] " + data.Text
-					}
-				}
-				reg.MarkInboxProcessed(ev.ID)
-			}
-		}
+	// Pending steer/answer notes ride into this attempt's prompt.
+	// They are marked processed only after the run consumes them
+	// (below), never before: a crash here replays them next attempt
+	// instead of losing the correction (audit M10).
+	consumedSteer := s.pendingSteerEvents(task.ID)
+	consumedIDs := map[int64]bool{}
+	for _, ev := range consumedSteer {
+		consumedIDs[ev.id] = true
+		prompt += "\n\n[補充/修正（steer）] " + ev.text
+	}
+	if len(consumedSteer) > 0 {
+		env.Progress(fmt.Sprintf("steer: 收到 %d 則補充/修正", len(consumedSteer)))
 	}
 	chatType := task.ChatType
 	if chatType == "" {
@@ -638,6 +1055,7 @@ func (s *Service) executeDispatchTask(ctx context.Context, task *dispatch.Task, 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 	budgetExceeded := false
+	budgetReason := ""
 	jobID := task.ID
 	if task.Attempts > 1 {
 		jobID = fmt.Sprintf("%s-r%d", task.ID, task.Attempts)
@@ -657,13 +1075,50 @@ func (s *Service) executeDispatchTask(ctx context.Context, task *dispatch.Task, 
 		parentJobID:     task.ParentJobID,
 		taskLeaseOwner:  env.Owner,
 		taskResumed:     task.Attempts > 1,
-		toolAllowlist:   task.ToolAllowlist,
+		// Pre-iteration budget gate (audit M13): counts the iter and
+		// checks token/iter budgets BEFORE the model call spends;
+		// over budget cancels the run into the budget-paused path.
+		preIterCheck: func(iter int) {
+			if ok, reason := env.PreIterCheck(); !ok {
+				budgetExceeded = true
+				budgetReason = reason
+				cancelRun()
+			}
+		},
+		utilityTokenSink: func(n int64) {
+			if n > 0 {
+				_, _ = env.AddTokens("utility", n)
+			}
+		},
+		// Effective allowlist: tasks persisted before the default
+		// minimal set existed (or created by patrol paths that
+		// bypass dispatchTaskTool) still never run with all tools.
+		toolAllowlist: tools.MergeSubagentAllowlist(
+			task.ToolAllowlist, task.ReadOnly, task.FullAccess, task.Depth),
 		drainSteering: func() []agent.SteeringMessage {
 			var msgs []agent.SteeringMessage
-			for _, text := range env.DrainSteer() {
-				msgs = append(msgs, agent.SteeringMessage{Sender: "foreground-steer", Text: text})
+			for _, ev := range s.pendingSteerEvents(task.ID) {
+				if consumedIDs[ev.id] {
+					continue
+				}
+				consumedIDs[ev.id] = true
+				consumedSteer = append(consumedSteer, ev)
+				msgs = append(msgs, agent.SteeringMessage{Sender: "foreground-steer", Text: ev.text})
+			}
+			if len(msgs) > 0 {
+				env.Progress(fmt.Sprintf("steer: 執行中收到 %d 則補充/修正", len(msgs)))
 			}
 			return msgs
+		},
+		onToolComplete: func(toolName string, toolErr error) {
+			// Real progress on every tool completion (audit M1):
+			// progress_note/progress_at move with work, so stale
+			// detection measures silence, not lease renewals.
+			if toolErr != nil {
+				env.Progress("tool: " + toolName + " 失敗")
+			} else {
+				env.Progress("tool: " + toolName + " 完成")
+			}
 		},
 		checkpointLLM: func(iter int, content string, toolCalls []string, pt, ct int) {
 			summary := content
@@ -675,8 +1130,9 @@ func (s *Service) executeDispatchTask(ctx context.Context, task *dispatch.Task, 
 				OutputSummary: summary,
 				TokenUsed:     int64(pt + ct),
 			})
-			if reg != nil && pt+ct > 0 {
-				total, _ := reg.AddTokenUsed(task.ID, env.Owner, int64(pt+ct))
+			env.Progress(fmt.Sprintf("llm: 第 %d 輪完成", iter))
+			if pt+ct > 0 {
+				total, _ := env.AddTokens("main", int64(pt+ct))
 				if task.TokenBudget > 0 && total > task.TokenBudget {
 					budgetExceeded = true
 					cancelRun()
@@ -687,19 +1143,40 @@ func (s *Service) executeDispatchTask(ctx context.Context, task *dispatch.Task, 
 	// Parked by a question/approval tool during the run.
 	if reg != nil {
 		if cur, gerr := reg.GetTask(task.ID); gerr == nil && (cur.Status.Waiting() || cur.Status == dispatch.StatusPaused) {
-			return dispatch.Outcome{Waiting: cur.Status.Waiting(), WaitingApproval: cur.Status == dispatch.StatusWaitingApproval, Paused: cur.Status == dispatch.StatusPaused, Result: out}, nil
+			s.markSteerProcessed(consumedSteer)
+			question, options, approvalID := s.taskWaitEvent(cur)
+			oc := dispatch.Outcome{
+				Waiting: cur.Status.Waiting(), WaitingApproval: cur.Status == dispatch.StatusWaitingApproval,
+				Paused: cur.Status == dispatch.StatusPaused, Result: out,
+				Question: question, Options: options,
+				MemoryProposalIDs: s.taskMemoryProposals(task.ID),
+			}
+			if cur.Status == dispatch.StatusWaitingApproval {
+				oc.ApprovalAction = &dispatch.ApprovalAction{
+					Kind: "other", Summary: question, ApprovalID: approvalID,
+				}
+			}
+			return oc, nil
 		}
 	}
 	if budgetExceeded {
-		return dispatch.Outcome{Result: out}, &dispatch.ExecError{Class: "budget", Err: fmt.Errorf("task token budget exceeded (%d)", task.TokenBudget)}
+		// Steer stays pending: the resumed attempt must still see it.
+		env.Progress("paused: budget exceeded (" + budgetReason + ")")
+		return dispatch.Outcome{Result: out, MemoryProposalIDs: s.taskMemoryProposals(task.ID)},
+			&dispatch.ExecError{Class: "budget", Err: fmt.Errorf("task budget exceeded (%s, token_budget=%d iter_budget=%d)", budgetReason, task.TokenBudget, task.IterBudget)}
 	}
 	if runErr != nil {
 		class := dispatch.ClassifyError(runErr)
 		if strings.Contains(runErr.Error(), "budget") {
 			class = "budget"
 		}
+		if class != "transient" && class != "budget" {
+			s.markSteerProcessed(consumedSteer)
+		}
 		return dispatch.Outcome{Result: out}, &dispatch.ExecError{Class: class, Err: runErr}
 	}
+	s.markSteerProcessed(consumedSteer)
+	env.Progress("done: handoff 摘要完成")
 	// Full result reference when the handoff summary truncates.
 	resultRef := ""
 	if len([]rune(out)) > 2000 && s.Store != nil {
@@ -712,10 +1189,11 @@ func (s *Service) executeDispatchTask(ctx context.Context, task *dispatch.Task, 
 		}
 	}
 	_, _ = env.Checkpoint(dispatch.Step{StepName: "handoff:summary", OutputSummary: out})
-	if proposals := s.taskMemoryProposals(task.ID); len(proposals) > 0 {
+	proposals := s.taskMemoryProposals(task.ID)
+	if len(proposals) > 0 {
 		out += "\n[記憶提案 pending: " + strings.Join(proposals, ", ") + "]"
 	}
-	return dispatch.Outcome{Result: out, ResultRef: resultRef}, nil
+	return dispatch.Outcome{Result: out, ResultRef: resultRef, MemoryProposalIDs: proposals}, nil
 }
 
 func (s *Service) taskMemoryProposals(taskID string) []string {
@@ -736,6 +1214,33 @@ func (s *Service) taskMemoryProposals(taskID string) []string {
 		}
 	}
 	return out
+}
+
+// taskWaitEvent reads the latest question/approval event payload
+// for a parked task (question, options, linked approval id) so the
+// executor Outcome carries them structured (audit M9).
+func (s *Service) taskWaitEvent(task *dispatch.Task) (string, []string, string) {
+	question := task.ProgressNote
+	reg := s.dispatchRegistry()
+	if reg == nil {
+		return question, nil, ""
+	}
+	events, _ := reg.InboxForTask(task.ID, dispatch.EventQuestion, dispatch.EventApprovalRequest)
+	for i := len(events) - 1; i >= 0; i-- {
+		env, err := dispatch.ParseEnvelope(events[i].PayloadJSON)
+		if err != nil {
+			continue
+		}
+		var data struct {
+			Question   string   `json:"question"`
+			Options    []string `json:"options"`
+			ApprovalID string   `json:"approval_id"`
+		}
+		if json.Unmarshal(env.Data, &data) == nil && data.Question != "" {
+			return data.Question, data.Options, data.ApprovalID
+		}
+	}
+	return question, nil, ""
 }
 
 // executeCursorTask runs one cursor dispatch in the background. Resume
@@ -797,7 +1302,7 @@ func (s *Service) executeCursorTask(ctx context.Context, task *dispatch.Task, en
 	tc := core.ToolContext{
 		AccountID: task.AccountID, ChatID: task.ChatID, ChatType: task.ChatType,
 		Initiator: "subagent", SenderID: task.SenderID, SenderName: "subagent",
-		FullAccess: true, RunID: task.ID, TaskID: task.ID,
+		FullAccess: task.FullAccess, RunID: task.ID, TaskID: task.ID,
 		UserText: str("user_text"), TriggerMsgID: num("trigger_msg_id"),
 		ReplyToID: num("reply_to_id"), MediaPath: str("media_path"), MediaMIME: str("media_mime"),
 		BatchMsgIDs: intSlice("batch_msg_ids"), BackgroundCursor: true,
@@ -812,8 +1317,16 @@ func (s *Service) executeCursorTask(ctx context.Context, task *dispatch.Task, en
 		if s.BridgeFor != nil {
 			if b, ok := s.BridgeFor(task.AccountID); ok && b != nil {
 				noticeCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				_, _ = b.SendText(noticeCtx, task.ChatID, "已交給 Cursor 處理："+agentURL, 0)
+				_, sendErr := b.SendText(noticeCtx, task.ChatID, "已交給 Cursor 處理："+agentURL, 0)
 				cancel()
+				if s.Store != nil {
+					errText := ""
+					if sendErr != nil {
+						errText = sendErr.Error()
+					}
+					s.Store.AuditTask(task.AccountID, "dispatch", "direct_notice",
+						"cursor launched chat="+fmt.Sprint(task.ChatID)+" "+agentURL, "", errText, task.ID)
+				}
 			}
 		}
 	}
@@ -867,6 +1380,12 @@ func (s *Service) executeCursorTask(ctx context.Context, task *dispatch.Task, en
 		}
 		s.Store.AuditFinish(auditID, dispatch.TruncateRunes(out, 2000), errText)
 	}
+	// Cursor spend accounting (audit M13): the Cursor API exposes no
+	// usage field, so charge the runes/2 estimate of prompt+result
+	// to the task ledger under the cursor category.
+	if est := int64(EstimateTokens(req.Prompt + out)); est > 0 {
+		_, _ = env.AddTokens("cursor", est)
+	}
 	if err != nil {
 		return dispatch.Outcome{Result: out}, &dispatch.ExecError{Class: dispatch.ClassifyError(err), Err: err}
 	}
@@ -907,20 +1426,25 @@ func (s *Service) forwardCursorSteer(ctx context.Context, task *dispatch.Task, e
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			texts := env.DrainSteer()
-			if len(texts) == 0 {
+			events := s.pendingSteerEvents(task.ID)
+			if len(events) == 0 {
 				continue
 			}
 			launched, ok := env.HasStep("cursor:launched")
 			if !ok {
-				continue // steer stays recorded in the task brief trail
+				continue // steer stays pending until the agent exists
 			}
 			var info struct {
 				AgentID string `json:"agent_id"`
 			}
 			_ = json.Unmarshal([]byte(launched.OutputSummary), &info)
-			for _, text := range texts {
-				_, _ = tools.RunCursorFollowupSync(ctx, deps, tc, info.AgentID, text)
+			for _, ev := range events {
+				// Mark processed only after the follow-up actually
+				// landed; a failed/crashed forward replays (M10).
+				if _, err := tools.RunCursorFollowupSync(ctx, deps, tc, info.AgentID, ev.text); err == nil {
+					s.markSteerProcessed([]steerEvent{ev})
+					env.Progress("steer: 已轉交 Cursor")
+				}
 			}
 		}
 	}
@@ -958,16 +1482,24 @@ func (s *Service) deliverDispatchTask(task *dispatch.Task) bool {
 		}
 		return true // heartbeat/digest/interaction flushes it
 	}
-	// ReportNow.
+	// ReportNow: inject first, mark delivered only after the
+	// notice landed (audit M4 at-least-once; silent above keeps
+	// mark-first since nothing is sent). A crash between inject
+	// and mark redelivers via heartbeat instead of losing it.
 	if task.Status.Waiting() {
 		return s.deliverWaitingTask(task)
 	}
-	if task.Status.Terminal() || task.Status == dispatch.StatusPaused {
-		if !reg.MarkDelivered(task.ID) {
-			return true // already delivered exactly once
-		}
+	if cur, gerr := reg.GetTask(task.ID); gerr == nil && cur.DeliveredAt != "" {
+		return true // already delivered
 	}
-	return s.injectDispatchNotice(task)
+	if !s.injectDispatchNotice(task) {
+		return false
+	}
+	if task.Status.Terminal() || task.Status == dispatch.StatusPaused {
+		reg.MarkDelivered(task.ID)
+		s.markDispatchOutboxSent(task.ID)
+	}
+	return true
 }
 
 // injectDispatchNotice wakes the foreground with the handoff notice
@@ -977,6 +1509,11 @@ func (s *Service) injectDispatchNotice(task *dispatch.Task) bool {
 	if s.Store != nil {
 		s.Store.LogChat("info", task.AccountID, task.ChatID,
 			fmt.Sprintf("dispatch task %s %s delivered to foreground", task.ID, task.Status))
+	}
+	if s.Store != nil {
+		s.Store.AuditTask(task.AccountID, "dispatch", "direct_notice",
+			fmt.Sprintf("handoff %s status=%s chat=%d", task.ID, task.Status, task.ChatID),
+			"", "", task.ID)
 	}
 	pol := s.policy(task.AccountID, task.ChatID)
 	if !pol.Found {
@@ -1067,7 +1604,13 @@ func (s *Service) activeTasksHint(accountID string, chatID int64) string {
 	return "[進行中背景任務（registry 現況，勿重複派工；查狀態用 task_status）]\n" + strings.Join(lines, "\n")
 }
 
-const foregroundDispatchRules = "[前台調度模式] 你是前台調度 agent：能直接答就直接答；需要多步工具、長時間或平行探索的工作，用 dispatch_task 派給背景 subagent（簡報必須自包含：goal＋done_criteria/output_format），派完短 ack 就結束回合，不要自己做背景工作，也不要聲稱已完成。查/取消/補需求用 task_status/task_cancel/task_steer。結果會以 handoff 自動回來，屆時再整理回報。"
+// foregroundToolAllowlist is the restricted foreground set
+// (dispatch.ForegroundTools, task_resume included since M10).
+func foregroundToolAllowlist() []string {
+	return append([]string{}, dispatch.ForegroundTools...)
+}
+
+const foregroundDispatchRules = "[前台調度模式] 你是前台調度 agent：能直接答就直接答；需要多步工具、長時間或平行探索的工作，用 dispatch_task 派給背景 subagent（簡報必須自包含：goal＋done_criteria/output_format），派完短 ack 就結束回合，不要自己做背景工作，也不要聲稱已完成。查/取消/補需求/續跑用 task_status/task_cancel/task_steer/task_resume。結果會以 handoff 自動回來，屆時再整理回報。"
 
 // handleDispatchPreRoute executes deterministic status/cancel/steer
 // routes without a model call. Returns true when handled.
@@ -1076,12 +1619,15 @@ func (s *Service) handleDispatchPreRoute(ctx context.Context, acct *Account, msg
 		return false
 	}
 	last := msgs[len(msgs)-1]
+	// Identity follows the turn target (audit H4), not whichever
+	// message happened to close the debounced batch.
+	target := s.pickTurnTarget(msgs)
 	tc := core.ToolContext{
-		AccountID: acct.ID, ChatID: last.ChatID, ChatType: last.ChatType,
-		SenderID: last.SenderID, SenderName: last.SenderName,
-		Initiator: "person", FullAccess: last.IsOperator,
+		AccountID: acct.ID, ChatID: target.ChatID, ChatType: target.ChatType,
+		SenderID: target.SenderID, SenderName: target.SenderName,
+		Initiator: "person", FullAccess: target.IsOperator,
 	}
-	if last.IsOperator {
+	if target.IsOperator {
 		tc.Initiator = "operator"
 	}
 	var reply string
@@ -1111,6 +1657,10 @@ func (s *Service) handleDispatchPreRoute(ctx context.Context, acct *Account, msg
 		return false
 	}
 	sentID := s.sendBubbles(ctx, acct.ID, last.ChatID, reply, 0)
+	if s.Store != nil {
+		s.Store.AuditTask(acct.ID, "dispatch", "direct_notice",
+			fmt.Sprintf("pre-route %s chat=%d", route.Mode, last.ChatID), reply, "", route.TaskID)
+	}
 	if s.Memory != nil {
 		_ = s.Memory.Record(acct.ID, last.ChatID, last.ChatType, 0, acct.Name, "assistant", reply, sentID)
 	}

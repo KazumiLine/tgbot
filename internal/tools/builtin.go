@@ -266,7 +266,7 @@ func hostSpecs() []Spec {
 					}
 					// Payload is the command verbatim: it doubles as
 					// the comparable pattern for approval grants.
-					id, err := d.RequestApproval(ctx, tc.AccountID, "sudo", cmd)
+					id, err := d.RequestApproval(ctx, tc, "sudo", cmd)
 					if err != nil {
 						return "", err
 					}
@@ -558,7 +558,7 @@ func walletSpecs() []Spec {
 					return "", fmt.Errorf("wallet unavailable")
 				}
 				out, err := d.Wallet.ProposeJSON(ctx, argStr(args, "wallet_id"), argStr(args, "asset"),
-					argStr(args, "to_address"), argStr(args, "amount"), tc.Initiator)
+					argStr(args, "to_address"), argStr(args, "amount"), tc.Initiator, tc.ChatID, tc.TaskID)
 				if err != nil {
 					return "", err
 				}

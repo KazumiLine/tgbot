@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"tgagent/internal/core"
+	"tgagent/internal/dispatch"
 )
 
 // Taint-lite (design §9/§10 Phase 3, nanoMuse Sentinel concept
@@ -80,6 +81,21 @@ func taintSinkPattern(spec Spec, tc core.ToolContext, args json.RawMessage) stri
 			ws = "default"
 		}
 		return "taint:" + spec.Name + ":workspace=" + ws
+	case "dispatch_task":
+		// A cursor brief leaves the machine (external Cursor
+		// service), so dispatching one from a tainted chat is an
+		// external send of whatever the brief contains. A subagent
+		// brief stays inside this process/model path; if that
+		// subagent later sends outward, the per-chat taint window
+		// gates it at that sink.
+		if !strings.EqualFold(strings.TrimSpace(argStr(args, "kind")), "cursor") {
+			return ""
+		}
+		ws := strings.TrimSpace(argStr(args, "workspace"))
+		if ws == "" {
+			ws = "default"
+		}
+		return "taint:dispatch_task:cursor:workspace=" + ws
 	}
 	return ""
 }
@@ -137,8 +153,8 @@ func (d *Deps) markTaint(tc core.ToolContext, label string) {
 	expiry := time.Now().Add(taintWindow).Unix()
 	_ = d.Store.SetSetting(taintSettingKey(tc.AccountID, tc.ChatID),
 		fmt.Sprintf("%d|%s", expiry, strings.Join(list, ",")))
-	d.Store.Audit(tc.AccountID, normalizeInitiator(tc.Initiator), "taint_source",
-		label, "chat tainted for external sends", "")
+	d.Store.AuditTask(tc.AccountID, normalizeInitiator(tc.Initiator), "taint_source",
+		label, "chat tainted for external sends", "", tc.TaskID)
 }
 
 // runTaintSources merges per-run and persisted chat taint.
@@ -164,7 +180,7 @@ func (d *Deps) taintEnabled() bool {
 	if d.Store == nil {
 		return true // fail closed when a gate decision is needed
 	}
-	return d.Store.GetSetting("taint_lite_enabled") != "0"
+	return dispatch.ParseBoolSetting(d.Store.GetSetting("taint_lite_enabled"), true)
 }
 
 // taintGate runs before a sink tool executes. Nil = proceed.
@@ -184,35 +200,35 @@ func (d *Deps) taintGate(ctx context.Context, tc core.ToolContext, spec Spec, ar
 	if len(sources) == 0 {
 		return nil
 	}
-	initiator := normalizeInitiator(tc.Initiator)
+	initiator := auditInitiator(tc, spec.Name)
 	// Scoped grant covering this exact recipient/target.
 	if d.TaintGrant != nil && d.TaintGrant(tc.AccountID, tc.ChatID, pattern) {
 		if d.Store != nil {
-			d.Store.Audit(tc.AccountID, initiator, "taint_gate", pattern,
-				"allowed by scoped grant; sources="+strings.Join(sources, ","), "")
+			d.Store.AuditTask(tc.AccountID, initiator, "taint_gate", pattern,
+				"allowed by scoped grant; sources="+strings.Join(sources, ","), "", tc.TaskID)
 		}
 		return nil
 	}
 	// One-time approval token from a recent approve <id>.
-	if d.TaintOnceConsume != nil && d.TaintOnceConsume(tc.AccountID, pattern) {
+	if d.TaintOnceConsume != nil && d.TaintOnceConsume(tc.AccountID, tc.ChatID, tc.TaskID, pattern) {
 		if d.Store != nil {
-			d.Store.Audit(tc.AccountID, initiator, "taint_gate", pattern,
-				"allowed by one-time approval; sources="+strings.Join(sources, ","), "")
+			d.Store.AuditTask(tc.AccountID, initiator, "taint_gate", pattern,
+				"allowed by one-time approval; sources="+strings.Join(sources, ","), "", tc.TaskID)
 		}
 		return nil
 	}
 	summary := fmt.Sprintf("本對話讀過私人資料（%s），%s 要對外傳送（%s），需操作者核准。",
 		strings.Join(sources, ","), spec.Name, pattern)
 	if d.Store != nil {
-		d.Store.Audit(tc.AccountID, initiator, "taint_gate", pattern,
-			"blocked pending approval; sources="+strings.Join(sources, ","), "")
+		d.Store.AuditTask(tc.AccountID, initiator, "taint_gate", pattern,
+			"blocked pending approval; sources="+strings.Join(sources, ","), "", tc.TaskID)
 	}
 	if d.RequestApproval == nil {
 		return fmt.Errorf("taint-lite 攔截：%s 目前無法送審（approval 通道未接），已拒絕執行。", summary)
 	}
 	// Payload is "pattern :: summary"; PatternFor(kind=taint)
 	// extracts the pattern for grant matching.
-	id, err := d.RequestApproval(ctx, tc.AccountID, "taint", pattern+" :: "+summary)
+	id, err := d.RequestApproval(ctx, tc, "taint", pattern+" :: "+summary)
 	if err != nil {
 		return fmt.Errorf("taint-lite 攔截：%s 送審失敗（%v），已拒絕執行。", summary, err)
 	}

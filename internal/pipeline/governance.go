@@ -91,20 +91,50 @@ func PatternFor(kind, payload string) string {
 	}
 }
 
+// Taint grant lifetimes (audit M18, design §9 scoped grant 期限):
+// a chat-scoped taint grant lasts 30 days, an account-scoped
+// ("always") one 90 days, then the operator re-approves. Other
+// tiered-approval kinds (sudo/payment/memory) keep no expiry: the
+// operator explicitly chose chat/always for those and payment stays
+// bounded by wallet limits on every auto-approval.
+const (
+	taintGrantChatTTL    = 30 * 24 * time.Hour
+	taintGrantAccountTTL = 90 * 24 * time.Hour
+)
+
+func grantExpiry(scope, kind string) string {
+	if kind != "taint" {
+		return ""
+	}
+	ttl := taintGrantChatTTL
+	if scope == "account" {
+		ttl = taintGrantAccountTTL
+	}
+	return time.Now().UTC().Add(ttl).Format(time.RFC3339)
+}
+
 // CreateGrant records a chat/always grant (idempotent per tuple).
+// Re-approving an expired grant refreshes its expiry instead of
+// leaving the dead row in place.
 func (s *Service) CreateGrant(accountID, scope string, chatID int64, kind, pattern string) error {
 	if scope != "chat" && scope != "account" {
 		return fmt.Errorf("invalid grant scope %q", scope)
 	}
-	var n int
-	_ = s.Store.DB().QueryRow(`SELECT COUNT(*) FROM approval_grants
+	expires := grantExpiry(scope, kind)
+	var id, existingExpiry string
+	err := s.Store.DB().QueryRow(`SELECT id, COALESCE(expires_at,'') FROM approval_grants
 		WHERE account_id=? AND scope=? AND chat_id=? AND kind=? AND pattern=?`,
-		accountID, scope, chatID, kind, pattern).Scan(&n)
-	if n > 0 {
-		return nil
+		accountID, scope, chatID, kind, pattern).Scan(&id, &existingExpiry)
+	if err == nil && id != "" {
+		if existingExpiry == "" || existingExpiry > store.Now() {
+			return nil // live grant already covers this tuple
+		}
+		_, err = s.Store.DB().Exec(`UPDATE approval_grants SET expires_at=?, created_at=? WHERE id=?`,
+			expires, store.Now(), id)
+		return err
 	}
-	_, err := s.Store.DB().Exec(`INSERT INTO approval_grants(id,account_id,kind,scope,chat_id,pattern,created_at)
-		VALUES(?,?,?,?,?,?,?)`, secrets.NewID(), accountID, kind, scope, chatID, pattern, store.Now())
+	_, err = s.Store.DB().Exec(`INSERT INTO approval_grants(id,account_id,kind,scope,chat_id,pattern,created_at,expires_at)
+		VALUES(?,?,?,?,?,?,?,?)`, secrets.NewID(), accountID, kind, scope, chatID, pattern, store.Now(), expires)
 	return err
 }
 
@@ -114,45 +144,54 @@ func (s *Service) CheckGrant(accountID string, chatID int64, kind, pattern strin
 	var n int
 	err := s.Store.DB().QueryRow(`SELECT COUNT(*) FROM approval_grants
 		WHERE account_id=? AND kind=? AND pattern=?
-		AND (scope='account' OR (scope='chat' AND chat_id=?))`,
-		accountID, kind, pattern, chatID).Scan(&n)
+		AND (scope='account' OR (scope='chat' AND chat_id=?))
+		AND (COALESCE(expires_at,'')='' OR expires_at>?)`,
+		accountID, kind, pattern, chatID, store.Now()).Scan(&n)
 	return err == nil && n > 0
 }
 
-// GrantHitAudit records an auto-approval via grant in audit_logs.
-func (s *Service) GrantHitAudit(accountID, initiator, kind, pattern, detail string) {
-	s.Store.Audit(accountID, initiator, "approval_grant_hit",
-		fmt.Sprintf("kind=%s pattern=%s", kind, pattern), detail, "")
+// GrantHitAudit records an auto-approval via grant in audit_logs,
+// stamped with the owning dispatch task when there is one.
+func (s *Service) GrantHitAudit(accountID, initiator, kind, pattern, detail, taskID string) {
+	s.Store.AuditTask(accountID, initiator, "approval_grant_hit",
+		fmt.Sprintf("kind=%s pattern=%s", kind, pattern), detail, "", taskID)
 }
 
 // --- Taint-lite one-time approvals (Phase 3) ---
 //
 // approve <id> (once) for a taint approval mints a short-lived
-// token keyed by account+pattern; the retried external send
-// consumes it. chat/always additionally create a scoped grant via
-// maybeGrant, so the token is just the immediate-retry bridge.
+// token keyed by account+chat+task+pattern; the retried external
+// send consumes it. Binding to the originating chat (and task, for
+// background approvals) means a one-time approval cannot be spent
+// by a different chat or task that happens to send to the same
+// recipient (audit M18). chat/always additionally create a scoped
+// grant via maybeGrant, so the token is just the immediate-retry
+// bridge. Tokens minted before this binding existed use the old
+// key shape and simply expire unused (30-minute TTL).
 
 const taintOnceTTL = 30 * time.Minute
 
-func taintOnceKey(accountID, pattern string) string {
-	return "taint_once:" + accountID + ":" + pattern
+func taintOnceKey(accountID string, chatID int64, taskID, pattern string) string {
+	return fmt.Sprintf("taint_once:%s:%d:%s:%s", accountID, chatID, taskID, pattern)
 }
 
-// MintTaintOnce records a one-time taint approval token.
-func (s *Service) MintTaintOnce(accountID, pattern string) {
+// MintTaintOnce records a one-time taint approval token bound to
+// the chat/task the approval originated from.
+func (s *Service) MintTaintOnce(accountID string, chatID int64, taskID, pattern string) {
 	if s.Store == nil {
 		return
 	}
-	_ = s.Store.SetSetting(taintOnceKey(accountID, pattern),
+	_ = s.Store.SetSetting(taintOnceKey(accountID, chatID, taskID, pattern),
 		fmt.Sprintf("%d", time.Now().Add(taintOnceTTL).Unix()))
 }
 
-// ConsumeTaintOnce reports (and clears) a live one-time token.
-func (s *Service) ConsumeTaintOnce(accountID, pattern string) bool {
+// ConsumeTaintOnce reports (and clears) a live one-time token for
+// exactly this account+chat+task+pattern.
+func (s *Service) ConsumeTaintOnce(accountID string, chatID int64, taskID, pattern string) bool {
 	if s.Store == nil {
 		return false
 	}
-	key := taintOnceKey(accountID, pattern)
+	key := taintOnceKey(accountID, chatID, taskID, pattern)
 	raw := strings.TrimSpace(s.Store.GetSetting(key))
 	if raw == "" {
 		return false
@@ -168,15 +207,29 @@ func (s *Service) ConsumeTaintOnce(accountID, pattern string) bool {
 
 // approvalMeta remembers where an approval originated (approvals table
 // has no account/chat columns). Stored in settings keyed by approval id.
+// ApprovalMeta is the exported alias so cmd wiring can record
+// origin metadata captured from a tool call.
+type ApprovalMeta = approvalMeta
+
 type approvalMeta struct {
 	AccountID string `json:"account_id"`
 	ChatID    int64  `json:"chat_id"`
 	Initiator string `json:"initiator"`
+	SenderID  int64  `json:"sender_id,omitempty"`
+	TaskID    string `json:"task_id,omitempty"`
 }
 
 // SetApprovalMeta records origin metadata for an approval/payment/memory id.
 func (s *Service) SetApprovalMeta(id, accountID string, chatID int64, initiator string) {
-	b, _ := json.Marshal(approvalMeta{AccountID: accountID, ChatID: chatID, Initiator: initiator})
+	s.SetApprovalMetaFull(id, approvalMeta{AccountID: accountID, ChatID: chatID, Initiator: initiator})
+}
+
+// SetApprovalMetaFull records origin metadata including the
+// originating sender and dispatch task, captured from the calling
+// run's ToolContext at request time — never inferred from whichever
+// run happens to be active later (audit H3).
+func (s *Service) SetApprovalMetaFull(id string, m approvalMeta) {
+	b, _ := json.Marshal(m)
 	_ = s.Store.SetSetting("approval_meta:"+id, string(b))
 }
 

@@ -107,7 +107,6 @@ type Service struct {
 
 	mu        sync.Mutex
 	queues    map[string]*chatQueue
-	active    map[string]activeRun // accountID -> current run (approval origin)
 	grantMu   sync.Mutex
 	grantExec map[string]grantExecRec
 
@@ -138,6 +137,11 @@ type Service struct {
 	DisableDispatcher bool
 	dispatchReg       *dispatch.Registry
 	dispatchMgr       *dispatch.Manager
+	// dispatchSeq counts dispatches per (run, goal-hash) so parallel
+	// same-goal dispatches from one message get distinct idempotency
+	// keys while a retry of the first call still dedupes (M11).
+	dispatchSeqMu sync.Mutex
+	dispatchSeq   map[string]int
 	// Phase 2 selective-reporting state: merge-window batches,
 	// heartbeat loop, proposal-consolidation cadence.
 	reportMu          sync.Mutex
@@ -150,12 +154,6 @@ type Service struct {
 	lastSampled         map[string]time.Time
 	SamplerTickInterval time.Duration
 	UsePolicyDebounce   bool
-}
-
-type activeRun struct {
-	ChatID    int64
-	Initiator string
-	RunID     string
 }
 
 type grantExecRec struct {
@@ -176,31 +174,6 @@ func (s *Service) decisionService() *decision.Service {
 	}
 	s.Decision = &decision.Service{Store: s.Store, Secrets: s.Secrets}
 	return s.Decision
-}
-
-// ActiveChat returns the chat of the account's in-flight run (0 if none).
-// Used to attribute approval/payment origin for chat-scoped grants.
-func (s *Service) ActiveChat(accountID string) int64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.active[accountID].ChatID
-}
-
-func (s *Service) setActive(accountID string, run activeRun) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.active == nil {
-		s.active = map[string]activeRun{}
-	}
-	s.active[accountID] = run
-}
-
-func (s *Service) clearActive(accountID, runID string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.active[accountID].RunID == runID {
-		delete(s.active, accountID)
-	}
 }
 
 type chatQueue struct {
@@ -322,6 +295,17 @@ func (s *Service) OnMessage(msg core.IncomingMessage) {
 	pol := s.policy(msg.AccountID, msg.ChatID)
 	if !msg.IsOperator && (!pol.Found || !pol.Accepted) {
 		return // not an accepted chat: ignore entirely
+	}
+	// Signal-first inbox record (design §5.2, audit M11): a TG
+	// message lands in the dispatch inbox under a (chat,message)
+	// dedupe key before handling, so a redelivered update is
+	// dropped instead of running a second turn. Button callbacks
+	// are exempt (repeated clicks share the message id) and the
+	// flag-off legacy path is unchanged.
+	if done, dup := s.recordTGInbox(msg); dup {
+		return
+	} else if done != nil {
+		defer done()
 	}
 	// Prompt read receipt (✓✓) shortly after receipt; never waits for
 	// the debounce window or the agent run.
@@ -627,7 +611,6 @@ func (s *Service) processSession(msgs []core.IncomingMessage, pol chatPolicy, se
 		return
 	}
 
-	anyOperator := batchHasOperator(msgs)
 	batchIDs := msgIDsOf(msgs)
 	maxID := maxMsgID(msgs)
 	s.releaseHandled(last.AccountID, last.ChatID, batchIDs)
@@ -714,8 +697,12 @@ func (s *Service) processSession(msgs []core.IncomingMessage, pol chatPolicy, se
 		sess.taskSummary = taskSummary
 	}
 
+	// Full access / operator initiator follow the turn target's
+	// identity only (audit H4): an operator message elsewhere in a
+	// debounced group batch is context, it does not upgrade a
+	// member-targeted turn to full access.
 	initiator := "member"
-	if anyOperator {
+	if target.IsOperator {
 		initiator = "operator"
 	}
 	s.humanPresence(ctx, last.AccountID, last.ChatID, maxID)
@@ -740,7 +727,7 @@ func (s *Service) processSession(msgs []core.IncomingMessage, pol chatPolicy, se
 			}
 		case dispatch.RouteDispatch:
 			foreground = true
-			toolAllowlist = dispatch.ForegroundTools
+			toolAllowlist = foregroundToolAllowlist()
 			sessionMode = SessionModeReact
 			hint := foregroundDispatchRules
 			if tasks := s.activeTasksHint(acct.ID, last.ChatID); tasks != "" {
@@ -756,7 +743,7 @@ func (s *Service) processSession(msgs []core.IncomingMessage, pol chatPolicy, se
 			// dispatcher — no extra model call.
 			if sel != nil && !sel.Fallback && sel.DispatchMode == "dispatch" {
 				foreground = true
-				toolAllowlist = dispatch.ForegroundTools
+				toolAllowlist = foregroundToolAllowlist()
 				sessionMode = SessionModeReact
 				hint := foregroundDispatchRules
 				if contextHint != "" {
@@ -778,7 +765,7 @@ func (s *Service) processSession(msgs []core.IncomingMessage, pol chatPolicy, se
 	}
 	_, _ = s.runAgent(ctx, acct, profile, target, pol, runOptions{
 		initiator:           initiator,
-		fullAccess:          pol.FullAccess || anyOperator,
+		fullAccess:          pol.FullAccess || target.IsOperator,
 		batch:               msgs,
 		drainSteering:       drainSteering,
 		sessionID:           sessionID,
@@ -971,6 +958,17 @@ type runOptions struct {
 	// instead of its own model call.
 	toolCategories []string
 	checkpointLLM  func(iter int, content string, toolCalls []string, promptTokens, completionTokens int)
+	// onToolComplete fires after every tool call of this run
+	// (dispatch executor stamps task progress from it, audit M1).
+	onToolComplete func(toolName string, toolErr error)
+	// preIterCheck fires before each model iteration (OnModelStart);
+	// the dispatch executor wires ExecEnv.PreIterCheck here so an
+	// over-budget task pauses before spending another call (M13).
+	preIterCheck func(iter int)
+	// utilityTokenSink receives estimated utility-model spend made
+	// inside this run (compaction summarizer) so the dispatch
+	// executor can charge it to the task ledger (M13).
+	utilityTokenSink func(n int64)
 }
 
 // toolRegistry adapts tools.BuildToolsForQuery to agent.ToolRegistry.
@@ -1121,7 +1119,7 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		TaskID:        opts.taskID,
 		ToolAllowlist: opts.toolAllowlist,
 		Foreground:    opts.foreground,
-		TaskResumed:   opts.taskResumed}
+		TaskResumed:   opts.taskResumed, TaskLeaseOwner: opts.taskLeaseOwner}
 	// Handoff execution + tool narrowing selector injection.
 	depth := opts.handoffDepth
 	deps.HandoffDepth = depth
@@ -1138,8 +1136,8 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	deps.Handoff = func(hctx context.Context, htc core.ToolContext, to, task, bounds, expected string) (string, error) {
 		return s.handoff(hctx, htc, to, task, bounds, expected, depth)
 	}
-	deps.SpawnSubagent = func(sctx context.Context, stc core.ToolContext, task, expected string, readOnly bool) (string, error) {
-		return s.spawnSubagent(sctx, stc, task, expected, readOnly, depth)
+	deps.SpawnSubagent = func(sctx context.Context, stc core.ToolContext, task, expected string, readOnly bool, toolAllowlist []string) (string, error) {
+		return s.spawnSubagent(sctx, stc, task, expected, readOnly, toolAllowlist, depth)
 	}
 	deps.DispatchTask = func(dctx context.Context, dtc core.ToolContext, brief dispatch.Brief, kind string) (string, error) {
 		return s.dispatchTaskTool(dctx, dtc, brief, kind, depth)
@@ -1147,6 +1145,7 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	deps.TaskStatus = s.taskStatusTool
 	deps.TaskCancel = s.taskCancelTool
 	deps.TaskSteer = s.taskSteerTool
+	deps.TaskResume = s.taskResumeTool
 	deps.TaskQuestion = s.taskQuestionTool
 	if s.dispatcherEnabled() {
 		deps.DispatchCursor = func(dctx context.Context, dtc core.ToolContext, req tools.CursorTaskRequest) (string, error) {
@@ -1253,7 +1252,11 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		}
 	}
 	ctx = withToolAvailability(ctx, avail)
-	instruction := s.buildInstructionForTools(acct, msg, pol, cursorHandoffAvailable(core.ToolContext{
+	buildInstr := s.buildInstructionForTools
+	if opts.foreground {
+		buildInstr = s.buildInstructionForeground
+	}
+	instruction := buildInstr(acct, msg, pol, cursorHandoffAvailable(core.ToolContext{
 		Initiator: initiator, FullAccess: opts.fullAccess || msg.IsOperator, ReadOnly: opts.readOnly}), avail, subagentScopeID)
 	if opts.foreground {
 		instruction += "\n\n" + foregroundDispatchRules
@@ -1315,9 +1318,6 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		}
 	}
 
-	s.setActive(acct.ID, activeRun{ChatID: msg.ChatID, Initiator: initiator, RunID: runID})
-	defer s.clearActive(acct.ID, runID)
-
 	prevToolStart, prevToolEnd := deps.OnToolStart, deps.OnToolEnd
 	deps.OnToolStart = func(rID, toolName, argsJSON string) {
 		if rID == runID {
@@ -1330,6 +1330,9 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 	deps.OnToolEnd = func(rID, toolName, argsJSON, result string, toolErr error, durMS int64) {
 		if rID == runID {
 			s.noteToolEnd(runID, toolName)
+			if opts.onToolComplete != nil {
+				opts.onToolComplete(toolName, toolErr)
+			}
 		}
 		if prevToolEnd != nil {
 			prevToolEnd(rID, toolName, argsJSON, result, toolErr, durMS)
@@ -1355,6 +1358,9 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		deps.OnToolEnd = func(rID, toolName, argsJSON, result string, toolErr error, durMS int64) {
 			if rID != runID {
 				return
+			}
+			if opts.onToolComplete != nil {
+				opts.onToolComplete(toolName, toolErr)
 			}
 			iter := int(currentIter.Load())
 			summary := result
@@ -1421,7 +1427,13 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 			Immediate: delegateImmediate, Candidate: delegateCandidate},
 		ContextTokenLimit: limit,
 		Summarize: func(sctx context.Context, text string) (string, error) {
-			return s.generateUtility(sctx, acct, letta.SelfSummarizerSystemPrompt, text)
+			out, err := s.generateUtility(sctx, acct, letta.SelfSummarizerSystemPrompt, text)
+			if opts.utilityTokenSink != nil {
+				// generateUtility exposes no provider usage; charge
+				// the runes/2 estimate of prompt+reply (M13).
+				opts.utilityTokenSink(int64(EstimateTokens(letta.SelfSummarizerSystemPrompt + text + out)))
+			}
+			return out, err
 		},
 		OnPreEvictionSave: func(sctx context.Context, evicting []*agent.Message) {
 			s.preEvictionSaveMessages(sctx, acct, msg.ChatID, msg.ChatType, evicting)
@@ -1494,6 +1506,16 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 			hooks.OnModelStart = func(_ context.Context, iter int, msgCount int) {
 				currentIter.Store(int32(iter))
 			}
+		}
+	}
+	if opts.preIterCheck != nil {
+		prevOnModelStart := hooks.OnModelStart
+		hooks.OnModelStart = func(mctx context.Context, iter int, msgCount int) {
+			if prevOnModelStart != nil {
+				prevOnModelStart(mctx, iter, msgCount)
+			}
+			currentIter.Store(int32(iter))
+			opts.preIterCheck(iter)
 		}
 	}
 	if cursorOutcomeTestHook != nil {
@@ -1785,6 +1807,10 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		replyTo := 0
 		if msg.MsgID > 0 && (msg.ChatType != "private" || msg.ReplyToID > 0 || msg.Mentioned) {
 			replyTo = msg.MsgID
+		} else if msg.MsgID == 0 && msg.ReplyToID > 0 {
+			// Synthetic foreground notice (single-task handoff):
+			// quote the origin message the brief recorded (M5).
+			replyTo = msg.ReplyToID
 		}
 		// Agent replies to incoming chat messages are paced like a
 		// person typing; routine/scheduled posts are not.
@@ -2248,17 +2274,24 @@ func (s *Service) NotifyOperator(ctx context.Context, accountID, text string) er
 	return nil
 }
 
-// RequestApproval records a pending approval and notifies the operator
+// RequestApproval records a pending approval (bound to the calling
+// run tc: account/chat/sender/task) and notifies the operator
 // with the tiered-approval card. If a chat/always grant already covers
 // kind+pattern, it auto-approves instead: sudo executes immediately
 // (audit-first, grant hit audited, output returned to the model via the
 // error channel so it does not re-run; identical re-runs within 90s are
 // deduped), other kinds get an already-approved approval row.
-func (s *Service) RequestApproval(ctx context.Context, accountID, kind, payload string) (string, error) {
-	chatID := s.ActiveChat(accountID)
+func (s *Service) RequestApproval(ctx context.Context, tc core.ToolContext, kind, payload string) (string, error) {
+	// Origin binding comes from the calling run's ToolContext
+	// (audit H3): with parallel chats/tasks there is no single
+	// "active chat" to infer from, and inferring one could bind a
+	// chat-scoped grant to — or auto-approve under — the wrong chat.
+	accountID, chatID := tc.AccountID, tc.ChatID
+	meta := approvalMeta{AccountID: accountID, ChatID: chatID,
+		Initiator: tc.Initiator, SenderID: tc.SenderID, TaskID: tc.TaskID}
 	pattern := PatternFor(kind, payload)
 	if s.CheckGrant(accountID, chatID, kind, pattern) {
-		s.GrantHitAudit(accountID, "operator", kind, pattern, "auto-approved: "+payload)
+		s.GrantHitAudit(accountID, "operator", kind, pattern, "auto-approved: "+payload, tc.TaskID)
 		if kind == "sudo" {
 			key := accountID + "|" + payload
 			s.grantMu.Lock()
@@ -2270,7 +2303,7 @@ func (s *Service) RequestApproval(ctx context.Context, accountID, kind, payload 
 				return "", fmt.Errorf("grant 已自動核准並執行（勿重跑），輸出：\n%s", rec.output)
 			}
 			s.grantMu.Unlock()
-			auditID := s.Store.AuditIntent(accountID, "operator", "sudo_grant_exec", payload)
+			auditID := s.Store.AuditIntentTask(accountID, "operator", "sudo_grant_exec", payload, tc.TaskID)
 			out, runErr := runApprovedSudo(ctx, payload)
 			errText := ""
 			if runErr != nil {
@@ -2291,7 +2324,8 @@ func (s *Service) RequestApproval(ctx context.Context, accountID, kind, payload 
 		if err != nil {
 			return "", err
 		}
-		s.SetApprovalMeta(id, accountID, chatID, "grant")
+		meta.Initiator = "grant"
+		s.SetApprovalMetaFull(id, meta)
 		return id, nil
 	}
 	id := secrets.NewID()
@@ -2300,7 +2334,13 @@ func (s *Service) RequestApproval(ctx context.Context, accountID, kind, payload 
 	if err != nil {
 		return "", err
 	}
-	s.SetApprovalMeta(id, accountID, chatID, "")
+	s.SetApprovalMetaFull(id, meta)
+	auditInit := tc.Initiator
+	if tc.Foreground || auditInit == "" {
+		auditInit = "dispatch"
+	}
+	s.Store.AuditTask(accountID, auditInit, "approval_requested",
+		fmt.Sprintf("kind=%s pattern=%s id=%s chat=%d", kind, pattern, id, chatID), "", "", tc.TaskID)
 	_ = s.NotifyOperator(ctx, accountID, confirmationCard(kind, id, payload))
 	return id, nil
 }
@@ -2371,6 +2411,10 @@ func (s *Service) sendTimeoutFallback(turnCtx context.Context, acct *Account, ms
 		replyTo := 0
 		if msg.MsgID > 0 && (msg.ChatType != "private" || msg.ReplyToID > 0 || msg.Mentioned) {
 			replyTo = msg.MsgID
+		} else if msg.MsgID == 0 && msg.ReplyToID > 0 {
+			// Synthetic foreground notice (single-task handoff):
+			// quote the origin message the brief recorded (M5).
+			replyTo = msg.ReplyToID
 		}
 		sentID = s.sendBubblesPaced(fctx, acct.ID, msg.ChatID, notice, replyTo, false)
 	}
@@ -2394,6 +2438,10 @@ func (s *Service) sendFailureFallback(acct *Account, msg core.IncomingMessage, p
 		replyTo := 0
 		if msg.MsgID > 0 && (msg.ChatType != "private" || msg.ReplyToID > 0 || msg.Mentioned) {
 			replyTo = msg.MsgID
+		} else if msg.MsgID == 0 && msg.ReplyToID > 0 {
+			// Synthetic foreground notice (single-task handoff):
+			// quote the origin message the brief recorded (M5).
+			replyTo = msg.ReplyToID
 		}
 		sentID = s.sendBubblesPaced(fctx, acct.ID, msg.ChatID, failureFallbackNotice, replyTo, false)
 	}

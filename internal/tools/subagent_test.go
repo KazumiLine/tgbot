@@ -13,7 +13,7 @@ func TestRunSubagentToolBoundaries(t *testing.T) {
 	var gotReadOnly bool
 	d := &Deps{
 		HandoffDepth: 0,
-		SpawnSubagent: func(ctx context.Context, tc core.ToolContext, task, expected string, readOnly bool) (string, error) {
+		SpawnSubagent: func(ctx context.Context, tc core.ToolContext, task, expected string, readOnly bool, toolAllowlist []string) (string, error) {
 			gotReadOnly = readOnly
 			return `{"job_id":"sub_1","status":"running"}`, nil
 		},
@@ -39,7 +39,7 @@ func TestRunSubagentToolBoundaries(t *testing.T) {
 	// Depth >= 3 is refused.
 	dDeep := &Deps{
 		HandoffDepth: 3,
-		SpawnSubagent: func(ctx context.Context, tc core.ToolContext, task, expected string, readOnly bool) (string, error) {
+		SpawnSubagent: func(ctx context.Context, tc core.ToolContext, task, expected string, readOnly bool, toolAllowlist []string) (string, error) {
 			t.Fatal("should not spawn at depth 3")
 			return "", nil
 		},

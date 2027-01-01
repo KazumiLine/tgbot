@@ -20,11 +20,19 @@ const (
 	SamplingModeInterval    = "interval"
 	SamplingModeMentionOnly = "mention_only"
 
-	DefaultSamplingMode          = SamplingModeRealtime
-	DefaultSamplingIntervalMin   = 5
-	DefaultDebounceSec           = 5
-	DefaultLookbackCount         = 20
-	DefaultMaxConcurrentSessions = 2
+	DefaultSamplingMode        = SamplingModeRealtime
+	DefaultSamplingIntervalMin = 5
+	DefaultDebounceSec         = 5
+	DefaultLookbackCount       = 20
+	// DefaultMaxConcurrentSessions is 1: per-chat foreground
+	// single-writer by default (dispatcher design §9, audit M15) —
+	// one foreground turn per chat at a time; background subagents
+	// still run in parallel and their delivery is serialized.
+	// An operator may explicitly raise it per chat
+	// (max_concurrent_sessions) or globally
+	// (chat_default_max_concurrent_sessions, 1..10) to opt back
+	// into parallel independent sessions for that chat.
+	DefaultMaxConcurrentSessions = 1
 	DefaultSamplerTickInterval   = 30 * time.Second
 )
 

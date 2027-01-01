@@ -144,12 +144,18 @@ func TestPhase3StaleSteerFirstTick(t *testing.T) {
 		Kind: dispatch.KindSubagent, Title: "長任務",
 		Brief: dispatch.Brief{Goal: "長任務", DoneCriteria: "done"}, DeliveryMode: "wake",
 	})
-	if _, ok, _ := reg.ClaimTask(task.ID, 10, time.Hour); !ok {
+	claimed, ok, _ := reg.ClaimTask(task.ID, 10, time.Hour)
+	if !ok {
 		t.Fatal("claim")
 	}
-	staleAt := time.Now().Add(-30 * time.Minute).UTC().Format(time.RFC3339)
-	_, _ = svc.Store.DB().Exec(`UPDATE agent_tasks SET updated_at=? WHERE id=?`, staleAt, task.ID)
-	res := svc.heartbeatTick(time.Now())
+	// progress_at basis (audit M1): stamp real progress through the
+	// production path, then inject a clock 31m later. No backdating
+	// updated_at — lease renewals must not mask staleness, and the
+	// scan keys on progress_at.
+	if err := reg.UpdateProgress(task.ID, claimed.LeaseOwner, "started: attempt 1"); err != nil {
+		t.Fatal(err)
+	}
+	res := svc.heartbeatTick(time.Now().Add(31 * time.Minute))
 	if res == nil || len(res.StaleSteered) != 1 || len(res.StaleNotified) != 0 {
 		t.Fatalf("tick res=%+v", res)
 	}
@@ -184,7 +190,7 @@ func TestPhase3TaintApproveFlow(t *testing.T) {
 	payload := pattern + " :: 本對話讀過私人資料（wallet），tg_send_message 要對外傳送，需操作者核准。"
 	_, _ = svc.Store.DB().Exec(`INSERT INTO approvals(id,kind,payload,status,created_at)
 		VALUES('taint1','taint',?,'pending',?)`, payload, time.Now().UTC().Format(time.RFC3339))
-	svc.SetApprovalMeta("taint1", "a1", 100, "subagent")
+	svc.SetApprovalMetaFull("taint1", approvalMeta{AccountID: "a1", ChatID: 100, Initiator: "subagent", TaskID: task.ID})
 	tc := operatorTC()
 	tc.TaskID = task.ID
 	tc.Initiator = "subagent"
@@ -201,10 +207,16 @@ func TestPhase3TaintApproveFlow(t *testing.T) {
 	if !svc.handleOperatorCommand(msg) {
 		t.Fatal("approve not handled")
 	}
-	if !svc.ConsumeTaintOnce("a1", pattern) {
+	if svc.ConsumeTaintOnce("a1", 999, task.ID, pattern) {
+		t.Fatal("once token spent from another chat")
+	}
+	if svc.ConsumeTaintOnce("a1", 100, "sub_other", pattern) {
+		t.Fatal("once token spent by another task")
+	}
+	if !svc.ConsumeTaintOnce("a1", 100, task.ID, pattern) {
 		t.Fatal("once token not minted")
 	}
-	if svc.ConsumeTaintOnce("a1", pattern) {
+	if svc.ConsumeTaintOnce("a1", 100, task.ID, pattern) {
 		t.Fatal("once token reused")
 	}
 	if svc.CheckGrant("a1", 100, "taint", pattern) {

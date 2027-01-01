@@ -45,7 +45,7 @@ const (
 type WalletIface interface {
 	ListWalletsJSON() (string, error)
 	BalancesJSON(ctx context.Context, walletID string) (string, error)
-	ProposeJSON(ctx context.Context, walletID, asset, to, amount, initiator string) (string, error)
+	ProposeJSON(ctx context.Context, walletID, asset, to, amount, initiator string, chatID int64, taskID string) (string, error)
 }
 
 type ScheduleIface interface {
@@ -118,13 +118,16 @@ type Deps struct {
 	HandoffDepth int
 	// SpawnSubagent launches a non-blocking background subagent for this
 	// account/chat (pipeline injects). Nil = unavailable.
-	SpawnSubagent func(ctx context.Context, tc core.ToolContext, task, expected string, readOnly bool) (string, error)
+	SpawnSubagent func(ctx context.Context, tc core.ToolContext, task, expected string, readOnly bool, toolAllowlist []string) (string, error)
 	// DispatchTask / TaskStatus / TaskCancel / TaskSteer are the
 	// foreground dispatcher tools (pipeline injects; nil = unavailable).
 	DispatchTask func(ctx context.Context, tc core.ToolContext, brief dispatch.Brief, kind string) (string, error)
 	TaskStatus   func(ctx context.Context, tc core.ToolContext, taskID string) (string, error)
 	TaskCancel   func(ctx context.Context, tc core.ToolContext, taskID, reason string) (string, error)
 	TaskSteer    func(ctx context.Context, tc core.ToolContext, taskID, text string) (string, error)
+	// TaskResume requeues a paused/failed-transient task (pipeline
+	// injects; ownership checked there like task_cancel/task_steer).
+	TaskResume func(ctx context.Context, tc core.ToolContext, taskID string, extraTokenBudget int64, extraAttempts int, force bool) (string, error)
 	// TaskQuestion parks a background task in waiting_input (approval=false)
 	// or waiting_approval (approval=true) instead of blocking a goroutine.
 	TaskQuestion func(ctx context.Context, tc core.ToolContext, question string, options []string, approval bool) (string, error)
@@ -149,7 +152,7 @@ type Deps struct {
 	// RequestApproval records a pending approval (sudo/memory) and notifies operator.
 	// The payload must contain a comparable pattern (for sudo: the
 	// command verbatim) so approval grants can match future calls.
-	RequestApproval func(ctx context.Context, accountID, kind, payload string) (string, error)
+	RequestApproval func(ctx context.Context, tc core.ToolContext, kind, payload string) (string, error)
 	// MemoryGrant reports whether an approval grant auto-approves a
 	// memory proposal of this scope (pipeline.CheckGrant wiring).
 	MemoryGrant func(accountID string, chatID int64, scope string) bool
@@ -157,8 +160,10 @@ type Deps struct {
 	// covers this exact external-send pattern (taint.go).
 	TaintGrant func(accountID string, chatID int64, pattern string) bool
 	// TaintOnceConsume consumes a one-time taint approval token for
-	// the pattern if present and unexpired.
-	TaintOnceConsume func(accountID, pattern string) bool
+	// the pattern if present and unexpired. The token is bound to the
+	// originating chat (and task, when the approval came from a
+	// background task): another chat/task cannot spend it.
+	TaintOnceConsume func(accountID string, chatID int64, taskID, pattern string) bool
 	// ParkTaskForApproval parks the background task owning this run
 	// in waiting_approval linked to the approval id, so the
 	// operator's approve/deny signals it (taint gate).
@@ -619,7 +624,7 @@ func ExecuteMulti(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, 
 		}
 		return &schema.ToolResult{Parts: []schema.ToolOutputPart{{Type: schema.ToolPartTypeText, Text: out}}}, nil
 	}
-	initiator := normalizeInitiator(tc.Initiator)
+	initiator := auditInitiator(tc, spec.Name)
 	var intentID int64
 	if d.Store != nil {
 		intentID = d.Store.AuditIntentTask(tc.AccountID, initiator, spec.Name, string(args), tc.TaskID)
@@ -643,6 +648,9 @@ func ExecuteMulti(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, 
 }
 
 func executeMultiInner(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, args json.RawMessage) (*schema.ToolResult, error) {
+	if subagentDirectSendBlocked(tc, spec.Name) {
+		return nil, fmt.Errorf("tool %s blocked: %s", spec.Name, subagentDirectSendErr)
+	}
 	if !toolAllowedByAllowlist(tc, spec.Name) {
 		return nil, fmt.Errorf("tool %s is not in this run's tool allowlist", spec.Name)
 	}
@@ -718,6 +726,39 @@ func normalizeInitiator(initiator string) string {
 	}
 }
 
+// auditInitiator maps a run to its audit initiator_kind. Foreground
+// dispatcher runs and the dispatch tools themselves are recorded as
+// initiator=dispatch (design §9), never as the person whose message
+// triggered the foreground turn.
+func auditInitiator(tc core.ToolContext, toolName string) string {
+	if tc.Foreground {
+		return "dispatch"
+	}
+	switch toolName {
+	case "dispatch_task", "task_status", "task_cancel", "task_steer", "task_resume":
+		return "dispatch"
+	}
+	return normalizeInitiator(tc.Initiator)
+}
+
+// subagentDirectSendBlocked reports whether a background subagent run
+// must not use this tool: subagents never message chats directly
+// (agents-as-tools, design §0.2) — results return via handoff and the
+// foreground decides what to send. Applies even with full_access and
+// even when the tool was allowlisted explicitly.
+func subagentDirectSendBlocked(tc core.ToolContext, name string) bool {
+	if !isSubagentRun(tc) {
+		return false
+	}
+	switch name {
+	case "tg_send_message", "tg_send_photo", "tg_send_document", "tg_send_poll", "send_buttons":
+		return true
+	}
+	return false
+}
+
+const subagentDirectSendErr = "background subagents cannot send Telegram messages directly; return the result via handoff and let the foreground send it"
+
 // categoryAllowed is the full-access gate. Non-chat categories need
 // a full-access chat or an operator/routine initiator. Heartbeat
 // has NO gateway privilege: the pipeline decides via FullAccess.
@@ -756,7 +797,7 @@ func normalizeGatewayArgs(spec Spec, args json.RawMessage) json.RawMessage {
 // same way.
 func Execute(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, args json.RawMessage) (string, error) {
 	args = normalizeGatewayArgs(spec, args)
-	initiator := normalizeInitiator(tc.Initiator)
+	initiator := auditInitiator(tc, spec.Name)
 	var intentID int64
 	if d.Store != nil {
 		intentID = d.Store.AuditIntentTask(tc.AccountID, initiator, spec.Name, string(args), tc.TaskID)
@@ -803,6 +844,9 @@ func Execute(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, args 
 }
 
 func executeInner(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, args json.RawMessage) (string, error) {
+	if subagentDirectSendBlocked(tc, spec.Name) {
+		return "", fmt.Errorf("tool %s blocked: %s", spec.Name, subagentDirectSendErr)
+	}
 	// Read-only (proactive) runs: strictly read-only tools, even
 	// with FullAccess.
 	if !toolAllowedByAllowlist(tc, spec.Name) {
@@ -980,7 +1024,10 @@ func fullCatalog(d *Deps, tc core.ToolContext) []Spec {
 }
 
 // toolAllowedByAllowlist enforces a per-run tool allowlist (foreground
-// dispatcher / subagent brief). Empty allowlist = no restriction.
+// dispatcher / subagent brief). Empty allowlist = no restriction for
+// direct/foreground runs; subagent dispatch always fills a non-empty
+// default minimal set (pipeline.dispatchToolAllowlist), so an empty
+// list never means "all tools" for a background task.
 func toolAllowedByAllowlist(tc core.ToolContext, name string) bool {
 	if len(tc.ToolAllowlist) == 0 {
 		return true
@@ -997,6 +1044,9 @@ func toolAllowedByAllowlist(tc core.ToolContext, name string) bool {
 func visibleSpecs(tc core.ToolContext, specs []Spec) []Spec {
 	var out []Spec
 	for _, spec := range specs {
+		if subagentDirectSendBlocked(tc, spec.Name) {
+			continue
+		}
 		if !toolAllowedByAllowlist(tc, spec.Name) {
 			continue
 		}

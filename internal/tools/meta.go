@@ -223,6 +223,15 @@ func askPersonSpec() Spec {
 		Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
 			// Background dispatch task: park in waiting_input instead of
 			// blocking a goroutine polling for the answer (§5.4).
+			// Known difference (audit M8, recorded for the design
+			// doc): a routine/scheduled run has no dispatch-task
+			// identity or resume entry point, so its ask_person
+			// still blocks polling below (max 1800s). Parking it
+			// properly means migrating routine execution itself
+			// onto dispatch tasks (checkpoint carry-over, goal
+			// judging, scheduler completion semantics) — a larger
+			// change than this audit fix; dispatch-task runs
+			// already park.
 			if tc.TaskID != "" && d.TaskQuestion != nil {
 				var in struct {
 					Options []string `json:"options"`

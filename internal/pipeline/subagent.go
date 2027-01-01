@@ -10,6 +10,7 @@ import (
 	"tgagent/internal/core"
 	"tgagent/internal/dispatch"
 	"tgagent/internal/secrets"
+	"tgagent/internal/tools"
 )
 
 const (
@@ -19,17 +20,18 @@ const (
 )
 
 type subagentJob struct {
-	id         string
-	accountID  string
-	chatID     int64
-	chatType   string
-	senderID   int64
-	senderName string
-	fullAccess bool
-	readOnly   bool
-	depth      int
-	task       string
-	expected   string
+	id            string
+	accountID     string
+	chatID        int64
+	chatType      string
+	senderID      int64
+	senderName    string
+	fullAccess    bool
+	readOnly      bool
+	depth         int
+	task          string
+	expected      string
+	toolAllowlist []string
 }
 
 type subagentManager struct {
@@ -97,26 +99,30 @@ func (s *Service) ShutdownSubagents() {
 // enabled (default) the task is persisted first, fed a context pack instead
 // of the full chat history, and delivered back as a handoff; with the
 // feature flag off it uses the legacy in-memory path below.
-func (s *Service) spawnSubagent(ctx context.Context, tc core.ToolContext, task, expected string, readOnly bool, parentDepth int) (string, error) {
+func (s *Service) spawnSubagent(ctx context.Context, tc core.ToolContext, task, expected string, readOnly bool, toolAllowlist []string, parentDepth int) (string, error) {
 	if parentDepth >= maxSubagentNestingDepth {
 		return "", fmt.Errorf("subagent refused: maximum nesting depth (%d) reached", maxSubagentNestingDepth)
 	}
 	if s.dispatcherEnabled() {
 		brief := dispatch.Brief{
-			Goal:         task,
-			DoneCriteria: expected,
-			ReadOnly:     readOnly || tc.ReadOnly,
-			FullAccess:   tc.FullAccess && !readOnly && !tc.ReadOnly,
+			Goal:          task,
+			DoneCriteria:  expected,
+			ReadOnly:      readOnly || tc.ReadOnly,
+			FullAccess:    tc.FullAccess && !readOnly && !tc.ReadOnly,
+			ToolAllowlist: toolAllowlist,
 		}
+		// Brief completeness is AND (goal + done_criteria +
+		// output_format); run_subagent's expected output fills both.
 		if brief.DoneCriteria == "" {
-			brief.OutputFormat = "摘要回報：做了什麼、結果、產出物引用、未完成或風險"
+			brief.DoneCriteria = "完成任務並回報結果"
 		}
+		brief.OutputFormat = "摘要回報：做了什麼、結果、產出物引用、未完成或風險"
 		return s.dispatchTaskTool(ctx, tc, brief, "subagent", parentDepth)
 	}
-	return s.spawnSubagentLegacy(tc, task, expected, readOnly, parentDepth)
+	return s.spawnSubagentLegacy(tc, task, expected, readOnly, toolAllowlist, parentDepth)
 }
 
-func (s *Service) spawnSubagentLegacy(tc core.ToolContext, task, expected string, readOnly bool, parentDepth int) (string, error) {
+func (s *Service) spawnSubagentLegacy(tc core.ToolContext, task, expected string, readOnly bool, toolAllowlist []string, parentDepth int) (string, error) {
 	effectiveReadOnly := readOnly || tc.ReadOnly
 	effectiveFullAccess := !effectiveReadOnly && tc.FullAccess
 
@@ -132,6 +138,11 @@ func (s *Service) spawnSubagentLegacy(tc core.ToolContext, task, expected string
 		depth:      parentDepth + 1,
 		task:       task,
 		expected:   expected,
+		// The flag-off legacy path gets the same default minimal
+		// set / escape-hatch merge as dispatched tasks (audit H2):
+		// inheriting full_access never means inheriting all tools.
+		toolAllowlist: tools.MergeSubagentAllowlist(
+			toolAllowlist, effectiveReadOnly, effectiveFullAccess, parentDepth+1),
 	}
 
 	mgr := s.getSubagentManager()
@@ -241,6 +252,7 @@ func (s *Service) executeSubagentJob(baseCtx context.Context, job *subagentJob) 
 		suppressSend:   true,
 		skipLearning:   true,
 		handoffDepth:   job.depth,
+		toolAllowlist:  job.toolAllowlist,
 	})
 	s.deliverSubagentResult(job, out, runErr)
 }

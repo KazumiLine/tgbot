@@ -47,6 +47,74 @@ func proposeMemoryAsSubagent(d *Deps, tc core.ToolContext, scope, content string
 	return fmt.Sprintf("proposal pending id=%s (background subagent memory writes need approval and cannot supersede approved values)", lt.ID), nil
 }
 
+// EscapeHatchTools are the read-only lookup tools every subagent
+// allowlist carries (design §4.2): when the context pack omitted
+// something, the subagent can search it back instead of guessing.
+// All are CatChat read-only, so merging them never trips the dispatch
+// guard for non-full-access or read-only tasks.
+var EscapeHatchTools = []string{
+	"memory_search", "history_search", "archival_memory_search", "tool_result_read",
+}
+
+// DefaultSubagentAllowlist is the minimal tool set a background task
+// gets when the brief did not specify an allowlist (design §9:
+// 預設最小集). An empty allowlist must never mean "all tools" for a
+// subagent. Deliberately excluded by default (the foreground can
+// allowlist them explicitly when the task needs them and the parent
+// holds full access): wallet/payment, browser, cursor_task,
+// message_bot, schedule_*, person_upsert/delete, vault, and every
+// tg_send_* (subagents never message chats directly; the gateway
+// blocks those regardless of allowlist).
+func DefaultSubagentAllowlist(readOnly, fullAccess bool, depth int) []string {
+	out := append([]string{}, EscapeHatchTools...)
+	out = append(out,
+		"web_search", "web_fetch", "skill_read", "search_tools",
+		"person_get", "person_list", "task_status",
+		"open_files", "grep_files", "semantic_search_files",
+	)
+	if readOnly {
+		return out
+	}
+	out = append(out,
+		"task_question", "task_approval_request", "call_tool",
+		"memory_propose", "archival_memory_insert",
+		"core_memory_append", "core_memory_replace", "human_memory_update",
+	)
+	if depth < 2 {
+		out = append(out, "dispatch_task", "run_subagent", "task_cancel", "task_steer", "task_resume")
+	}
+	if fullAccess {
+		out = append(out,
+			"bash", "file_read", "file_list", "file_write", "code_lookup",
+			"tg_history", "tg_search", "tg_dialogs", "tg_download_media",
+		)
+	}
+	return out
+}
+
+// MergeSubagentAllowlist returns the effective allowlist for a
+// dispatched task: the brief's list when specified (with the
+// read-only escape hatch force-merged), else the default minimal
+// set for the task's privilege level.
+func MergeSubagentAllowlist(specified []string, readOnly, fullAccess bool, depth int) []string {
+	if len(specified) == 0 {
+		return DefaultSubagentAllowlist(readOnly, fullAccess, depth)
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, name := range append(append([]string{}, specified...), EscapeHatchTools...) {
+		// Direct-send tools are never part of a subagent allowlist,
+		// even when specified explicitly (gateway blocks them too).
+		if name == "" || seen[name] || subagentDirectSendBlocked(
+			core.ToolContext{Initiator: "subagent"}, name) {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out
+}
+
 func dispatchSpecs() []Spec {
 	return []Spec{
 		{
@@ -54,7 +122,9 @@ func dispatchSpecs() []Spec {
 			Category: CatChat,
 			Desc: "Dispatch a durable background task to a subagent (kind=subagent) or Cursor (kind=cursor) and return immediately with a task_id. " +
 				"Use for multi-step, long-running or parallelizable work so the foreground stays responsive; the result returns automatically as a handoff. " +
-				"The brief must be self-contained: goal, done_criteria or output_format are required. After dispatching, ack briefly and end your turn — do not claim the work is done.",
+				"The brief must be self-contained: goal, done_criteria and output_format are all required. kind=cursor requires a full-access parent chat. " +
+				"Without tool_allowlist the subagent gets a default minimal tool set (no wallet/browser/cursor/tg_send); specify tool_allowlist explicitly when it needs more. " +
+				"After dispatching, ack briefly and end your turn; do not claim the work is done.",
 			Schema: objSchema(
 				`"goal":`+strProp("self-contained task goal for the background subagent")+
 					`,"title":`+strProp("short task title")+
@@ -69,7 +139,7 @@ func dispatchSpecs() []Spec {
 					`,"token_budget":`+intProp("per-task token budget (default 60000)")+
 					`,"timeout_minutes":`+intProp("task timeout in minutes (max 60)")+
 					`,"notify":`+boolProp("user explicitly said 做完告訴我: report immediately, bypass merge window/quiet hours"),
-				"goal",
+				"goal", "done_criteria", "output_format",
 			),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
 				if d.DispatchTask == nil {
@@ -144,6 +214,27 @@ func dispatchSpecs() []Spec {
 					return "", fmt.Errorf("task_steer unavailable in this runtime")
 				}
 				return d.TaskSteer(ctx, tc, strings.TrimSpace(argStr(args, "task_id")), strings.TrimSpace(argStr(args, "text")))
+			},
+		},
+		{
+			Name:     "task_resume",
+			Category: CatChat,
+			Desc: "Resume a paused background dispatch task (budget/retry exhausted) or a failed task whose error was transient, from its last checkpoint. " +
+				"extra_token_budget appends to the task token budget (budget-paused tasks need this or they pause again). " +
+				"force=true also resumes a permanently-failed task. Only the task owner (same chat/sender, or the operator) may resume it.",
+			Schema: objSchema(
+				`"task_id":`+strProp("task id to resume")+
+					`,"extra_token_budget":`+intProp("tokens to add to the task budget")+
+					`,"extra_attempts":`+intProp("extra attempts to grant beyond the current cap")+
+					`,"force":`+boolProp("resume even if the failure was permanent"),
+				"task_id",
+			),
+			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+				if d.TaskResume == nil {
+					return "", fmt.Errorf("task_resume unavailable in this runtime")
+				}
+				return d.TaskResume(ctx, tc, strings.TrimSpace(argStr(args, "task_id")),
+					argInt(args, "extra_token_budget"), int(argInt(args, "extra_attempts")), argBool(args, "force"))
 			},
 		},
 		{

@@ -20,7 +20,8 @@ func subagentSpecs() []Spec {
 			Schema: objSchema(
 				`"task":`+strProp("Clear, self-contained task description for the background subagent")+
 					`,"expected":`+strProp("Expected output format or deliverable")+
-					`,"read_only":`+boolProp("If true, restrict subagent to read-only tools (always true when parent run is read-only)"),
+					`,"read_only":`+boolProp("If true, restrict subagent to read-only tools (always true when parent run is read-only)")+
+					`,"tool_allowlist":{"type":"array","items":{"type":"string"},"description":"optional explicit tool allowlist; without it the subagent gets a default minimal set (no wallet/browser/cursor/tg_send), even when inheriting full access"}`,
 				"task",
 			),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
@@ -36,7 +37,7 @@ func subagentSpecs() []Spec {
 				}
 				expected := strings.TrimSpace(argStr(args, "expected"))
 				readOnly := argBool(args, "read_only") || tc.ReadOnly
-				return d.SpawnSubagent(ctx, tc, task, expected, readOnly)
+				return d.SpawnSubagent(ctx, tc, task, expected, readOnly, argStrSlice(args, "tool_allowlist"))
 			},
 		},
 	}

@@ -123,7 +123,8 @@ CREATE TABLE IF NOT EXISTS approvals(
 CREATE TABLE IF NOT EXISTS approval_grants(
  id TEXT PRIMARY KEY, account_id TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT '',
  scope TEXT NOT NULL DEFAULT '', chat_id INTEGER NOT NULL DEFAULT 0,
- pattern TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
+ pattern TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+ expires_at TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS handoff_grants(
  id TEXT PRIMARY KEY, from_account_id TEXT NOT NULL, to_account_id TEXT NOT NULL,
  enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL);
@@ -246,6 +247,9 @@ func (s *Store) migrate() error {
 		{"agent_jobs", "parent_job_id", `ALTER TABLE agent_jobs ADD COLUMN parent_job_id TEXT NOT NULL DEFAULT ''`},
 		{"agent_jobs", "task_id", `ALTER TABLE agent_jobs ADD COLUMN task_id TEXT NOT NULL DEFAULT ''`},
 		{"audit_logs", "task_id", `ALTER TABLE audit_logs ADD COLUMN task_id TEXT NOT NULL DEFAULT ''`},
+		// Scoped-grant expiry (audit M18): '' = no expiry (legacy rows
+		// and non-taint tiered grants); taint grants get a deadline.
+		{"approval_grants", "expires_at", `ALTER TABLE approval_grants ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''`},
 	} {
 		if err := s.ensureColumn(c.table, c.column, c.ddl); err != nil {
 			return fmt.Errorf("migrate %s.%s: %w", c.table, c.column, err)
@@ -319,9 +323,22 @@ func truncateAudit(s string) string {
 // the error text, if any, is kept in the error column). Prefer
 // AuditIntent+AuditFinish (audit-first) for new call sites.
 func (s *Store) Audit(accountID, initiator, tool, args, result, errText string) {
-	_, _ = s.db.Exec(`INSERT INTO audit_logs(account_id,initiator,tool,args,result,error,status,created_at)
-		VALUES(?,?,?,?,?,?,'done',?)`, accountID, initiator, tool, truncateAudit(args),
-		truncateAudit(result), errText, Now())
+	s.AuditTask(accountID, initiator, tool, args, result, errText, "")
+}
+
+// AuditTask is Audit stamped with the dispatch task id that owns the
+// call (empty for foreground/direct runs), so taint/grant/direct-send
+// records join the task tree in audit_logs (design §9).
+func (s *Store) AuditTask(accountID, initiator, tool, args, result, errText, taskID string) {
+	_, err := s.db.Exec(`INSERT INTO audit_logs(account_id,initiator,tool,args,result,error,status,created_at,task_id)
+		VALUES(?,?,?,?,?,?,'done',?,?)`, accountID, initiator, tool, truncateAudit(args),
+		truncateAudit(result), errText, Now(), taskID)
+	if err != nil {
+		// Pre-migration database without task_id: fall back unstamped.
+		_, _ = s.db.Exec(`INSERT INTO audit_logs(account_id,initiator,tool,args,result,error,status,created_at)
+			VALUES(?,?,?,?,?,?,'done',?)`, accountID, initiator, tool, truncateAudit(args),
+			truncateAudit(result), errText, Now())
+	}
 }
 
 // AuditIntent writes the audit row BEFORE a tool runs

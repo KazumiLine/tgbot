@@ -95,7 +95,7 @@ func TestBackgroundSubagentConcurrencyCapAndDelivery(t *testing.T) {
 	tc := core.ToolContext{AccountID: "a1", ChatID: 100, ChatType: "private", SenderID: 100, SenderName: "Boss", FullAccess: true}
 	var statuses []string
 	for i := 0; i < 4; i++ {
-		out, err := svc.spawnSubagent(context.Background(), tc, "do background work", "summary", true, 0)
+		out, err := svc.spawnSubagent(context.Background(), tc, "do background work", "summary", true, nil, 0)
 		if err != nil {
 			t.Fatalf("spawn %d: %v", i, err)
 		}

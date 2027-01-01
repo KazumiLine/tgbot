@@ -28,11 +28,11 @@ import (
 //   taint_lite_enabled=0            disable the taint gate
 
 func (s *Service) proactiveEnabled() bool {
-	return s.Store != nil && s.Store.GetSetting("dispatch_proactive_enabled") == "1"
+	return s.dispatchSettingBool("dispatch_proactive_enabled", false)
 }
 
 func (s *Service) staleSteerFirst() bool {
-	return s.Store == nil || s.Store.GetSetting("dispatch_stale_steer_first") != "0"
+	return s.dispatchSettingBool("dispatch_stale_steer_first", true)
 }
 
 // parkTaskForApproval parks a background task in waiting_approval
@@ -51,11 +51,15 @@ func (s *Service) parkTaskForApproval(tc core.ToolContext, approvalID, question 
 	if t.Status != dispatch.StatusRunning {
 		return nil // already parked/terminal; approval card stands
 	}
-	wakeAt := time.Now().UTC().Add(24 * time.Hour).Format(time.RFC3339)
-	updated, err := reg.Transition(tc.TaskID, dispatch.StatusWaitingApproval,
+	// Park fenced to the attempt's lease owner (audit M12); owner
+	// rides ToolContext, falling back to the task row.
+	owner := tc.TaskLeaseOwner
+	if owner == "" {
+		owner = t.LeaseOwner
+	}
+	updated, err := reg.ParkTask(tc.TaskID, owner, dispatch.StatusWaitingApproval,
 		dispatch.TransitionOpts{
 			ProgressNote: dispatch.TruncateRunes(question, 200),
-			WakeAt:       wakeAt,
 			Detail:       "taint-approval:" + approvalID,
 		})
 	if err != nil {
@@ -147,25 +151,32 @@ func (s *Service) proactivePass(now time.Time) *ProactiveResult {
 	if reg == nil || mgr == nil {
 		return res
 	}
-	date := now.In(s.reportLocation()).Format("2006-01-02")
 	capPerDay := s.dispatchSettingInt("dispatch_proactive_daily_cap", 3)
+	if capPerDay < 0 {
+		capPerDay = 0 // audit M17: negative cap must not mean unlimited patrols
+	}
 	patrolBudget := int64(s.dispatchSettingInt("dispatch_patrol_token_budget", 20000))
+	if patrolBudget <= 0 {
+		patrolBudget = 20000
+	}
 
 	// Watchlist patrols: read-only, heartbeat-initiated (§7 patrol
 	// policy silences no-anomaly results), idempotent per slot,
 	// daily-capped, foreground reserve respected via the guard.
 	if due, err := reg.DueWatchItems(now); err == nil {
 		for _, item := range due {
-			if capPerDay >= 0 &&
-				reg.ProactiveActionsToday(item.AccountID, date, "proactive-patrol") >= capPerDay {
-				res.PatrolsCapped++
+			// Reserve first (records nothing): unified daily cap +
+			// slot check under the Asia/Taipei ProactiveDate bucket
+			// (audit M6/M7). Guard failure releases the reservation
+			// so neither slot nor cap is consumed.
+			reservation, capped, ok := reg.ReservePatrol(item, now, capPerDay)
+			if !ok {
+				if capped {
+					res.PatrolsCapped++
+				}
 				continue
 			}
 			slotKey := dispatch.WatchSlotKey(item, now)
-			if !reg.RecordProactiveAction(item.AccountID, item.ChatID, "",
-				"proactive-patrol:"+item.AccountID+":"+date+":"+item.ID, "patrol") {
-				continue // already dispatched today (crash-safe)
-			}
 			brief := dispatch.Brief{
 				Title:        "關注巡檢：" + item.Title,
 				Goal:         item.Prompt,
@@ -175,14 +186,29 @@ func (s *Service) proactivePass(now time.Time) *ProactiveResult {
 				TokenBudget:  patrolBudget,
 				TopicTags:    []string{"watchlist", item.ID},
 			}
+			var dailyBudget int64
+			if acct, aerr := s.LoadAccount(item.AccountID); aerr == nil {
+				dailyBudget = acct.DailyTokenBudget
+			}
 			guarded, gerr := dispatch.GuardDispatch(dispatch.GuardInput{
 				Brief: brief, ParentDepth: 0, ParentReadOnly: true,
 				DailyRemaining: s.dailyBudgetRemaining(item.AccountID),
+				DailyBudget:    dailyBudget,
+				DailyUsedToday: reg.AccountDailyTokenUsed(item.AccountID, ""),
 			})
 			if gerr != nil {
+				reg.ReleasePatrol(reservation)
 				if s.Store != nil {
 					s.Store.Log("warn", "proactive patrol guard: "+gerr.Error())
 				}
+				continue
+			}
+			// Commit after the guard passes, before creating the
+			// task: the slot record + unified-cap charge land once
+			// (crash-safe dedupe), and a lost commit means another
+			// dispatcher won the slot/cap — do not dispatch.
+			if !reg.CommitPatrol(reservation, "") {
+				res.PatrolsCapped++
 				continue
 			}
 			task := &dispatch.Task{
@@ -213,8 +239,11 @@ func (s *Service) proactivePass(now time.Time) *ProactiveResult {
 }
 
 // sendDueDigests composes the Feed-style digest for each account
-// whose digest is due and has something to report. Empty digests
-// are marked done for the date without sending （沒事不吵）.
+// whose digest is due and has something to report. Claim-then-send-
+// then-mark (audit L6): an empty digest releases its claim (no cap
+// burned, nothing sent — 沒事不吵）, a crash between claim and mark
+// lets the claim lease expire and a later pass resend, and the
+// digest draws from the unified proactive cap (M6).
 func (s *Service) sendDueDigests(now time.Time) int {
 	reg := s.dispatchRegistry()
 	if reg == nil || s.Store == nil {
@@ -236,30 +265,48 @@ func (s *Service) sendDueDigests(now time.Time) int {
 		}
 	}
 	rows.Close()
+	capPerDay := s.dispatchSettingInt("dispatch_proactive_daily_cap", 3)
+	if capPerDay < 0 {
+		capPerDay = 0
+	}
 	sent := 0
 	for _, accountID := range accounts {
 		lastKey := "dispatch_digest_last:" + accountID
 		if !dispatch.DigestDue(now, loc, digestHour, s.Store.GetSetting(lastKey)) {
 			continue
 		}
-		date := now.In(loc).Format("2006-01-02")
-		// Claim the date first: a crash after this point loses one
-		// digest rather than double-sending it.
-		_ = s.Store.SetSetting(lastKey, date)
+		date := dispatch.ProactiveDate(now)
+		token, ok := reg.ClaimDigest(accountID, date, capPerDay)
+		if !ok {
+			continue // already sent/claimed today, or unified cap full
+		}
 		input := s.digestInput(accountID, date, now)
 		text := dispatch.BuildDigest(input)
 		if text == "" {
+			reg.ReleaseDigestClaim(accountID, date, token)
 			continue
 		}
 		acct, err := s.LoadAccount(accountID)
 		if err != nil || acct.OperatorUserID == 0 {
+			reg.ReleaseDigestClaim(accountID, date, token)
 			continue
 		}
 		sentID := s.sendBubbles(context.Background(), accountID, acct.OperatorUserID, text, 0)
+		if sentID == 0 {
+			// Send failed: release so a later pass retries instead
+			// of the date being silently lost.
+			reg.ReleaseDigestClaim(accountID, date, token)
+			continue
+		}
+		reg.MarkDigestSent(accountID, date, token)
+		_ = s.Store.SetSetting(lastKey, date)
 		if s.Memory != nil {
 			_ = s.Memory.Record(accountID, acct.OperatorUserID, "private", 0,
 				"assistant", "assistant", text, sentID)
 		}
+		s.Store.AuditTask(accountID, "dispatch", "direct_notice",
+			fmt.Sprintf("morning digest date=%s chat=%d", date, acct.OperatorUserID),
+			dispatch.TruncateRunes(text, 500), "", "")
 		s.Store.LogChat("info", accountID, acct.OperatorUserID, "proactive morning digest sent")
 		sent++
 	}
@@ -294,12 +341,57 @@ func (s *Service) digestInput(accountID, date string, now time.Time) *dispatch.D
 	input.Running = collect(dispatch.StatusRunning, dispatch.StatusQueued)
 	input.Waiting = collect(dispatch.StatusWaitingInput, dispatch.StatusWaitingApproval)
 	input.PausedOrFailed = collect(dispatch.StatusPaused, dispatch.StatusFailed)
+	// Tasks already surfaced by the deferred/merge report flush
+	// must not repeat in the digest (audit L6). Waiting tasks stay
+	// visible: their question still needs an answer.
+	input.AlreadyReportedIDs = map[string]bool{}
+	for _, list := range [][]*dispatch.Task{input.Completed, input.WatchResults, input.PausedOrFailed} {
+		for _, t := range list {
+			if t.DeliveredAt != "" {
+				input.AlreadyReportedIDs[t.ID] = true
+			}
+		}
+	}
 	if s.Store != nil {
 		_ = s.Store.DB().QueryRow(`SELECT COUNT(*) FROM memories
 			WHERE account_id=? AND status='pending' AND source LIKE 'subagent:%'`,
 			accountID).Scan(&input.PendingProposals)
+		input.ConflictProposals = s.pendingConflictProposals(accountID)
 	}
 	return input
+}
+
+// pendingConflictProposals counts pending subagent memory
+// proposals that conflict with an approved value (operator decision
+// needed; digest surfaces the count, audit L6).
+func (s *Service) pendingConflictProposals(accountID string) int {
+	if s.Store == nil {
+		return 0
+	}
+	rows, err := s.Store.DB().Query(`SELECT content FROM memories
+		WHERE account_id=? AND status='pending' AND source LIKE 'subagent:%'`, accountID)
+	if err != nil {
+		return 0
+	}
+	var contents []string
+	for rows.Next() {
+		var c string
+		if rows.Scan(&c) == nil {
+			contents = append(contents, c)
+		}
+	}
+	rows.Close()
+	if len(contents) == 0 {
+		return 0
+	}
+	approved, _ := s.approvedMemories(accountID)
+	n := 0
+	for _, c := range contents {
+		if proposalConflicts(c, approved) {
+			n++
+		}
+	}
+	return n
 }
 
 // --- Heartbeat proactive callbacks ---------------------------------------
@@ -325,6 +417,10 @@ func (s *Service) queuedStuckNotice(task *dispatch.Task) {
 	text := fmt.Sprintf("背景任務「%s」（%s）排隊已久還沒開始（建立於 %s）。可能是併發上限或執行器卡住；要我查狀態還是取消？",
 		task.Title, task.ID, task.CreatedAt)
 	sentID := s.sendBubbles(context.Background(), task.AccountID, task.ChatID, text, task.Brief.OriginMsgID)
+	if s.Store != nil {
+		s.Store.AuditTask(task.AccountID, "dispatch", "direct_notice",
+			fmt.Sprintf("queued-stuck %s chat=%d", task.ID, task.ChatID), text, "", task.ID)
+	}
 	if s.Memory != nil {
 		chatType := task.ChatType
 		if chatType == "" {
@@ -355,6 +451,10 @@ func (s *Service) deadlineNotice(task *dispatch.Task, overdue bool) {
 	text := fmt.Sprintf("背景任務「%s」（%s）deadline %s（%s），目前狀態 %s。",
 		task.Title, task.ID, verb, task.DeadlineAt, task.Status)
 	sentID := s.sendBubbles(context.Background(), task.AccountID, task.ChatID, text, task.Brief.OriginMsgID)
+	if s.Store != nil {
+		s.Store.AuditTask(task.AccountID, "dispatch", "direct_notice",
+			fmt.Sprintf("deadline %s chat=%d overdue=%v", task.ID, task.ChatID, overdue), text, "", task.ID)
+	}
 	if s.Memory != nil {
 		chatType := task.ChatType
 		if chatType == "" {

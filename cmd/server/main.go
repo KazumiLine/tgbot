@@ -94,7 +94,7 @@ func (w *walletAdapter) BalancesJSON(ctx context.Context, walletID string) (stri
 	return string(b), nil
 }
 
-func (w *walletAdapter) ProposeJSON(ctx context.Context, walletID, asset, to, amount, initiator string) (string, error) {
+func (w *walletAdapter) ProposeJSON(ctx context.Context, walletID, asset, to, amount, initiator string, chatID int64, taskID string) (string, error) {
 	intent, err := w.svc.ProposePayment(ctx, wallet.ProposeInput{
 		WalletID: walletID, Asset: asset, ToAddress: to, Amount: amount,
 		Initiator: initiator, IdempotencyKey: secrets.NewID(),
@@ -103,15 +103,19 @@ func (w *walletAdapter) ProposeJSON(ctx context.Context, walletID, asset, to, am
 		return "", err
 	}
 	if w.pipe != nil && w.accountID != "" {
-		// Remember origin chat so approve <id> chat grants bind to it.
-		w.pipe.SetApprovalMeta(intent.ID, w.accountID, w.pipe.ActiveChat(w.accountID), initiator)
+		// Remember the origin chat/task from the calling run so
+		// approve <id> chat grants bind to it — never inferred
+		// from whichever run is active now (audit H3).
+		w.pipe.SetApprovalMetaFull(intent.ID, pipeline.ApprovalMeta{
+			AccountID: w.accountID, ChatID: chatID, Initiator: initiator, TaskID: taskID,
+		})
 		// Tiered-approval grant hit: auto-approve. Wallet limits are
 		// re-checked inside ApprovePayment, so an "always" grant can
 		// never exceed single/daily caps.
 		pattern := pipeline.PaymentPattern(intent.Asset, intent.ToAddress)
-		if w.pipe.CheckGrant(w.accountID, w.pipe.ActiveChat(w.accountID), "payment", pattern) {
+		if w.pipe.CheckGrant(w.accountID, chatID, "payment", pattern) {
 			w.pipe.GrantHitAudit(w.accountID, initiator, "payment", pattern,
-				"auto-approve intent "+intent.ID)
+				"auto-approve intent "+intent.ID, taskID)
 			auditID := w.st.AuditIntent(w.accountID, "operator", "payment_grant_approve", intent.ID)
 			approved, err := w.svc.ApprovePayment(ctx, intent.ID)
 			if err != nil {

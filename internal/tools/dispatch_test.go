@@ -162,7 +162,7 @@ func TestDispatchAndCursorBackgroundTools(t *testing.T) {
 	tc := core.ToolContext{AccountID: "a1", ChatID: 1, ChatType: "private",
 		Initiator: "operator", FullAccess: true}
 	out, err := Execute(context.Background(), d, tc, specByName(t, "dispatch_task"),
-		json.RawMessage(`{"goal":"查競品","done_criteria":"三家比較表"}`))
+		json.RawMessage(`{"goal":"查競品","done_criteria":"三家比較表","output_format":"比較表"}`))
 	if err != nil || !strings.Contains(out, "sub_abc") || gotBrief.Goal != "查競品" {
 		t.Fatalf("dispatch_task: out=%q err=%v brief=%+v", out, err, gotBrief)
 	}

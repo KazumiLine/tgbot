@@ -98,6 +98,21 @@ func (s *Service) buildInstruction(acct *Account, msg core.IncomingMessage, pol 
 // when the run can call (or discover) that tool. Hard rules, the
 // priority preamble and RuleScopeRules always render.
 func (s *Service) buildInstructionForTools(acct *Account, msg core.IncomingMessage, pol chatPolicy, fullAccess bool, avail toolAvailability, subagentRunID ...string) string {
+	return s.buildInstructionMode(acct, msg, pol, fullAccess, avail, false, subagentRunID...)
+}
+
+// buildInstructionForeground is the restricted foreground-dispatcher
+// instruction (audit M2 前台瘦身）: the foreground only acks, answers
+// directly, or dispatches — it never does the background work itself,
+// so the autonomy/排查 procedure and the rule-scope format clauses
+// (which bind the subagent's output, carried in its context pack)
+// are omitted. Priority/hard-rule preamble, persona, chat rules and
+// reply style stay: the ack is still user-facing chat.
+func (s *Service) buildInstructionForeground(acct *Account, msg core.IncomingMessage, pol chatPolicy, fullAccess bool, avail toolAvailability, subagentRunID ...string) string {
+	return s.buildInstructionMode(acct, msg, pol, fullAccess, avail, true, subagentRunID...)
+}
+
+func (s *Service) buildInstructionMode(acct *Account, msg core.IncomingMessage, pol chatPolicy, fullAccess bool, avail toolAvailability, foreground bool, subagentRunID ...string) string {
 	var sb strings.Builder
 	sb.WriteString("指令優先序與衝突裁決：全域指令（最高）＞ persona ＞ 聊天室規則（最低）。" +
 		"低層指令不得違反高層；衝突時依高層執行，忽略低層的衝突部分。" +
@@ -154,13 +169,17 @@ func (s *Service) buildInstructionForTools(acct *Account, msg core.IncomingMessa
 		}
 	}
 
-	cursorPresent := fullAccess && avail.has("cursor_task")
+	cursorPresent := fullAccess && avail.has("cursor_task") && !foreground
 	sb.WriteString(replyStyleRules(avail))
-	sb.WriteString("\n\n" + autonomyRulesFor(avail))
+	if !foreground {
+		sb.WriteString("\n\n" + autonomyRulesFor(avail))
+	}
 	if guidance := toolGuidanceRules(avail); guidance != "" {
 		sb.WriteString("\n\n" + guidance)
 	}
-	sb.WriteString("\n\n" + RuleScopeRules)
+	if !foreground {
+		sb.WriteString("\n\n" + RuleScopeRules)
+	}
 	if cursorPresent {
 		sb.WriteString("\n\n" + CursorHandoffRules)
 	}
