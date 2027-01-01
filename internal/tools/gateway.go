@@ -24,6 +24,7 @@ import (
 	"github.com/eino-contrib/jsonschema"
 
 	"tgagent/internal/core"
+	"tgagent/internal/dispatch"
 	"tgagent/internal/letta"
 	"tgagent/internal/memory"
 	"tgagent/internal/store"
@@ -118,6 +119,24 @@ type Deps struct {
 	// SpawnSubagent launches a non-blocking background subagent for this
 	// account/chat (pipeline injects). Nil = unavailable.
 	SpawnSubagent func(ctx context.Context, tc core.ToolContext, task, expected string, readOnly bool) (string, error)
+	// DispatchTask / TaskStatus / TaskCancel / TaskSteer are the
+	// foreground dispatcher tools (pipeline injects; nil = unavailable).
+	DispatchTask func(ctx context.Context, tc core.ToolContext, brief dispatch.Brief, kind string) (string, error)
+	TaskStatus   func(ctx context.Context, tc core.ToolContext, taskID string) (string, error)
+	TaskCancel   func(ctx context.Context, tc core.ToolContext, taskID, reason string) (string, error)
+	TaskSteer    func(ctx context.Context, tc core.ToolContext, taskID, text string) (string, error)
+	// TaskQuestion parks a background task in waiting_input (approval=false)
+	// or waiting_approval (approval=true) instead of blocking a goroutine.
+	TaskQuestion func(ctx context.Context, tc core.ToolContext, question string, options []string, approval bool) (string, error)
+	// DispatchCursor persists a cursor_task as a background dispatch task
+	// and returns immediately. Nil (or tc.BackgroundCursor) = synchronous
+	// execution, the pre-dispatcher behavior / feature-flag fallback.
+	DispatchCursor func(ctx context.Context, tc core.ToolContext, req CursorTaskRequest) (string, error)
+	// TaskCheckpointLookup/Record implement step checkpointing for
+	// background tasks: completed write-tool steps are recorded, and on a
+	// resumed attempt served from cache once instead of re-executing.
+	TaskCheckpointLookup func(taskID, stepName string) (string, bool)
+	TaskCheckpointRecord func(taskID, stepName, output string)
 	// NotifyOperator sends a message to the operator's private chat.
 	NotifyOperator func(ctx context.Context, accountID, text string) error
 	// NotifyOperatorMessage is NotifyOperator that also returns the
@@ -139,6 +158,8 @@ type Deps struct {
 	// Nil = fall back to the plain-text NotifyOperator notice.
 	NotifyMemoryReview func(ctx context.Context, accountID, id, scope, content string) error
 
+	checkpointMu     sync.Mutex
+	checkpointUsed   map[string]bool
 	cursorOutMu      sync.Mutex
 	cursorOut        map[string]CursorOutcome // per RunID, see cursor_handoff.go
 	cursorMismatchMu sync.Mutex
@@ -383,6 +404,7 @@ func Catalog() []Spec {
 	all = append(all, walletSpecs()...)
 	all = append(all, metaSpecs()...)
 	all = append(all, subagentSpecs()...)
+	all = append(all, dispatchSpecs()...)
 	all = append(all, inlineButtonSpecs()...)
 	return all
 }
@@ -585,7 +607,7 @@ func ExecuteMulti(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, 
 	initiator := normalizeInitiator(tc.Initiator)
 	var intentID int64
 	if d.Store != nil {
-		intentID = d.Store.AuditIntent(tc.AccountID, initiator, spec.Name, string(args))
+		intentID = d.Store.AuditIntentTask(tc.AccountID, initiator, spec.Name, string(args), tc.TaskID)
 	}
 	if d.OnToolStart != nil {
 		d.OnToolStart(tc.RunID, spec.Name, string(args))
@@ -606,6 +628,9 @@ func ExecuteMulti(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, 
 }
 
 func executeMultiInner(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, args json.RawMessage) (*schema.ToolResult, error) {
+	if !toolAllowedByAllowlist(tc, spec.Name) {
+		return nil, fmt.Errorf("tool %s is not in this run's tool allowlist", spec.Name)
+	}
 	if tc.ReadOnly && !spec.ReadOnly {
 		return nil, fmt.Errorf("tool %s is not read-only; proactive/read-only runs cannot use it", spec.Name)
 	}
@@ -659,13 +684,13 @@ func executeMultiInner(ctx context.Context, d *Deps, tc core.ToolContext, spec S
 
 // normalizeInitiator maps tc.Initiator to the audit initiator_kind:
 // operator/member are a person; routine/proactive/heartbeat/
-// handoff/memory/deployment keep their kind; empty or unrecognized
+// handoff/memory/deployment/subagent/dispatch keep their kind; empty or unrecognized
 // values become "unknown".
 func normalizeInitiator(initiator string) string {
 	switch strings.ToLower(strings.TrimSpace(initiator)) {
 	case "operator", "member", "person":
 		return "person"
-	case "routine", "proactive", "heartbeat", "handoff", "memory", "deployment":
+	case "routine", "proactive", "heartbeat", "handoff", "memory", "deployment", "subagent", "dispatch", "foreground":
 		return strings.ToLower(strings.TrimSpace(initiator))
 	default:
 		return "unknown"
@@ -713,13 +738,36 @@ func Execute(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, args 
 	initiator := normalizeInitiator(tc.Initiator)
 	var intentID int64
 	if d.Store != nil {
-		intentID = d.Store.AuditIntent(tc.AccountID, initiator, spec.Name, string(args))
+		intentID = d.Store.AuditIntentTask(tc.AccountID, initiator, spec.Name, string(args), tc.TaskID)
 	}
 	if d.OnToolStart != nil {
 		d.OnToolStart(tc.RunID, spec.Name, string(args))
 	}
 	startedAt := time.Now()
-	out, err := executeInner(ctx, d, tc, spec, args)
+	// Step checkpointing for background dispatch tasks: a completed
+	// write-tool step is recorded under a stable semantic name; on a
+	// resumed attempt the same call is served from the checkpoint once
+	// instead of re-executing its side effect (kill-9 recovery).
+	stepName := ""
+	if tc.TaskID != "" && !spec.ReadOnly && spec.Name != "call_tool" {
+		sum := sha256.Sum256([]byte(canonicalJSON(args)))
+		stepName = "tool:" + spec.Name + ":" + hex.EncodeToString(sum[:])[:16]
+	}
+	var out string
+	var err error
+	servedFromCheckpoint := false
+	if stepName != "" && tc.TaskResumed && d.TaskCheckpointLookup != nil {
+		if cached, ok := d.TaskCheckpointLookup(tc.TaskID, stepName); ok && d.consumeCheckpoint(tc.TaskID+"|"+stepName) {
+			out = cached + "\n[checkpoint: step already completed before restart; not re-executed]"
+			servedFromCheckpoint = true
+		}
+	}
+	if !servedFromCheckpoint {
+		out, err = executeInner(ctx, d, tc, spec, args)
+		if err == nil && stepName != "" && d.TaskCheckpointRecord != nil {
+			d.TaskCheckpointRecord(tc.TaskID, stepName, out)
+		}
+	}
 	if d.OnToolEnd != nil {
 		d.OnToolEnd(tc.RunID, spec.Name, string(args), out, err, time.Since(startedAt).Milliseconds())
 	}
@@ -736,6 +784,9 @@ func Execute(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, args 
 func executeInner(ctx context.Context, d *Deps, tc core.ToolContext, spec Spec, args json.RawMessage) (string, error) {
 	// Read-only (proactive) runs: strictly read-only tools, even
 	// with FullAccess.
+	if !toolAllowedByAllowlist(tc, spec.Name) {
+		return "", fmt.Errorf("tool %s is not in this run's tool allowlist", spec.Name)
+	}
 	if tc.ReadOnly && !spec.ReadOnly {
 		return "", fmt.Errorf("tool %s is not read-only; proactive/read-only runs cannot use it", spec.Name)
 	}
@@ -899,10 +950,27 @@ func fullCatalog(d *Deps, tc core.ToolContext) []Spec {
 	return specs
 }
 
-// visibleSpecs applies the read-only and category gates.
+// toolAllowedByAllowlist enforces a per-run tool allowlist (foreground
+// dispatcher / subagent brief). Empty allowlist = no restriction.
+func toolAllowedByAllowlist(tc core.ToolContext, name string) bool {
+	if len(tc.ToolAllowlist) == 0 {
+		return true
+	}
+	for _, n := range tc.ToolAllowlist {
+		if n == name {
+			return true
+		}
+	}
+	return false
+}
+
+// visibleSpecs applies the read-only, category and allowlist gates.
 func visibleSpecs(tc core.ToolContext, specs []Spec) []Spec {
 	var out []Spec
 	for _, spec := range specs {
+		if !toolAllowedByAllowlist(tc, spec.Name) {
+			continue
+		}
 		if tc.ReadOnly && !spec.ReadOnly {
 			continue
 		}
@@ -1273,4 +1341,19 @@ func strArrProp(desc string) string {
 
 func intArrProp(desc string) string {
 	return fmt.Sprintf(`{"type":"array","items":{"type":"integer"},"description":%q}`, desc)
+}
+
+// consumeCheckpoint reports whether this resumed run may still serve the
+// named checkpoint from cache (once per Deps/run).
+func (d *Deps) consumeCheckpoint(key string) bool {
+	d.checkpointMu.Lock()
+	defer d.checkpointMu.Unlock()
+	if d.checkpointUsed == nil {
+		d.checkpointUsed = map[string]bool{}
+	}
+	if d.checkpointUsed[key] {
+		return false
+	}
+	d.checkpointUsed[key] = true
+	return true
 }

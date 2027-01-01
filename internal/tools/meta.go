@@ -221,6 +221,15 @@ func askPersonSpec() Spec {
 			`,"options":{"type":"array","items":{"type":"string"},"description":"optional discrete choices shown as inline buttons in the operator DM"}`+
 			`,"timeout_seconds":`+intProp("wait timeout, default 300, max 1800"), "question"),
 		Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
+			// Background dispatch task: park in waiting_input instead of
+			// blocking a goroutine polling for the answer (§5.4).
+			if tc.TaskID != "" && d.TaskQuestion != nil {
+				var in struct {
+					Options []string `json:"options"`
+				}
+				_ = json.Unmarshal(args, &in)
+				return d.TaskQuestion(ctx, tc, strings.TrimSpace(argStr(args, "question")), in.Options, false)
+			}
 			if d.Store == nil {
 				return "", fmt.Errorf("ask_person unavailable (no store)")
 			}

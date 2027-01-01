@@ -9,7 +9,7 @@ import (
 	"tgagent/internal/core"
 )
 
-const maxSubagentDepth = 3
+const maxSubagentDepth = 2 // dispatcher guard: depth ≤2 (§6.1)
 
 func subagentSpecs() []Spec {
 	return []Spec{

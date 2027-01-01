@@ -402,6 +402,10 @@ func memorySpecs() []Spec {
 					return "", fmt.Errorf("memory unavailable")
 				}
 				scope := resolveMemoryScope(argStr(args, "scope"), tc)
+				if isSubagentRun(tc) {
+					// Proposal-only: replaces_id is dropped, never supersedes.
+					return proposeMemoryAsSubagent(d, tc, scope, argStr(args, "content"))
+				}
 				source := fmt.Sprintf("%s:%d:%s", tc.Initiator, tc.SenderID, tc.SenderName)
 				replaces := strings.TrimSpace(argStr(args, "replaces_id"))
 				if replaces != "" {
@@ -428,27 +432,9 @@ func memorySpecs() []Spec {
 				return "saved id=" + lt.ID, nil
 			}},
 		{Name: "memory_search", Category: CatChat, ReadOnly: true, Desc: "Full-text search of past conversation history/transcripts (chat messages) with optional roles, date range, and chat_id filters. Use archival_memory_search to search long-term memories.",
-			Schema: objSchema(`"query":`+strProp("keywords")+`,"roles":{"type":"array","items":{"type":"string"},"description":"optional role filter: user, assistant"}`+`,"start_date":`+strProp("optional YYYY-MM-DD or RFC3339 start")+`,"end_date":`+strProp("optional YYYY-MM-DD or RFC3339 end")+`,"chat_id":`+intProp("optional chat_id filter, 0=all chats")+`,"limit":`+intProp("max results, default 30")),
+			Schema: objSchema(`"query":` + strProp("keywords") + `,"roles":{"type":"array","items":{"type":"string"},"description":"optional role filter: user, assistant"}` + `,"start_date":` + strProp("optional YYYY-MM-DD or RFC3339 start") + `,"end_date":` + strProp("optional YYYY-MM-DD or RFC3339 end") + `,"chat_id":` + intProp("optional chat_id filter, 0=all chats") + `,"limit":` + intProp("max results, default 30")),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
-				if d.Memory == nil {
-					return "", fmt.Errorf("memory unavailable")
-				}
-				limit := int(argInt(args, "limit"))
-				if limit <= 0 {
-					limit = 30
-				}
-				opts := memory.SearchFTSOptions{
-					Roles:     argStrSlice(args, "roles"),
-					StartDate: argStr(args, "start_date"),
-					EndDate:   argStr(args, "end_date"),
-					ChatID:    argInt(args, "chat_id"),
-					Limit:     limit,
-				}
-				entries, err := d.Memory.SearchFTSFiltered(tc.AccountID, argStr(args, "query"), opts)
-				if err != nil {
-					return "", err
-				}
-				return jsonOut(entries)
+				return runHistorySearch(d, tc, args)
 			}},
 	}
 }

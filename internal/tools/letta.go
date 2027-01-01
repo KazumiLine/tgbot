@@ -140,11 +140,14 @@ func lettaSpecs() []Spec {
 		{Name: "core_memory_append", Category: CatChat, Desc: "Append a new line to a writable core memory block (such as persona, working_notes, or a shared block). Changes take effect immediately.",
 			Schema: objSchema(`"label":`+strProp("core memory block label, e.g. persona or working_notes")+`,"content":`+strProp("text to append"), "label", "content"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
-				if d.LettaBlocks == nil {
+				if d.LettaBlocks == nil && !isSubagentRun(tc) {
 					return "", fmt.Errorf("core memory blocks unavailable")
 				}
 				label := strings.TrimSpace(argStr(args, "label"))
 				content := argStr(args, "content")
+				if isSubagentRun(tc) {
+					return proposeMemoryAsSubagent(d, tc, resolveMemoryScope("", tc), "[core:"+label+"] "+content)
+				}
 				b, err := d.LettaBlocks.AppendInScopes(scopesForToolContext(tc), label, content, "agent")
 				if err != nil {
 					return "", err
@@ -155,12 +158,15 @@ func lettaSpecs() []Spec {
 		{Name: "core_memory_replace", Category: CatChat, Desc: "Replace an exact unique substring inside a writable core memory block. Changes take effect immediately.",
 			Schema: objSchema(`"label":`+strProp("core memory block label")+`,"old_content":`+strProp("exact existing text to replace")+`,"new_content":`+strProp("replacement text"), "label", "old_content", "new_content"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
-				if d.LettaBlocks == nil {
+				if d.LettaBlocks == nil && !isSubagentRun(tc) {
 					return "", fmt.Errorf("core memory blocks unavailable")
 				}
 				label := strings.TrimSpace(argStr(args, "label"))
 				oldStr := argStr(args, "old_content")
 				newStr := argStr(args, "new_content")
+				if isSubagentRun(tc) {
+					return proposeMemoryAsSubagent(d, tc, resolveMemoryScope("", tc), "[core:"+label+" replace] "+oldStr+" -> "+newStr)
+				}
 				b, err := d.LettaBlocks.ReplaceInScopes(scopesForToolContext(tc), label, oldStr, newStr, "agent")
 				if err != nil {
 					return "", err
@@ -171,11 +177,14 @@ func lettaSpecs() []Spec {
 		{Name: "memory_insert", Category: CatChat, Desc: "Insert a line into a writable core memory block at a 1-based line number (-1 appends to end).",
 			Schema: objSchema(`"label":`+strProp("core memory block label")+`,"new_string":`+strProp("line text to insert")+`,"insert_line":`+intProp("1-based line number, or -1 to append"), "label", "new_string"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
-				if d.LettaBlocks == nil {
+				if d.LettaBlocks == nil && !isSubagentRun(tc) {
 					return "", fmt.Errorf("core memory blocks unavailable")
 				}
 				label := strings.TrimSpace(argStr(args, "label"))
 				newStr := argStr(args, "new_string")
+				if isSubagentRun(tc) {
+					return proposeMemoryAsSubagent(d, tc, resolveMemoryScope("", tc), "[core:"+label+" insert] "+newStr)
+				}
 				line := int(argInt(args, "insert_line"))
 				if line == 0 {
 					line = -1
@@ -190,11 +199,14 @@ func lettaSpecs() []Spec {
 		{Name: "memory_rethink", Category: CatChat, Desc: "Rewrite and consolidate an entire writable core memory block (useful for deduplicating or compressing a block approaching its char limit).",
 			Schema: objSchema(`"label":`+strProp("core memory block label")+`,"new_memory":`+strProp("complete rewritten block content"), "label", "new_memory"),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
-				if d.LettaBlocks == nil {
+				if d.LettaBlocks == nil && !isSubagentRun(tc) {
 					return "", fmt.Errorf("core memory blocks unavailable")
 				}
 				label := strings.TrimSpace(argStr(args, "label"))
 				newMem := argStr(args, "new_memory")
+				if isSubagentRun(tc) {
+					return proposeMemoryAsSubagent(d, tc, resolveMemoryScope("", tc), "[core:"+label+" rethink] "+newMem)
+				}
 				b, err := d.LettaBlocks.RethinkInScopes(scopesForToolContext(tc), label, newMem, "agent")
 				if err != nil {
 					return "", err
@@ -213,6 +225,9 @@ func lettaSpecs() []Spec {
 					return "", fmt.Errorf("content is required")
 				}
 				scope := resolveMemoryScope(argStr(args, "scope"), tc)
+				if isSubagentRun(tc) {
+					return proposeMemoryAsSubagent(d, tc, scope, content)
+				}
 				tags := argStrSlice(args, "tags")
 				source := fmt.Sprintf("%s:%d:%s", tc.Initiator, tc.SenderID, tc.SenderName)
 				lt, err := d.Memory.AddApprovedWithTags(tc.AccountID, scope, tc.ChatID, content, source, tags)
@@ -224,7 +239,7 @@ func lettaSpecs() []Spec {
 				return fmt.Sprintf("archived id=%s scope=%s", lt.ID, scope), nil
 			}},
 		{Name: "archival_memory_search", Category: CatChat, ReadOnly: true, Desc: "Actively search long-term archival memories using hybrid semantic+keyword search, with optional tags and date range filters.",
-			Schema: objSchema(`"query":`+strProp("search query")+`,"tags":{"type":"array","items":{"type":"string"},"description":"optional tag filter"}`+`,"start_date":`+strProp("optional YYYY-MM-DD or RFC3339 start")+`,"end_date":`+strProp("optional YYYY-MM-DD or RFC3339 end")+`,"limit":`+intProp("max results, default 8")),
+			Schema: objSchema(`"query":` + strProp("search query") + `,"tags":{"type":"array","items":{"type":"string"},"description":"optional tag filter"}` + `,"start_date":` + strProp("optional YYYY-MM-DD or RFC3339 start") + `,"end_date":` + strProp("optional YYYY-MM-DD or RFC3339 end") + `,"limit":` + intProp("max results, default 8")),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
 				if d.Memory == nil {
 					return "", fmt.Errorf("memory unavailable")
@@ -237,7 +252,7 @@ func lettaSpecs() []Spec {
 				return jsonOut(hits)
 			}},
 		{Name: "human_memory_update", Category: CatChat, Desc: "Update a person's public notes (human_notes/public_notes) and custom KV properties in the people table. Cannot change role, trust_level, or private_notes.",
-			Schema: objSchema(`"tg_user_id":`+intProp("Telegram user id (defaults to current speaker if omitted)")+`,"public_notes":`+strProp("updated public notes about this person")+`,"properties":{"type":"object","additionalProperties":{"type":"string"},"description":"key-value properties to merge (empty string deletes key)"}`),
+			Schema: objSchema(`"tg_user_id":` + intProp("Telegram user id (defaults to current speaker if omitted)") + `,"public_notes":` + strProp("updated public notes about this person") + `,"properties":{"type":"object","additionalProperties":{"type":"string"},"description":"key-value properties to merge (empty string deletes key)"}`),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
 				if d.Memory == nil {
 					return "", fmt.Errorf("memory unavailable")
@@ -248,6 +263,9 @@ func lettaSpecs() []Spec {
 				}
 				if id == 0 {
 					return "", fmt.Errorf("tg_user_id is required")
+				}
+				if isSubagentRun(tc) {
+					return proposeMemoryAsSubagent(d, tc, resolveMemoryScope("", tc), fmt.Sprintf("[person:%d] public_notes=%q properties=%v", id, argStr(args, "public_notes"), argStrMap(args, "properties")))
 				}
 				var pubPtr *string
 				if hasKey(args, "public_notes") {

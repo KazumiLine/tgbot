@@ -576,7 +576,7 @@ func TestReadOnlyMarkingAndGate(t *testing.T) {
 		"wallet_connect_status": true, "wallet_connect_list": true,
 		"tool_result_read": true, "code_lookup": true,
 		"person_get":       true, "person_list": true, "vault_list": true,
-		"archival_memory_search": true, "open_files": true, "grep_files": true, "semantic_search_files": true,
+		"archival_memory_search": true, "task_status": true, "history_search": true, "open_files": true, "grep_files": true, "semantic_search_files": true,
 	}
 	for _, s := range Catalog() {
 		if s.ReadOnly != wantRO[s.Name] {
