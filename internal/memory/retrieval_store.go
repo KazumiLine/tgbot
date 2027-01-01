@@ -147,9 +147,15 @@ func (s *Service) ApproveMemory(id string) (superseded bool, err error) {
 		return false, err
 	}
 	defer tx.Rollback()
-	var replaces string
-	if err := tx.QueryRow(`SELECT COALESCE(replaces_id,'') FROM memories WHERE id=?`, id).Scan(&replaces); err != nil {
+	var replaces, source string
+	if err := tx.QueryRow(`SELECT COALESCE(replaces_id,''), COALESCE(source,'') FROM memories WHERE id=?`, id).Scan(&replaces, &source); err != nil {
 		return false, err
+	}
+	// A background subagent proposal can never supersede an approved
+	// (operator) value (dispatcher design §4.5): approval makes it a
+	// parallel approved memory, the old value stays.
+	if strings.HasPrefix(source, "subagent:") {
+		replaces = ""
 	}
 	if _, err := tx.Exec(`UPDATE memories SET status='approved', valid_from=? WHERE id=?`, store.Now(), id); err != nil {
 		return false, err

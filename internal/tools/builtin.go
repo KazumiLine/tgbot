@@ -557,8 +557,37 @@ func walletSpecs() []Spec {
 				if d.Wallet == nil {
 					return "", fmt.Errorf("wallet unavailable")
 				}
-				return d.Wallet.ProposeJSON(ctx, argStr(args, "wallet_id"), argStr(args, "asset"),
+				out, err := d.Wallet.ProposeJSON(ctx, argStr(args, "wallet_id"), argStr(args, "asset"),
 					argStr(args, "to_address"), argStr(args, "amount"), tc.Initiator)
+				if err != nil {
+					return "", err
+				}
+				// Inside a background dispatch task: park in
+				// waiting_approval (awakeable) instead of ending the
+				// turn blind. The operator's private-chat approve/deny
+				// signals the task with the outcome; payment itself
+				// still executes only through the existing gate.
+				if tc.TaskID != "" && d.TaskQuestion != nil && d.Store != nil {
+					var intent struct {
+						ID     string `json:"id"`
+						Status string `json:"status"`
+					}
+					// ProposeJSON appends a human note after the JSON.
+					raw := out
+					if i := strings.Index(raw, "\n"); i >= 0 {
+						raw = raw[:i]
+					}
+					if json.Unmarshal([]byte(raw), &intent) == nil && intent.ID != "" &&
+						(intent.Status == "pending" || intent.Status == "proposed" || intent.Status == "") {
+						_ = d.Store.SetSetting("payment_task:"+intent.ID, tc.TaskID)
+						parked, perr := d.TaskQuestion(ctx, tc,
+							"付款待 operator 私訊核准（intent "+intent.ID+"）："+out, nil, true)
+						if perr == nil {
+							return parked, nil
+						}
+					}
+				}
+				return out, nil
 			}},
 		{Name: "wallet_connect_request_payment", Category: CatWallet, Desc: "Preferred way to request a crypto payment or transfer: WalletConnect v2 (no server private key needed). Sends a QR code + MetaMask/Trust/OKX/TokenPocket deep links directly to Telegram so the user connects and signs in their own wallet. Track or cancel with wallet_connect_status, wallet_connect_list, wallet_connect_cancel. Never sign or spend from a hot wallet without confirmation.",
 			Schema: objSchema(

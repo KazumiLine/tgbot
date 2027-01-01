@@ -67,7 +67,8 @@ func dispatchSpecs() []Spec {
 					`,"tool_allowlist":{"type":"array","items":{"type":"string"},"description":"optional tool allowlist for the subagent"}`+
 					`,"topic_tags":{"type":"array","items":{"type":"string"},"description":"topic tags for memory selection"}`+
 					`,"token_budget":`+intProp("per-task token budget (default 60000)")+
-					`,"timeout_minutes":`+intProp("task timeout in minutes (max 60)"),
+					`,"timeout_minutes":`+intProp("task timeout in minutes (max 60)")+
+					`,"notify":`+boolProp("user explicitly said 做完告訴我: report immediately, bypass merge window/quiet hours"),
 				"goal",
 			),
 			Run: func(ctx context.Context, d *Deps, tc core.ToolContext, args json.RawMessage) (string, error) {
@@ -85,6 +86,8 @@ func dispatchSpecs() []Spec {
 					TopicTags:      argStrSlice(args, "topic_tags"),
 					TokenBudget:    argInt(args, "token_budget"),
 					TimeoutMinutes: int(argInt(args, "timeout_minutes")),
+					Notify:         argBool(args, "notify"),
+					OriginMsgID:    tc.TriggerMsgID,
 				}
 				kind := strings.ToLower(strings.TrimSpace(argStr(args, "kind")))
 				if kind == "" {
