@@ -47,6 +47,17 @@ go build -o tgagent ./cmd/server
 
 之後在 Telegram 私訊 Agent 帳號即可指揮；付款確認卡也會發到該私訊，回 `approve <id>` 執行。
 
+## 調度框架（背景任務）
+
+長任務可派給背景 subagent（`dispatch_task`），前台立刻 ack、做完以 handoff 回報；
+查狀態/取消/補需求用 `task_status`/`task_cancel`/`task_steer`，或直接說「背景查…做完告訴我」。
+任務落盤（registry＋checkpoint），重啟可續跑；回報走選擇性策略（必報/合併/沉默/深夜延後），
+heartbeat 定時掃描未投遞結果並重投。主動巡檢（watchlist）與晨間 digest 預設關
+（`dispatch_proactive_enabled=1` 開啟）。所有調度開關可在後台設定 API 唯讀檢視
+（`GET /api/settings` 的 `dispatch_settings`，含現值/生效值/預設）；`dispatcher_enabled=0`
+切回同步路徑，中途切換不需重啟（既有任務仍完成投遞）。設計與取捨見
+`docs/dispatcher-design.md`，審計見 `docs/dispatcher-audit.md`。
+
 ## 安全模型
 
 - 後台固定一組帳密、cookie session；預設只綁 `127.0.0.1`，對外請用反向代理+TLS 或 SSH tunnel。

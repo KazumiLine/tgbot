@@ -1,6 +1,6 @@
 # 架構定案（grill 共識，2026-12-20）
 
-狀態：v1 已實作並經審計缺口修復（2026-12-20）；TG 登入/錢包轉帳待真實帳號/資金實測。研究依據見 `research-architecture-draft.md`，決策紀錄見 `docs/adr/`。
+狀態：v1 已實作並經審計缺口修復（2026-12-20）；調度框架 Phase 1–3 已實作（2027-01-01，main `5d1a5bc`，設計見 `docs/dispatcher-design.md`、審計見 `docs/dispatcher-audit.md`，缺口修復進行中）；TG 登入/錢包轉帳待真實帳號/資金實測，未部署。研究依據見 `research-architecture-draft.md`，決策紀錄見 `docs/adr/`。
 
 ## 產品形狀
 - 單一操作者、固定一組後台帳密；後台只做設定，日常交互（指揮/審批/回報）全在 Telegram。
@@ -26,6 +26,12 @@ internal/config       設定載入；internal/secrets 主金鑰加密
 internal/memory       短期歷史、摘要、SQLite 長期記憶（待審、來源追蹤、核心/取代）、FTS5；
                       可選 retrieval 模式：SQLite 向量（float32 BLOB）＋中文 2-gram 關鍵字混合檢索
 internal/scheduler    routines（行動）/proactivity（只通知）/heartbeat、work queue+lease
+internal/dispatch     調度框架核心：task registry（agent_tasks/task_steps/inbox/outbox/
+                      task_events）、lease/fencing、狀態機、派工守門/預路由、上下文包、
+                      選擇性回報判準、heartbeat 掃描、主動巡檢 watchlist（純函數+registry）
+internal/pipeline     調度接點：dispatch.go（派工/執行器/handoff）、dispatch_report.go
+  （調度部分）        （合併窗回報/heartbeat loop/審批 awakeable/提案鞏固/outbox·inbox 重投）、
+                      dispatch_proactive.go（watch_manage/巡檢派工/晨間 digest/taint park）
 internal/wallet       TRON（TronGrid 薄封裝+本地簽名、能量租借 provider 比價）/
                       ETH（go-ethereum）；私鑰加密 at-rest，AI 不可見
 internal/store        SQLite schema/migrations、schema/migrations、audit intent/finish
@@ -94,3 +100,23 @@ web/                  React+Vite+TS 後台，build 產物 go:embed
 背景任務調度層在 `internal/dispatch`：`agent_tasks`/`task_steps`/`inbox`/`outbox`/`task_events` 落盤、lease/fencing、冪等鍵、狀態機（queued/running/waiting_input/waiting_approval/paused/done/failed/cancelled）。前台確定性預路由處理明確 status/cancel/steer，明確背景請求走受限工具集（無 bash/browser/wallet）派工；subagent 只吃 ≤6k token 上下文包、只回 handoff 摘要（initiator=subagent，不升格 operator）、記憶回寫提案制。`cursor_task` 改背景派工，完成以 handoff 回前台。啟動恢復掃描續跑過期 lease、重放 inbox/outbox、已 checkpoint step 不重打。setting `dispatcher_enabled=0` 切回同步路徑。設計與取捨見 `docs/dispatcher-design.md`。
 
 Phase 2：選擇性回報（必報即時/60 秒合併窗彙報/巡檢無異常與 progress 沉默/深夜延後彙報，`delivered_at` 去重）、heartbeat 30 秒純 DB 掃描（無事零模型呼叫；waiting 逾時 park、stale 主動通知每日上限 3、未投遞回報補投）、審批 awakeable（waiting 問題直送 operator 私訊、回覆/按鈕/付款核准 signal 續跑，不佔 goroutine）、記憶提案鞏固佇列（去重/衝突留 operator/subagent 提案永不 supersede operator 值）、context-select 合併判斷（同呼叫產出 dispatch_mode＋tool_categories）。
+
+## 調度框架（Phase 1–3，2027-01-01）
+
+前台調度 agent＋背景 subagent，設計與取捨見 `docs/dispatcher-design.md`、決策見
+`docs/adr/0006-dispatcher-foreground-background.md`。要點：
+
+- Phase 1：持久化 task registry（四表＋task_events）、lease/fencing、step checkpoint、
+  任務上下文包（≤6k tokens 取代全歷史）、前台受限工具集＋確定性預路由、Cursor 背景化、
+  記憶回寫提案制。`dispatcher_enabled=0` 切回同步路徑。
+- Phase 2：選擇性回報（必報/60 秒合併窗/沉默/深夜延後）、heartbeat 純 DB 掃描
+  （無事零模型呼叫）、審批 awakeable（waiting 任務不佔 goroutine，operator 回答 signal 續跑）、
+  記憶提案鞏固佇列。投遞 at-least-once：送出成功後才標記 delivered，heartbeat 重投
+  pending outbox 與未投遞 handoff/failure inbox 事件。
+- Phase 3：主動推進（watchlist 巡檢＋晨間 digest，預設關、每日上限）、stale steer-first、
+  taint-lite（私人資料讀取標記、對外傳送 sink 審批、scoped grant）。裝置節點 delegate 未做。
+- 同 chat 前台預設 single-writer（session 上限 1，可明示放寬）；subagent 全域並發 2。
+- 開關後台唯讀顯示（`GET /api/settings` 的 `dispatch_settings`）；flag 中途切換不需重啟
+  （關閉時 heartbeat 降為投遞收尾，既有任務完成投遞）。
+- bench：`cmd/benchadapter` 的 `BENCH_DISPATCH=1` 調度模式 drain registry 量任務完成＋
+  handoff，`path_measures` 量各路徑 token 量級；CTRB 統計版未跑。

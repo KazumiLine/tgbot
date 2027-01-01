@@ -90,3 +90,15 @@
   handoff message_bot（grant/深度/次數上限/失敗出聲）
 - [partial] stop-check 為啟發式（未做 utility 模型判斷版）；deployment initiator 無產生點；
   bio/錢包/TG 真實實測待操作者帳號與資金；signer 為程序邊界非權限邊界
+
+## 12. 調度框架 Phase 1–3（2027-01-01，main `5d1a5bc`）
+- [done] Phase 1：task registry 四表＋task_events、lease/fencing、上下文包、前台受限
+  工具集＋預路由、Cursor 背景化、記憶提案制、`dispatcher_enabled` 回退開關
+- [done] Phase 2：選擇性回報、heartbeat 零呼叫掃描、審批 awakeable、提案鞏固
+- [done] Phase 3：watchlist 巡檢＋晨間 digest（預設關）、stale steer-first、taint-lite
+- [done] CTRB formal-dispatch1 96/100、override 0/13（證明 direct 不退化；派工路徑
+  由 benchadapter `BENCH_DISPATCH=1` 調度模式量測，統計版未跑）
+- [partial] 2027-01-01 審計 83 條（完全符合 14／部分 51／未實作 5／不符 7）後缺口
+  修復進行中，判定待複審；前台瘦身 2–4k、歷史蒸餾、拆多 subagent 程式判準、
+  全樹共享預算未實作（量測先行）
+- [partial] 未部署、無真實帳號實測；裝置節點 delegate 未做
