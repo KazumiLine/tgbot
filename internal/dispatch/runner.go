@@ -163,6 +163,16 @@ type Manager struct {
 	// OnStale surfaces a stale-running heartbeat notice (proactive,
 	// capped/deduped by HeartbeatOnce). Nil = record only.
 	OnStale func(task *Task)
+	// OnStaleSteer steers a stale running task to report progress
+	// (Phase 3 steer-first; only used when HeartbeatConfig
+	// .StaleSteerFirst is set). Nil = record only.
+	OnStaleSteer func(task *Task)
+	// OnQueuedStuck surfaces a queued-too-long notice (Phase 3,
+	// capped/deduped like stale). Nil = record only.
+	OnQueuedStuck func(task *Task)
+	// OnDeadlineSoon steers/notifies a task near or past its
+	// deadline (Phase 3). Nil = record only.
+	OnDeadlineSoon func(task *Task, overdue bool)
 	// Cap is the global concurrency cap (default GlobalConcurrency=2).
 	Cap int
 	// LeaseDur is the claim lease (default 90s), renewed while running.

@@ -26,6 +26,32 @@ type HeartbeatConfig struct {
 	// ProactiveDailyCap caps non-must-report heartbeat notices per
 	// account per day. Default 3 (§8); negative disables the cap.
 	ProactiveDailyCap int
+	// StaleSteerFirst (Phase 3): steer the stale subagent to report
+	// progress before notifying the operator; the notice fires
+	// only if it is still stale another StaleAfter window later.
+	// Default off = Phase 2 notify-immediately behavior.
+	StaleSteerFirst bool
+	// QueuedStuckAfter: queued (claimable) longer than this is
+	// stuck. Default 30m; negative disables the scan.
+	QueuedStuckAfter time.Duration
+	// DeadlineWarnBefore: non-terminal tasks whose deadline_at is
+	// within this window (or past) get a proactive steer/notice.
+	// Default 30m; negative disables the scan.
+	DeadlineWarnBefore time.Duration
+}
+
+func (c HeartbeatConfig) queuedStuckAfter() time.Duration {
+	if c.QueuedStuckAfter != 0 {
+		return c.QueuedStuckAfter
+	}
+	return 30 * time.Minute
+}
+
+func (c HeartbeatConfig) deadlineWarnBefore() time.Duration {
+	if c.DeadlineWarnBefore != 0 {
+		return c.DeadlineWarnBefore
+	}
+	return 30 * time.Minute
 }
 
 func (c HeartbeatConfig) staleAfter() time.Duration {
@@ -56,13 +82,16 @@ type HeartbeatScan struct {
 	WaitingOverdue []*Task // waiting_* past wake_at deadline
 	Stale          []*Task // running, lease valid, no progress
 	Undelivered    []*Task // terminal/paused, delivered_at empty
+	QueuedStuck    []*Task // queued claimable too long (Phase 3)
+	DeadlineSoon   []*Task // non-terminal, deadline near/past (Phase 3)
 	PendingOutbox  int
 }
 
 // Empty reports whether the scan found nothing to do (zero-cost tick).
 func (s *HeartbeatScan) Empty() bool {
 	return len(s.WakeDue)+len(s.ExpiredLease)+len(s.WaitingOverdue)+
-		len(s.Stale)+len(s.Undelivered) == 0 && s.PendingOutbox == 0
+		len(s.Stale)+len(s.Undelivered)+len(s.QueuedStuck)+
+		len(s.DeadlineSoon) == 0 && s.PendingOutbox == 0
 }
 
 func (r *Registry) scanTasks(where string, args ...any) ([]*Task, error) {
@@ -125,6 +154,22 @@ func (r *Registry) HeartbeatScanAt(now time.Time, cfg HeartbeatConfig) (*Heartbe
 			scan.Undelivered = append(scan.Undelivered, t)
 		}
 	}
+	if after := cfg.queuedStuckAfter(); after > 0 {
+		stuckS := now.Add(-after).UTC().Format(time.RFC3339)
+		if scan.QueuedStuck, err = r.scanTasks(
+			`status='queued' AND (wake_at='' OR wake_at<=?) AND created_at<=?`,
+			nowS, stuckS); err != nil {
+			return nil, err
+		}
+	}
+	if warn := cfg.deadlineWarnBefore(); warn > 0 {
+		soonS := now.Add(warn).UTC().Format(time.RFC3339)
+		if scan.DeadlineSoon, err = r.scanTasks(
+			`status IN ('queued','running','waiting_input','waiting_approval','paused')
+			 AND deadline_at<>'' AND deadline_at<=?`, soonS); err != nil {
+			return nil, err
+		}
+	}
 	_ = r.db.QueryRow(`SELECT COUNT(*) FROM outbox WHERE status='pending'`).Scan(&scan.PendingOutbox)
 	return scan, nil
 }
@@ -155,13 +200,16 @@ func (r *Registry) RecordProactiveNotice(t *Task, date, reason string) bool {
 // always 0 by construction — recorded so tests/dashboards can assert
 // the zero-cost-when-idle contract.
 type HeartbeatResult struct {
-	Scan            *HeartbeatScan
-	ParkedOverdue   []*Task
-	Delivered       []*Task
-	Silenced        []*Task
-	StaleNotified   []*Task
-	StaleSuppressed int // stale but cap/dedupe held the notice
-	ModelCalls      int
+	Scan                *HeartbeatScan
+	ParkedOverdue       []*Task
+	Delivered           []*Task
+	Silenced            []*Task
+	StaleNotified       []*Task
+	StaleSteered        []*Task // Phase 3 steer-first: asked subagent, operator not yet notified
+	StaleSuppressed     int     // stale but cap/dedupe held the notice
+	QueuedStuckNotified []*Task
+	DeadlineActed       []*Task
+	ModelCalls          int
 }
 
 // HeartbeatOnce executes one scan: park overdue waiting tasks
@@ -208,8 +256,32 @@ func (m *Manager) HeartbeatOnce(now time.Time, cfg HeartbeatConfig,
 		m.Wake()
 	}
 	// Stale running: one proactive notice per task per day, capped.
+	// Phase 3 steer-first: ask the subagent before bothering the
+	// operator; notify only if still stale another window later.
 	date := now.Format("2006-01-02")
 	for _, t := range scan.Stale {
+		if cfg.StaleSteerFirst {
+			steerKey := fmt.Sprintf("heartbeat-steer:%s:%s:%s:%s",
+				t.AccountID, date, t.ID, t.UpdatedAt)
+			lastSteer := m.Registry.LastProactiveActionAt(steerKey)
+			switch DecideStaleAction(now, lastSteer, cfg.staleAfter()) {
+			case StaleSteer:
+				if m.Registry.RecordProactiveAction(t.AccountID, t.ChatID, t.ID, steerKey, "stale-steer") {
+					if m.OnStaleSteer != nil {
+						m.OnStaleSteer(t)
+					}
+					res.StaleSteered = append(res.StaleSteered, t)
+				} else {
+					res.StaleSuppressed++
+				}
+				continue
+			case StaleNone:
+				res.StaleSuppressed++
+				continue
+			case StaleNotify:
+				// fall through to the capped operator notice
+			}
+		}
 		if cap := cfg.proactiveCap(); cap >= 0 &&
 			m.Registry.ProactiveNoticesToday(t.AccountID, date) >= cap {
 			res.StaleSuppressed++
@@ -223,6 +295,42 @@ func (m *Manager) HeartbeatOnce(now time.Time, cfg HeartbeatConfig,
 			m.OnStale(t)
 		}
 		res.StaleNotified = append(res.StaleNotified, t)
+	}
+	// Queued stuck (Phase 3): claimable but unclaimed too long —
+	// concurrency saturation or a wedged claim loop. One capped
+	// notice per task per day; also nudge the claim loop.
+	if len(scan.QueuedStuck) > 0 {
+		m.Wake()
+	}
+	for _, t := range scan.QueuedStuck {
+		if cap := cfg.proactiveCap(); cap >= 0 &&
+			m.Registry.ProactiveNoticesToday(t.AccountID, date) >= cap {
+			continue
+		}
+		if !m.Registry.RecordProactiveNotice(t, date, "queued-stuck") {
+			continue
+		}
+		if m.OnQueuedStuck != nil {
+			m.OnQueuedStuck(t)
+		}
+		res.QueuedStuckNotified = append(res.QueuedStuckNotified, t)
+	}
+	// Deadline near/past (Phase 3): steer running tasks, surface
+	// the rest; one action per task per deadline value.
+	for _, t := range scan.DeadlineSoon {
+		key := fmt.Sprintf("heartbeat-deadline:%s:%s:%s:%s",
+			t.AccountID, date, t.ID, t.DeadlineAt)
+		if !m.Registry.RecordProactiveAction(t.AccountID, t.ChatID, t.ID, key, "deadline") {
+			continue
+		}
+		overdue := false
+		if dl, perr := time.Parse(time.RFC3339, t.DeadlineAt); perr == nil {
+			overdue = now.After(dl)
+		}
+		if m.OnDeadlineSoon != nil {
+			m.OnDeadlineSoon(t, overdue)
+		}
+		res.DeadlineActed = append(res.DeadlineActed, t)
 	}
 	// Undelivered results: policy decides; dedupe via delivered_at.
 	parkedIDs := map[string]bool{}
