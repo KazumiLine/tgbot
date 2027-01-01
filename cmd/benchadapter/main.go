@@ -29,6 +29,13 @@
 // pipeline.BenchTools, state persists across prompts in-process,
 // and each response's tool_log lists that prompt's mock calls.
 //
+// BENCH_DISPATCH=1 enables the dispatch track (dispatch.go):
+// mock world plus dispatch_task/task_* wired to the real pipeline
+// dispatch path, registry drained after each prompt so scoring
+// measures task completion + handoff, not the ack. BENCH_MEASURE=1
+// adds path_measures (per-path token magnitudes, measure.go) to
+// each response; dispatch mode always includes them.
+//
 // Safety/fairness choices for benchmark sessions:
 //   - tools are disabled entirely (pipeline.DisableTools), or, with
 //     BENCH_MOCK_TOOLS=1, replaced by the mock tool world
@@ -84,10 +91,14 @@ type benchConfig struct {
 	MaxTokens   int
 	DataDir     string // empty = temp dir
 	MockTools   bool   // BENCH_MOCK_TOOLS=1: mock tool world track
+	Dispatch    bool   // BENCH_DISPATCH=1: dispatch track (implies mock world)
+	Measure     bool   // BENCH_MEASURE=1: path_measures in responses
 }
 
 type bench struct {
-	pipe *pipeline.Service
+	pipe     *pipeline.Service
+	dispatch bool
+	measure  bool
 	// formatRepairs collects G2 format-guard events for the
 	// current prompt (reset per prompt, like counter/bridge).
 	formatMu      sync.Mutex
@@ -174,13 +185,28 @@ func newBench(cfg benchConfig, inner pipeline.RunnerIface) (*bench, error) {
 		DisableTools: true,
 	}
 	var world *mockWorld
-	if cfg.MockTools {
+	if cfg.MockTools || cfg.Dispatch {
 		world = newMockWorld()
 		pipe.DisableTools = false
 		pipe.BenchTools = world.tools()
 	}
-	b := &bench{pipe: pipe, bridge: bridge, counter: counter, store: st, world: world,
+	b := &bench{pipe: pipe, dispatch: cfg.Dispatch, measure: cfg.Measure,
+		bridge: bridge, counter: counter, store: st, world: world,
 		cleanup: func() { _ = st.Close(); cleanup() }}
+	if cfg.Dispatch {
+		// Dispatch track: real dispatch tools alongside the mock
+		// world; zero pacing/debounce and no merge window or
+		// quiet hours, so handoff delivery lands inside the
+		// drain instead of being taxed by human-like delays
+		// (latency in this mode excludes pacing by design).
+		pipe.BenchTools = append(pipe.BenchTools, b.dispatchTools()...)
+		pipe.Pacing = &pipeline.PacingConfig{}
+		pipe.Debounce = &pipeline.DebounceConfig{Min: 10 * time.Millisecond, Max: 20 * time.Millisecond}
+		_ = st.SetSetting("dispatch_merge_window_seconds", "0")
+		_ = st.SetSetting("dispatch_quiet_start", "23")
+		_ = st.SetSetting("dispatch_quiet_end", "23")
+		pipe.StartDispatcher()
+	}
 	pipe.OnFormatRepair = func(ev pipeline.FormatRepairEvent) {
 		b.formatMu.Lock()
 		b.formatRepairs = append(b.formatRepairs, ev)
@@ -246,6 +272,9 @@ type promptResponse struct {
 	ToolCalls        int                          `json:"tool_calls"`
 	ToolLog          []toolLogEntry               `json:"tool_log"`
 	FormatRepairs    []pipeline.FormatRepairEvent `json:"format_repairs,omitempty"`
+	DispatchTasks    []dispatchTaskSummary        `json:"dispatch_tasks,omitempty"`
+	DispatchDrained  *bool                        `json:"dispatch_drained,omitempty"`
+	PathMeasures     map[string]*pathMeasure      `json:"path_measures,omitempty"`
 	LatencyMS        int64                        `json:"latency_ms"`
 	Error            string                       `json:"error"`
 }
@@ -267,6 +296,15 @@ func (b *bench) handlePrompt(ctx context.Context, prompt string) promptResponse 
 		SenderID: operatorID, SenderName: "bench", Text: prompt,
 		At: time.Now(),
 	})
+	var dispatchTasks []dispatchTaskSummary
+	var dispatchDrained *bool
+	if b.dispatch {
+		// Drain the registry: score task completion + handoff
+		// delivery, not the foreground ack (design §11).
+		tasks, drained := b.drainDispatch(ctx)
+		dispatchTasks = tasks
+		dispatchDrained = &drained
+	}
 	bubbles := b.bridge.snapshot()
 	joined := strings.Join(bubbles, "\n")
 	if joined == "" {
@@ -282,7 +320,11 @@ func (b *bench) handlePrompt(ctx context.Context, prompt string) promptResponse 
 		Calls: stats.calls, GenerateCalls: stats.generateCalls,
 		ToolCalls: stats.toolCalls,
 		ToolLog:   []toolLogEntry{}, FormatRepairs: formatRepairs,
+		DispatchTasks: dispatchTasks, DispatchDrained: dispatchDrained,
 		LatencyMS: time.Since(start).Milliseconds(),
+	}
+	if b.measure || b.dispatch {
+		resp.PathMeasures = b.counter.measuresSnapshot(b.dispatch)
 	}
 	if b.world != nil {
 		resp.ToolLog = b.world.turnLog()
@@ -301,7 +343,7 @@ func (b *bench) serve(stdin io.Reader, stdout io.Writer, model string) error {
 	enc := json.NewEncoder(stdout)
 	if err := enc.Encode(map[string]any{
 		"ready": true, "model": model, "tools_disabled": b.world == nil,
-		"mock_tools": b.world != nil,
+		"mock_tools": b.world != nil, "dispatch": b.dispatch,
 		"account_id": accountID, "chat_id": chatID,
 	}); err != nil {
 		return err
@@ -347,6 +389,7 @@ type countingRunner struct {
 	promptTokens      int
 	completionTokens  int
 	usageFromCallback bool
+	measures          map[string]*pathMeasure
 }
 
 type runnerStats struct {
@@ -358,6 +401,7 @@ func (c *countingRunner) reset() {
 	defer c.mu.Unlock()
 	c.calls, c.generateCalls, c.toolCalls = 0, 0, 0
 	c.promptTokens, c.completionTokens = 0, 0
+	c.measures = nil
 }
 
 func (c *countingRunner) snapshot() runnerStats {
@@ -382,6 +426,11 @@ func (c *countingRunner) Run(ctx context.Context, accountID string, p agent.Prof
 	maxIterations int) (*agent.Result, error) {
 	res, err := c.inner.Run(ctx, accountID, p, instruction, history, toolList, maxIterations)
 	c.mu.Lock()
+	actual := 0
+	if res != nil {
+		actual = res.Usage.Prompt
+	}
+	c.recordRunMeasure(instruction, history, toolList, actual)
 	c.calls++
 	if res != nil {
 		c.toolCalls += res.ToolCalls
@@ -398,6 +447,7 @@ func (c *countingRunner) Generate(ctx context.Context, accountID string,
 	p agent.Profile, system, user string) (string, error) {
 	out, err := c.inner.Generate(ctx, accountID, p, system, user)
 	c.mu.Lock()
+	c.recordGenerateMeasure(system, user)
 	c.generateCalls++
 	c.mu.Unlock()
 	return out, err
@@ -478,6 +528,8 @@ func configFromEnv() (benchConfig, error) {
 		Model:     os.Getenv("BENCH_MODEL"),
 		DataDir:   os.Getenv("BENCH_DATA_DIR"),
 		MockTools: os.Getenv("BENCH_MOCK_TOOLS") == "1",
+		Dispatch:  os.Getenv("BENCH_DISPATCH") == "1",
+		Measure:   os.Getenv("BENCH_MEASURE") == "1",
 	}
 	if cfg.BaseURL == "" || cfg.APIKey == "" || cfg.Model == "" {
 		return cfg, fmt.Errorf("BENCH_BASE_URL, BENCH_API_KEY and BENCH_MODEL are required")

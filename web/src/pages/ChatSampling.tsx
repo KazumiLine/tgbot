@@ -60,7 +60,7 @@ export const samplingSpecs: NumericSpec[] = [
     label: '同時執行的 Session 上限',
     unit: '個',
     max: 10,
-    def: 2,
+    def: 1,
     hint: '每個聊天室最多同時執行幾個 Session，超過的會排隊等待。',
   },
 ];

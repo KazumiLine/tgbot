@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"tgagent/internal/secrets"
 	"tgagent/internal/decision"
+	"tgagent/internal/secrets"
 	"tgagent/internal/store"
 	"tgagent/internal/tools"
 	"tgagent/internal/wallet"
@@ -63,7 +63,7 @@ type accountIn struct {
 	// Tool selector profiles (nil = field omitted: keep stored value).
 	ToolSelectorProfileID         *flexString `json:"tool_selector_profile_id"`
 	ToolSelectorFallbackProfileID *flexString `json:"tool_selector_fallback_profile_id"`
-	Enabled          *bool      `json:"enabled"`
+	Enabled                       *bool       `json:"enabled"`
 	// AutoBio: ensure the "AI 助理" bio marker on connect (default off;
 	// when off, a previously added marker is removed on connect).
 	AutoBio *bool `json:"auto_bio"`
@@ -420,7 +420,7 @@ func (s *Server) updateProfile(w http.ResponseWriter, r *http.Request) {
 		_, err := s.Store.DB().Exec(`UPDATE model_profiles SET name=?,provider=?,base_url=?,model=?,api_key_enc=?,temperature=?,max_tokens=?,
 				thinking=CASE WHEN ? IS NULL THEN thinking ELSE ? END WHERE id=?`,
 			in.Name, in.Provider, in.BaseURL, in.Model, enc, in.Temperature, in.MaxTokens,
-				boolPtrInt(in.Thinking), boolPtrInt(in.Thinking), id)
+			boolPtrInt(in.Thinking), boolPtrInt(in.Thinking), id)
 		if err != nil {
 			writeErr(w, err)
 			return
@@ -429,7 +429,7 @@ func (s *Server) updateProfile(w http.ResponseWriter, r *http.Request) {
 		_, err := s.Store.DB().Exec(`UPDATE model_profiles SET name=?,provider=?,base_url=?,model=?,temperature=?,max_tokens=?,
 				thinking=CASE WHEN ? IS NULL THEN thinking ELSE ? END WHERE id=?`,
 			in.Name, in.Provider, in.BaseURL, in.Model, in.Temperature, in.MaxTokens,
-				boolPtrInt(in.Thinking), boolPtrInt(in.Thinking), id)
+			boolPtrInt(in.Thinking), boolPtrInt(in.Thinking), id)
 		if err != nil {
 			writeErr(w, err)
 			return
@@ -992,7 +992,7 @@ func (s *Server) deleteWatchItem(w http.ResponseWriter, r *http.Request) {
 // can inspect and revoke them; it cannot create them.
 func (s *Server) listApprovalGrants(w http.ResponseWriter, r *http.Request) {
 	rows, err := queryMaps(s.Store.DB(),
-		`SELECT id,account_id,kind,scope,chat_id,pattern,created_at
+		`SELECT id,account_id,kind,scope,chat_id,pattern,created_at,COALESCE(expires_at,'') AS expires_at
 		 FROM approval_grants ORDER BY created_at DESC, id DESC LIMIT ?`,
 		limitParam(r, 200))
 	if err != nil {
@@ -1017,7 +1017,7 @@ func (s *Server) deleteApprovalGrant(w http.ResponseWriter, r *http.Request) {
 
 // observability
 func (s *Server) audit(w http.ResponseWriter, r *http.Request) {
-	rows, err := queryMaps(s.Store.DB(), `SELECT id,account_id,initiator,tool,args,result,error,created_at
+	rows, err := queryMaps(s.Store.DB(), `SELECT id,account_id,initiator,tool,args,result,error,status,COALESCE(task_id,'') AS task_id,created_at
 		FROM audit_logs ORDER BY id DESC LIMIT ?`, limitParam(r, 100))
 	if err != nil {
 		writeErr(w, err)
@@ -1153,39 +1153,39 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 		wcPID = s.Wallet.WCProjectID()
 	}
 	writeJSON(w, 200, map[string]any{
-		"global_instructions":         s.Store.GetSetting("global_instructions"),
-		"web_search_url":              s.Store.GetSetting("web_search_url"),
-		"energy_provider":             s.Store.GetSetting("energy_provider"),
-		"eth_rpc_url":                 s.Store.GetSetting("eth_rpc_url"),
-		"walletconnect_project_id":    wcPID,
-		"tron_grid_api_key_set":       s.Store.GetSetting("tron_grid_api_key_enc") != "",
-		"cursor_api_key_set":          s.Store.GetSetting("cursor_api_key_enc") != "",
-		"cursor_repo_url":             settingOrDefault(s.Store.GetSetting(tools.CursorRepoURLSettingKey), tools.DefaultCursorRepoURL),
-		"cursor_repo_ref":             settingOrDefault(s.Store.GetSetting(tools.CursorRepoRefSettingKey), tools.DefaultCursorRepoRef),
-		"cursor_env_type":             settingOrDefault(s.Store.GetSetting(tools.CursorEnvTypeSettingKey), tools.DefaultCursorEnvType),
-		"cursor_env_name":             settingOrDefault(s.Store.GetSetting(tools.CursorEnvNameSettingKey), tools.DefaultCursorEnvName),
-		"cursor_model":                s.Store.GetSetting(tools.CursorModelSettingKey),
-		"cursor_project_repos":        s.Store.GetSetting(tools.CursorProjectReposSettingKey),
-		"tronsave_api_key_set":        s.Store.GetSetting("tronsave_api_key_enc") != "",
-		"catfee_api_key_set":          s.Store.GetSetting("catfee_api_key_enc") != "",
-		"helper_bot_token_set":        s.Store.GetSetting("helper_bot_token_enc") != "",
-		"helper_bot_username":         s.helperBotUsername(),
-		"public_base_url":             s.Store.GetSetting("public_base_url"),
-		"helper_bot_app_short_name":   s.Store.GetSetting("helper_bot_app_short_name"),
+		"global_instructions":               s.Store.GetSetting("global_instructions"),
+		"web_search_url":                    s.Store.GetSetting("web_search_url"),
+		"energy_provider":                   s.Store.GetSetting("energy_provider"),
+		"eth_rpc_url":                       s.Store.GetSetting("eth_rpc_url"),
+		"walletconnect_project_id":          wcPID,
+		"tron_grid_api_key_set":             s.Store.GetSetting("tron_grid_api_key_enc") != "",
+		"cursor_api_key_set":                s.Store.GetSetting("cursor_api_key_enc") != "",
+		"cursor_repo_url":                   settingOrDefault(s.Store.GetSetting(tools.CursorRepoURLSettingKey), tools.DefaultCursorRepoURL),
+		"cursor_repo_ref":                   settingOrDefault(s.Store.GetSetting(tools.CursorRepoRefSettingKey), tools.DefaultCursorRepoRef),
+		"cursor_env_type":                   settingOrDefault(s.Store.GetSetting(tools.CursorEnvTypeSettingKey), tools.DefaultCursorEnvType),
+		"cursor_env_name":                   settingOrDefault(s.Store.GetSetting(tools.CursorEnvNameSettingKey), tools.DefaultCursorEnvName),
+		"cursor_model":                      s.Store.GetSetting(tools.CursorModelSettingKey),
+		"cursor_project_repos":              s.Store.GetSetting(tools.CursorProjectReposSettingKey),
+		"tronsave_api_key_set":              s.Store.GetSetting("tronsave_api_key_enc") != "",
+		"catfee_api_key_set":                s.Store.GetSetting("catfee_api_key_enc") != "",
+		"helper_bot_token_set":              s.Store.GetSetting("helper_bot_token_enc") != "",
+		"helper_bot_username":               s.helperBotUsername(),
+		"public_base_url":                   s.Store.GetSetting("public_base_url"),
+		"helper_bot_app_short_name":         s.Store.GetSetting("helper_bot_app_short_name"),
 		"helper_bot_browser_app_short_name": s.Store.GetSetting("helper_bot_browser_app_short_name"),
-		"helper_bot_main_app_enabled": s.Store.GetSetting("helper_bot_main_app_enabled"),
+		"helper_bot_main_app_enabled":       s.Store.GetSetting("helper_bot_main_app_enabled"),
 
-		"memory_retrieval_mode":         memoryModeOrLegacy(s.Store.GetSetting("memory_retrieval_mode")),
-		"memory_embedding_provider":     s.Store.GetSetting("memory_embedding_provider"),
-		"memory_embedding_profile_id":   s.Store.GetSetting("memory_embedding_profile_id"),
-		"memory_embedding_base_url":     s.Store.GetSetting("memory_embedding_base_url"),
-		"memory_embedding_model":        s.Store.GetSetting("memory_embedding_model"),
-		"memory_embedding_api_key_set":  s.Store.GetSetting("memory_embedding_api_key_enc") != "",
-		"memory_retrieval_top_k":        s.Store.GetSetting("memory_retrieval_top_k"),
-		"memory_core_max_items":         s.Store.GetSetting("memory_core_max_items"),
-		"memory_core_max_runes":         s.Store.GetSetting("memory_core_max_runes"),
-		"memory_learning_profile_id":    s.Store.GetSetting("memory_learning_profile_id"),
-		"memory_embedding_resolved":     s.Memory.EmbeddingStatus(),
+		"memory_retrieval_mode":        memoryModeOrLegacy(s.Store.GetSetting("memory_retrieval_mode")),
+		"memory_embedding_provider":    s.Store.GetSetting("memory_embedding_provider"),
+		"memory_embedding_profile_id":  s.Store.GetSetting("memory_embedding_profile_id"),
+		"memory_embedding_base_url":    s.Store.GetSetting("memory_embedding_base_url"),
+		"memory_embedding_model":       s.Store.GetSetting("memory_embedding_model"),
+		"memory_embedding_api_key_set": s.Store.GetSetting("memory_embedding_api_key_enc") != "",
+		"memory_retrieval_top_k":       s.Store.GetSetting("memory_retrieval_top_k"),
+		"memory_core_max_items":        s.Store.GetSetting("memory_core_max_items"),
+		"memory_core_max_runes":        s.Store.GetSetting("memory_core_max_runes"),
+		"memory_learning_profile_id":   s.Store.GetSetting("memory_learning_profile_id"),
+		"memory_embedding_resolved":    s.Memory.EmbeddingStatus(),
 
 		"decision_provider":          decision.NormalizeProvider(s.Store.GetSetting("decision_provider")),
 		"gemini_api_key_set":         s.Store.GetSetting("gemini_api_key_enc") != "",
@@ -1207,7 +1207,66 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 		"chat_default_lookback_count":          s.Store.GetSetting("chat_default_lookback_count"),
 		"chat_default_max_concurrent_sessions": s.Store.GetSetting("chat_default_max_concurrent_sessions"),
 		"chat_default_reply_strategy":          s.Store.GetSetting("chat_default_reply_strategy"),
+
+		// Dispatcher switches, read-only (audit M17): current raw
+		// value, effective value after defaults, and the default.
+		// Changing them is still a settings-table edit; the
+		// dispatcher_enabled flag itself takes effect without a
+		// restart (heartbeat tick degrades to delivery-only
+		//收尾 when off), while dispatch_heartbeat_seconds
+		// interval changes need a restart.
+		"dispatch_settings": s.dispatchSettingsView(),
 	})
+}
+
+// dispatchSettingsView renders every dispatcher setting with its
+// raw stored value ("" = unset), the effective value the pipeline
+// will use, and the built-in default. Boolean parsing matches
+// pipeline.dispatchSettingBool: 1/true/yes/on, 0/false/no/off,
+// anything else falls back to the default.
+func (s *Server) dispatchSettingsView() map[string]any {
+	boolView := func(key string, def bool) map[string]any {
+		raw := s.Store.GetSetting(key)
+		eff := def
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "1", "true", "yes", "on":
+			eff = true
+		case "0", "false", "no", "off":
+			eff = false
+		}
+		return map[string]any{"value": raw, "effective": eff, "default": def}
+	}
+	intView := func(key string, def int) map[string]any {
+		raw := s.Store.GetSetting(key)
+		eff := def
+		if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil {
+			eff = n
+		}
+		return map[string]any{"value": raw, "effective": eff, "default": def}
+	}
+	tz := s.Store.GetSetting("dispatch_report_timezone")
+	tzEff := tz
+	if strings.TrimSpace(tzEff) == "" {
+		tzEff = "Asia/Taipei"
+	}
+	return map[string]any{
+		"dispatcher_enabled":            boolView("dispatcher_enabled", true),
+		"dispatch_report_judge":         boolView("dispatch_report_judge", false),
+		"dispatch_proposal_autoapprove": boolView("dispatch_proposal_autoapprove", false),
+		"dispatch_proactive_enabled":    boolView("dispatch_proactive_enabled", false),
+		"dispatch_stale_steer_first":    boolView("dispatch_stale_steer_first", true),
+		"taint_lite_enabled":            boolView("taint_lite_enabled", true),
+		"dispatch_merge_window_seconds": intView("dispatch_merge_window_seconds", 60),
+		"dispatch_heartbeat_seconds":    intView("dispatch_heartbeat_seconds", 30),
+		"dispatch_quiet_start":          intView("dispatch_quiet_start", 0),
+		"dispatch_quiet_end":            intView("dispatch_quiet_end", 7),
+		"dispatch_digest_hour":          intView("dispatch_digest_hour", 8),
+		"dispatch_proactive_daily_cap":  intView("dispatch_proactive_daily_cap", 3),
+		"dispatch_patrol_token_budget":  intView("dispatch_patrol_token_budget", 20000),
+		"dispatch_report_timezone":      map[string]any{"value": tz, "effective": tzEff, "default": "Asia/Taipei"},
+		"restart_required_for":          "dispatch_heartbeat_seconds interval change only; dispatcher_enabled flips live (off = delivery-only收尾 for existing tasks)",
+		"daily_budget_note":             "per-account daily_token_budget=0 means unlimited: the 20% foreground reserve only applies once a daily budget is configured on the account",
+	}
 }
 
 func boolSettingStr(v string) string {
