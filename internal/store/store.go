@@ -241,6 +241,11 @@ func (s *Store) migrate() error {
 		{"agent_jobs", "cursor_agent_id", `ALTER TABLE agent_jobs ADD COLUMN cursor_agent_id TEXT NOT NULL DEFAULT ''`},
 		{"agent_jobs", "cursor_run_id", `ALTER TABLE agent_jobs ADD COLUMN cursor_run_id TEXT NOT NULL DEFAULT ''`},
 		{"agent_jobs", "cursor_agent_url", `ALTER TABLE agent_jobs ADD COLUMN cursor_agent_url TEXT NOT NULL DEFAULT ''`},
+		// Dispatcher (Phase 1): link observability jobs to durable tasks
+		// and stamp audit rows with the owning task id.
+		{"agent_jobs", "parent_job_id", `ALTER TABLE agent_jobs ADD COLUMN parent_job_id TEXT NOT NULL DEFAULT ''`},
+		{"agent_jobs", "task_id", `ALTER TABLE agent_jobs ADD COLUMN task_id TEXT NOT NULL DEFAULT ''`},
+		{"audit_logs", "task_id", `ALTER TABLE audit_logs ADD COLUMN task_id TEXT NOT NULL DEFAULT ''`},
 	} {
 		if err := s.ensureColumn(c.table, c.column, c.ddl); err != nil {
 			return fmt.Errorf("migrate %s.%s: %w", c.table, c.column, err)
@@ -323,10 +328,22 @@ func (s *Store) Audit(accountID, initiator, tool, args, result, errText string) 
 // (status='intent') and returns its id, so a crash mid-execution
 // still leaves a trace. Returns 0 on failure.
 func (s *Store) AuditIntent(accountID, initiator, tool, args string) int64 {
-	res, err := s.db.Exec(`INSERT INTO audit_logs(account_id,initiator,tool,args,status,created_at)
-		VALUES(?,?,?,?,'intent',?)`, accountID, initiator, tool, truncateAudit(args), Now())
+	return s.AuditIntentTask(accountID, initiator, tool, args, "")
+}
+
+// AuditIntentTask is AuditIntent stamped with the dispatch task id that
+// owns the call (empty for foreground/direct runs), so the whole task
+// tree is traceable in audit_logs.
+func (s *Store) AuditIntentTask(accountID, initiator, tool, args, taskID string) int64 {
+	res, err := s.db.Exec(`INSERT INTO audit_logs(account_id,initiator,tool,args,status,created_at,task_id)
+		VALUES(?,?,?,?,'intent',?,?)`, accountID, initiator, tool, truncateAudit(args), Now(), taskID)
 	if err != nil {
-		return 0
+		// Pre-migration database without task_id: fall back unstamped.
+		res, err = s.db.Exec(`INSERT INTO audit_logs(account_id,initiator,tool,args,status,created_at)
+			VALUES(?,?,?,?,'intent',?)`, accountID, initiator, tool, truncateAudit(args), Now())
+		if err != nil {
+			return 0
+		}
 	}
 	id, _ := res.LastInsertId()
 	return id

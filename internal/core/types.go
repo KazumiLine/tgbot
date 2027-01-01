@@ -121,6 +121,24 @@ type ToolContext struct {
 	MediaPath    string
 	MediaMIME    string
 	BatchMsgIDs  []int
+	// TaskID is the durable dispatch task owning this run (empty for
+	// foreground/direct runs). Audit rows and memory proposals are
+	// stamped with it; initiator=subagent runs always carry one.
+	TaskID string
+	// ToolAllowlist, when non-empty, restricts the run to exactly these
+	// tools (foreground dispatcher / subagent brief allowlist). The
+	// gateway hides and rejects everything else, call_tool included.
+	ToolAllowlist []string
+	// Foreground marks a restricted dispatcher run (dispatch + read-only
+	// lookup only; no bash/browser/wallet).
+	Foreground bool
+	// BackgroundCursor marks the background cursor-task executor run:
+	// cursor_task executes synchronously there instead of re-dispatching.
+	BackgroundCursor bool
+	// TaskResumed marks a task attempt after the first: completed tool
+	// checkpoints may be served from the checkpoint cache once instead
+	// of re-executing side effects.
+	TaskResumed bool
 }
 
 // EventSink receives agent run events (for logging/usage).
