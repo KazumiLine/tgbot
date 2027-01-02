@@ -252,6 +252,7 @@ func (s *Service) flushReportTasks(tasks []*dispatch.Task) {
 		if s.injectDispatchNotice(pending[0]) {
 			reg.MarkDelivered(pending[0].ID)
 			s.markDispatchOutboxSent(pending[0].ID)
+			s.deliverBackgroundCursorResult(pending[0])
 		}
 		return
 	}
@@ -298,6 +299,9 @@ func (s *Service) flushReportTasks(tasks []*dispatch.Task) {
 				dispatch.TruncateRunes(text, 500), "", t.ID)
 		}
 	}
+	// Merged digest went out: background Cursor full results follow
+	// it into the same chat (never dropped by merging).
+	s.deliverBackgroundCursorResults(pending)
 	if s.Store != nil {
 		s.Store.LogChat("info", first.AccountID, first.ChatID,
 			fmt.Sprintf("dispatch merged report delivered: %d tasks", len(pending)))
@@ -535,6 +539,7 @@ func (s *Service) redeliverPendingOutbox(now time.Time) int {
 				// this does not repeat every tick.
 				s.injectDispatchNotice(task)
 				s.markDispatchOutboxSent(task.ID)
+				s.deliverBackgroundCursorResult(task)
 				resolved++
 			} else {
 				s.flushReportTasks([]*dispatch.Task{task})
@@ -678,6 +683,7 @@ func (s *Service) heartbeatTick(now time.Time) *dispatch.HeartbeatResult {
 		s.flushDueReports(now)
 		s.redeliverPendingOutbox(now)
 		s.replayPendingInbox(now)
+		s.sweepBackgroundCursorResults()
 		return nil
 	}
 	mgr := s.dispatchManager()
@@ -709,6 +715,9 @@ func (s *Service) heartbeatTick(now time.Time) *dispatch.HeartbeatResult {
 	// not just counted.
 	s.redeliverPendingOutbox(now)
 	s.replayPendingInbox(now)
+	// Background Cursor full results whose report was delivered but
+	// whose full result is still unsent (failure/crash) are retried.
+	s.sweepBackgroundCursorResults()
 	// Proposal consolidation at most hourly (sleep-time cadence).
 	s.reportMu.Lock()
 	due := now.Sub(s.lastConsolidation) >= time.Hour
