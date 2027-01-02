@@ -1389,15 +1389,13 @@ func (s *Service) executeCursorTask(ctx context.Context, task *dispatch.Task, en
 	if err != nil {
 		return dispatch.Outcome{Result: out}, &dispatch.ExecError{Class: dispatch.ClassifyError(err), Err: err}
 	}
+	// Always keep the complete output: the background full-result
+	// delivery (inline <=3500 runes, else .md document) reads it
+	// back when the report reaches the chat, including after a
+	// restart. The 2000-rune handoff summary stays as before.
 	resultRef := ""
-	if len([]rune(out)) > 2000 && s.Store != nil {
-		res, ierr := s.Store.DB().Exec(`INSERT INTO tool_results(account_id,run_id,tool,args,result,created_at)
-			VALUES(?,?,?,?,?,?)`, task.AccountID, task.ID, "cursor_handoff", req.Workspace, out, store.Now())
-		if ierr == nil {
-			if id, _ := res.LastInsertId(); id > 0 {
-				resultRef = fmt.Sprintf("result_id=%d", id)
-			}
-		}
+	if strings.TrimSpace(out) != "" {
+		resultRef = s.persistCursorFullResult(task, out)
 	}
 	return dispatch.Outcome{Result: out, ResultRef: resultRef}, nil
 }
@@ -1498,6 +1496,9 @@ func (s *Service) deliverDispatchTask(task *dispatch.Task) bool {
 	if task.Status.Terminal() || task.Status == dispatch.StatusPaused {
 		reg.MarkDelivered(task.ID)
 		s.markDispatchOutboxSent(task.ID)
+	}
+	if task.Status.Terminal() {
+		s.deliverBackgroundCursorResult(task)
 	}
 	return true
 }

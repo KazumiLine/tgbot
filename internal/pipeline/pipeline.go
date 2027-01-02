@@ -1780,6 +1780,12 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 			return text, nil
 		}
 	}
+	if !opts.suppressSend && strings.HasPrefix(msg.SenderName, "subagent:") {
+		// Handoff reply for a background task: if it claims the
+		// Cursor result is attached or below, make sure the full
+		// result really went out (no-op when already delivered).
+		s.ensureCursorAttachmentForHandoff(msg, text)
+	}
 	if cursorDeliv != nil && cursorDeliv.sendDoc && !opts.suppressSend {
 		if !s.sendCursorDocument(ctx, acct, msg.ChatID, cursorDeliv) {
 			text = cursorDeliveryFallbackText(cursorDeliv)
