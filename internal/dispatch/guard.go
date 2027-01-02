@@ -130,6 +130,15 @@ type GuardInput struct {
 	DailyUsedToday int64
 	// Split, when set, asks for the split recommendation.
 	Split *SplitInput
+	// Admission, when set, applies the authorization table
+	// (authz.go): ignore strength refuses the dispatch, inferred
+	// strength refuses full_access briefs and cursor kind. Nil
+	// keeps pre-authz behavior for callers that cannot yet supply
+	// admission facts (accepted-list/addressing live in pipeline).
+	Admission *AdmissionInput
+	// TaskKind is the dispatch kind (subagent/cursor/...); only
+	// consulted together with Admission (cursor needs explicit).
+	TaskKind Kind
 }
 
 // GuardResult is the guard verdict with the normalized brief.
@@ -162,6 +171,22 @@ func GuardDispatch(in GuardInput) (*GuardResult, error) {
 	}
 	if strings.TrimSpace(b.OutputFormat) == "" {
 		return nil, fmt.Errorf("dispatch refused: brief.output_format is required (handoff shape)")
+	}
+	if in.Admission != nil {
+		adm := EvaluateAdmission(*in.Admission)
+		if adm.Strength == StrengthIgnore {
+			return nil, fmt.Errorf("dispatch refused: admission ignore (%s)", adm.Reason)
+		}
+		if b.FullAccess {
+			if ok, reason := AuthorizeScope(adm.Strength, ScopeFullAccess, in.Admission.FullAccess); !ok {
+				return nil, fmt.Errorf("dispatch refused: %s", reason)
+			}
+		}
+		if in.TaskKind == KindCursor {
+			if ok, reason := AuthorizeScope(adm.Strength, ScopeCursor, in.Admission.FullAccess); !ok {
+				return nil, fmt.Errorf("dispatch refused: cursor dispatch requires explicit authorization: %s", reason)
+			}
+		}
 	}
 	depth := in.ParentDepth + 1
 	if depth > MaxDepth {
@@ -305,7 +330,7 @@ func PreRoute(text string) Route {
 	for _, sig := range longSignals {
 		if strings.Contains(t, sig) {
 			return Route{Mode: RouteDispatch, Reason: "explicit-background:" + sig,
-				Ack: "收到，我開背景任務處理，做完跟你說。"}
+				Ack: TruncateAck("收到，我開背景任務處理，做完跟你說。")}
 		}
 	}
 	return Route{Mode: RouteDirect, Reason: "default-direct"}

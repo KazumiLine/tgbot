@@ -186,6 +186,12 @@ func (r *Registry) EnsureSchema() error {
 	if _, err := r.db.Exec(schema); err != nil {
 		return fmt.Errorf("dispatch migrate: %w", err)
 	}
+	// Authorization-semantics tables (policy/mandate/decision/
+	// subscription, authz.go). IF NOT EXISTS throughout, so old
+	// databases upgrade in place.
+	if err := r.ensureAuthzSchema(); err != nil {
+		return fmt.Errorf("dispatch migrate authz: %w", err)
+	}
 	cols, err := r.tableColumns("agent_tasks")
 	if err != nil {
 		return fmt.Errorf("dispatch migrate: %w", err)
@@ -482,9 +488,18 @@ func (r *Registry) ActiveCount() int {
 	return n
 }
 
-// claimTx claims one specific task inside an immediate transaction so the
-// concurrency cap check and the lease write are atomic against other
-// claimants. Returns the claimed task (fresh lease owner) or nil.
+// claimTx claims one task inside a transaction so the concurrency
+// cap check and the lease write are atomic against other claimants.
+// With taskID empty it claims the oldest claimable task that the
+// slot rule admits. Returns the claimed task (fresh lease owner)
+// or nil.
+//
+// Slot rule (authz.go CanClaimSlot): non-human work (heartbeat /
+// routine patrols, subagent-nested, unknown initiator) may occupy
+// at most capN-1 slots — one slot is reserved so a human message
+// can always start/resume work. ClaimNext therefore skips a queued
+// background task that would take the reserved slot and claims a
+// later human task instead; FIFO order is otherwise preserved.
 func (r *Registry) claimTx(taskID string, capN int, leaseDur time.Duration) (*Task, error) {
 	tx, err := r.db.Begin()
 	if err != nil {
@@ -495,46 +510,108 @@ func (r *Registry) claimTx(taskID string, capN int, leaseDur time.Duration) (*Ta
 		return nil, err
 	}
 	now := r.nowStr()
-	var candID string
+	capN = ClampConcurrency(capN)
+	claimable := func(t *Task) bool {
+		return ((t.Status == StatusQueued && (t.WakeAt == "" || t.WakeAt <= now)) ||
+			(t.Status == StatusRunning && t.LeaseUntil != "" && t.LeaseUntil <= now)) &&
+			t.Attempts < t.MaxAttempts
+	}
+	var candidates []*Task
 	if taskID != "" {
-		candID = taskID
-	} else {
-		// Oldest claimable: queued whose wake_at arrived, or running with
-		// an expired lease (crashed executor), attempts permitting.
-		err = tx.QueryRow(`SELECT id FROM agent_tasks WHERE
-			(status='queued' AND (wake_at='' OR wake_at<=?) AND attempts<max_attempts)
-			OR (status='running' AND lease_until<>'' AND lease_until<=? AND attempts<max_attempts)
-			ORDER BY priority DESC, created_at ASC, id ASC LIMIT 1`, now, now).Scan(&candID)
+		cur, err := scanTask(tx.QueryRow(`SELECT `+taskCols+` FROM agent_tasks WHERE id=?`, taskID))
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, nil
+			return nil, ErrNotFound
 		}
 		if err != nil {
 			return nil, err
 		}
-	}
-	cur, err := scanTask(tx.QueryRow(`SELECT `+taskCols+` FROM agent_tasks WHERE id=?`, candID))
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	claimable := (cur.Status == StatusQueued && (cur.WakeAt == "" || cur.WakeAt <= now)) ||
-		(cur.Status == StatusRunning && cur.LeaseUntil != "" && cur.LeaseUntil <= now)
-	if !claimable || cur.Attempts >= cur.MaxAttempts {
-		return nil, nil
+		candidates = []*Task{cur}
+	} else {
+		// Claimable: queued whose wake_at arrived, or running with
+		// an expired lease (crashed executor), attempts permitting.
+		rows, err := tx.Query(`SELECT `+taskCols+` FROM agent_tasks WHERE
+			(status='queued' AND (wake_at='' OR wake_at<=?) AND attempts<max_attempts)
+			OR (status='running' AND lease_until<>'' AND lease_until<=? AND attempts<max_attempts)
+			ORDER BY priority DESC, created_at ASC, id ASC LIMIT 50`, now, now)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			t, serr := scanTask(rows)
+			if serr != nil {
+				rows.Close()
+				return nil, serr
+			}
+			candidates = append(candidates, t)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		// The reserved slot must find a human task even when >50
+		// background tasks queue ahead of it.
+		human, herr := scanTask(tx.QueryRow(`SELECT `+taskCols+` FROM agent_tasks WHERE
+			initiator IN ('operator','person') AND attempts<max_attempts
+			AND ((status='queued' AND (wake_at='' OR wake_at<=?))
+				OR (status='running' AND lease_until<>'' AND lease_until<=?))
+			ORDER BY priority DESC, created_at ASC, id ASC LIMIT 1`, now, now))
+		if herr == nil {
+			seen := false
+			for _, c := range candidates {
+				if c.ID == human.ID {
+					seen = true
+					break
+				}
+			}
+			if !seen {
+				candidates = append(candidates, human)
+			}
+		} else if !errors.Is(herr, sql.ErrNoRows) {
+			return nil, herr
+		}
 	}
 	// Concurrency cap applies to expired-lease reclaim too (audit
 	// M12: reclaim previously bypassed the cap and could reach
-	// cap+1 running). The candidate itself is excluded from the
-	// active count; capN is hard-clamped (audit M14).
-	capN = ClampConcurrency(capN)
-	var active int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM agent_tasks
-		WHERE status='running' AND lease_until>? AND id<>?`, now, candID).Scan(&active); err != nil {
+	// cap+1 running). Queued/expired candidates hold no valid lease,
+	// so they are never in the active count; capN is hard-clamped
+	// (audit M14).
+	var active, activeNonHuman int
+	if err := tx.QueryRow(`SELECT COUNT(*),
+		COALESCE(SUM(CASE WHEN initiator IN ('operator','person') THEN 0 ELSE 1 END),0)
+		FROM agent_tasks WHERE status='running' AND lease_until>?`, now).
+		Scan(&active, &activeNonHuman); err != nil {
 		return nil, err
 	}
-	if active >= capN {
+	// Is a human task waiting to claim? Only consulted by the cap=1
+	// starvation guard in CanClaimSlot.
+	humanWaiting := false
+	for _, c := range candidates {
+		if claimable(c) && IsHumanInitiator(c.Initiator) {
+			humanWaiting = true
+			break
+		}
+	}
+	if !humanWaiting && taskID != "" {
+		var n int
+		_ = tx.QueryRow(`SELECT COUNT(*) FROM agent_tasks WHERE id<>?
+			AND initiator IN ('operator','person') AND attempts<max_attempts
+			AND ((status='queued' AND (wake_at='' OR wake_at<=?))
+				OR (status='running' AND lease_until<>'' AND lease_until<=?))`,
+			taskID, now, now).Scan(&n)
+		humanWaiting = n > 0
+	}
+	var cur *Task
+	for _, c := range candidates {
+		if !claimable(c) {
+			continue
+		}
+		waiting := humanWaiting && !IsHumanInitiator(c.Initiator)
+		if ok, _ := CanClaimSlot(c.Initiator, active, activeNonHuman, capN, waiting); ok {
+			cur = c
+			break
+		}
+	}
+	if cur == nil {
 		return nil, nil
 	}
 	owner := NewLeaseOwner()
@@ -543,7 +620,7 @@ func (r *Registry) claimTx(taskID string, capN int, leaseDur time.Duration) (*Ta
 		attempts=attempts+1, version=version+1, cancel_requested=0, delivered_at='',
 		started_at=CASE WHEN started_at='' THEN ? ELSE started_at END, updated_at=?,
 		progress_at=?
-		WHERE id=? AND version=?`, owner, until, now, now, now, candID, cur.Version)
+		WHERE id=? AND version=?`, owner, until, now, now, now, cur.ID, cur.Version)
 	if err != nil {
 		return nil, err
 	}
@@ -553,7 +630,7 @@ func (r *Registry) claimTx(taskID string, capN int, leaseDur time.Duration) (*Ta
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	return r.GetTask(candID)
+	return r.GetTask(cur.ID)
 }
 
 // ClaimTask tries to claim one specific queued/expired task under the
@@ -1309,16 +1386,41 @@ func (r *Registry) RequestCancel(taskID, reason string) (*Task, error) {
 
 // Resume requeues a paused/failed task (attempts reset is the caller's
 // choice via extraAttempts). Already-queued is an idempotent no-op.
+//
+// Mandate revalidation (authz.go): a mandated task is re-checked
+// before it may run again. This legacy entry point has no current
+// admission input, so it enforces the policy half (accept_mode=off
+// blocks) and records that revocation/downgrade were not checked;
+// callers that know the source's current standing should use
+// ResumeWithAdmission. A task with no mandate (legacy) resumes as
+// before, with the compatibility pass recorded in task_events.
+// A blocked resume changes nothing: no attempts are granted and
+// the status is untouched.
 func (r *Registry) Resume(taskID string, extraAttempts int) (*Task, error) {
-	if extraAttempts > 0 {
-		_, _ = r.db.Exec(`UPDATE agent_tasks SET max_attempts=max_attempts+? WHERE id=?`, extraAttempts, taskID)
-	}
+	return r.resume(taskID, extraAttempts, nil)
+}
+
+// ResumeWithAdmission is Resume with full mandate revalidation
+// against the source's current standing (see RevalidateMandate):
+// revoked authorization, strength downgrade, scope loss, or
+// policy accept_mode=off block the resume with ErrResumeBlocked.
+func (r *Registry) ResumeWithAdmission(taskID string, extraAttempts int, current AdmissionInput) (*Task, error) {
+	return r.resume(taskID, extraAttempts, &current)
+}
+
+func (r *Registry) resume(taskID string, extraAttempts int, current *AdmissionInput) (*Task, error) {
 	cur, err := r.GetTask(taskID)
 	if err != nil {
 		return nil, err
 	}
+	if err := r.revalidateForResume(taskID, current); err != nil {
+		return nil, err
+	}
+	if extraAttempts > 0 {
+		_, _ = r.db.Exec(`UPDATE agent_tasks SET max_attempts=max_attempts+? WHERE id=?`, extraAttempts, taskID)
+	}
 	if cur.Status == StatusQueued {
-		return cur, nil
+		return r.GetTask(taskID)
 	}
 	return r.Transition(taskID, StatusQueued, TransitionOpts{Detail: "resume"})
 }

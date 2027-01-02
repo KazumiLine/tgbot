@@ -332,6 +332,20 @@ func (r *Registry) ReservePatrol(w *WatchItem, now time.Time, capN int) (res *Pa
 	if !r.LastProactiveActionAt(slotKey).IsZero() {
 		return nil, false, false // slot already dispatched
 	}
+	// Acceptance gate (authz.go): policy accept_mode=observe records
+	// a would-accept decision and dispatches nothing; off likewise.
+	// The slot/cap are not consumed (nothing recorded under slotKey),
+	// so flipping to auto within the same slot can still patrol.
+	// Default policy is auto, preserving pre-authz behavior. A gate
+	// error fails closed (no patrol) rather than dispatching
+	// unrecorded.
+	gate, gerr := r.GateAcceptance(
+		AdmissionInput{Source: SourcePatrol, InAllowlist: true},
+		w.AccountID, w.ChatID, "decision:"+slotKey,
+		"patrol watch "+w.ID+" "+w.Title)
+	if gerr != nil || !gate.Proceed {
+		return nil, false, false
+	}
 	return &PatrolReservation{Item: w, SlotKey: slotKey, Date: date, Cap: capN, At: now}, false, true
 }
 
