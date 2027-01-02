@@ -166,11 +166,19 @@ var (
 	xmlOnlyRe      = regexp.MustCompile(`(?i)只輸出\s*XML|only\s+(?:output\s+)?XML|XML\s+only`)
 	yamlOnlyRe     = regexp.MustCompile(`(?i)只輸出\s*YAML|only\s+(?:output\s+)?YAML|YAML\s+only`)
 	tableOnlyRe    = regexp.MustCompile(`只輸出\s*(?:Markdown\s*)?表格|只輸出\s*Markdown`)
-	codeBlockRe    = regexp.MustCompile(`(?i)只輸出一個\s*([A-Za-z+#]+)?\s*(?:code\s*block|程式碼區塊)|only\s+(?:output\s+)?(?:one|a|an)\s+([A-Za-z+#]+)?\s*code\s*block`)
-	noCodeRe       = regexp.MustCompile(`(?i)不要[^。\n]{0,8}code\s*(?:block|fence)|no\s+code\s*block|without\s+(?:a\s+)?code\s*block`)
-	linePrefixRe   = regexp.MustCompile(`每行以「(.{1,8}?)」開頭`)
-	literalRe      = regexp.MustCompile(`只(?:回答|輸出)「([^」]{1,30})」(?:\s*或「([^」]{1,30})」)?`)
-	onlyPhraseRe   = regexp.MustCompile(`(?i)只回答|只輸出|answer\s+only|only\s+answer`)
+	// Code-block requests come in many phrasings: 只輸出一個 python
+	// code block / 只輸出完整模組的 python code block / 只給 code
+	// block. Missing one is dangerous: the
+	// generic onlyAnswer fallback below would read "只輸出…code
+	// block" as one-line-no-fence and the repair turn would flatten
+	// valid fenced code into a single broken line
+	// (RealCodeBench-mini T1). Intervening text is bounded and may
+	// not cross a sentence boundary.
+	codeBlockRe  = regexp.MustCompile(`(?i)(?:只輸出|只給|僅輸出|僅給|only\s+(?:output\s+)?(?:one|a|an|the)?)[^。\n]{0,24}?(?:([A-Za-z+#]+)\s+)?(?:code\s*block|程式碼區塊)`)
+	noCodeRe     = regexp.MustCompile(`(?i)不要[^。\n]{0,8}code\s*(?:block|fence)|no\s+code\s*block|without\s+(?:a\s+)?code\s*block`)
+	linePrefixRe = regexp.MustCompile(`每行以「(.{1,8}?)」開頭`)
+	literalRe    = regexp.MustCompile(`只(?:回答|輸出)「([^」]{1,30})」(?:\s*或「([^」]{1,30})」)?`)
+	onlyPhraseRe = regexp.MustCompile(`(?i)只回答|只輸出|answer\s+only|only\s+answer`)
 )
 
 // descriptiveQuestion reports whether the matched phrase is being
@@ -259,11 +267,13 @@ func detectFormatSpec(user string) formatSpec {
 	if tableOnlyRe.MatchString(text) {
 		sp.tableOnly = true
 	}
-	if m := codeBlockRe.FindStringSubmatch(text); m != nil {
+	if loc := codeBlockRe.FindStringIndex(text); loc != nil && !descriptiveQuestion(text, loc) {
+		m := codeBlockRe.FindStringSubmatch(text)
 		sp.codeBlock = true
 		sp.codeLang = strings.ToLower(m[1])
-		if sp.codeLang == "" {
-			sp.codeLang = strings.ToLower(m[2])
+		switch sp.codeLang {
+		case "the", "a", "an", "one", "complete", "full":
+			sp.codeLang = ""
 		}
 	}
 	if noCodeRe.MatchString(text) {
@@ -290,7 +300,9 @@ func detectFormatSpec(user string) formatSpec {
 	structural := sp.exactLines > 0 || sp.listItems > 0 || sp.jsonOnly ||
 		sp.xmlOnly || sp.yamlOnly || sp.tableOnly || sp.codeBlock ||
 		sp.noCodeBlock || sp.exactLiteral != "" || len(sp.literalOptions) > 0
-	if loc := onlyPhraseRe.FindStringIndex(text); !structural && loc != nil &&
+	mentionsCodeBlock := strings.Contains(strings.ToLower(text), "code block") ||
+		strings.Contains(text, "程式碼區塊") || strings.Contains(text, "code fence")
+	if loc := onlyPhraseRe.FindStringIndex(text); !structural && !mentionsCodeBlock && loc != nil &&
 		!descriptiveQuestion(text, loc) &&
 		!strings.Contains(text, "只回答我") && !strings.Contains(text, "只回答一個問題") {
 		sp.onlyAnswer = true

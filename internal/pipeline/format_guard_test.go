@@ -252,3 +252,45 @@ func TestFormatGuardBoundedLongReplySkipsRepair(t *testing.T) {
 		t.Fatalf("long reply: calls=%d ev=%+v", calls, ev)
 	}
 }
+
+// RealCodeBench-mini T1 regression: "只輸出完整模組的 python code
+// block" must be a code-block spec, not onlyAnswer (one line, no
+// fence) — the latter made the repair turn flatten valid fenced
+// code into a single syntactically broken line.
+func TestFormatGuardCodeBlockPhrasingsNotOnlyAnswer(t *testing.T) {
+	for _, msg := range []string{
+		"寫一個 Python 函式 checkout(items, member=False)。只輸出完整模組的 python code block，不要解釋。",
+		"寫 Python 函式 normalize_username(name)。只輸出完整模組 code block。",
+		"輸出更新後的完整模組，只給 code block。",
+		"輸出完整模組，只給 python code block，不要解釋。",
+	} {
+		sp := detectFormatSpec(msg)
+		if !sp.codeBlock || sp.onlyAnswer {
+			t.Errorf("detect %q = %+v, want codeBlock and not onlyAnswer", msg, sp)
+		}
+	}
+	// A conforming fenced reply must pass untouched: no repair call.
+	calls := 0
+	gen := func(ctx context.Context, system, user string) (string, error) {
+		calls++
+		return "def f(): return 1", nil
+	}
+	reply := "```python\ndef stock_status(qty, reserved=0):\n    if qty <= 0:\n        return 'out'\n    return 'in_stock'\n```"
+	out, ev := formatGuardValidateAndRepair(context.Background(),
+		"寫 Python 函式 stock_status(qty, reserved=0)。只輸出完整模組 code block。", reply, gen)
+	if calls != 0 || ev != nil || out != reply {
+		t.Fatalf("fenced code was repaired/flattened: calls=%d ev=%+v out=%q", calls, ev, out)
+	}
+	// Bare multi-line code under a code-block request is a form
+	// violation (missing fence), repaired by fencing, never by
+	// flattening to one line.
+	gen2 := func(ctx context.Context, system, user string) (string, error) {
+		return "```python\ndef f():\n    return 1\n```", nil
+	}
+	out, ev = formatGuardValidateAndRepair(context.Background(),
+		"只輸出完整模組的 python code block，不要解釋。",
+		"def f():\n    return 1", gen2)
+	if ev == nil || !ev.Repaired || !strings.Contains(out, "\n    return 1") {
+		t.Fatalf("bare code fencing repair: out=%q ev=%+v", out, ev)
+	}
+}
