@@ -362,8 +362,10 @@ func (s *Service) dispatchTaskTool(ctx context.Context, tc core.ToolContext, bri
 		// Mandate + subscription before claim: a task whose
 		// authorization cannot be recorded is cancelled, never
 		// left executable without a mandate. Idempotent retries
-		// (created=false) keep the original mandate state;
-		// legacy tasks stay legacy-compatible.
+		// (created=false) keep the original mandate state; a
+		// pre-authz legacy task hit by an idempotent retry is
+		// converged at resume time (conservative backfill, or
+		// operator-explicit-only for full_access/cursor).
 		if merr := s.attachMandateAndSubscription(reg, mgr, stored, adm,
 			admStrength, mandateScope(kind, brief)); merr != nil {
 			return "", merr
@@ -591,9 +593,14 @@ func (s *Service) taskResumeTool(_ context.Context, tc core.ToolContext, taskID 
 	// standing before anything is granted: revoked authorization,
 	// strength downgrade, scope loss, or policy accept_mode=off
 	// block the resume (force overrides error class, never
-	// authorization). Legacy tasks without a mandate resume as
-	// before. Budget append happens only after revalidation
-	// passes, so a blocked resume changes nothing.
+	// authorization). A legacy task without a mandate is converged
+	// inside revalidation: standard scope gets a conservative
+	// inferred mandate backfilled (revocation/policy=off then
+	// apply), full_access/cursor legacy work resumes only on an
+	// operator-explicit (operator DM) admission and is never
+	// backfilled into an explicit mandate. Budget append happens
+	// only after revalidation passes, so a blocked resume changes
+	// nothing.
 	updated, err := reg.ResumeWithAdmission(taskID, extraAttempts, s.admissionForDispatch(tc))
 	if err != nil {
 		return "", err

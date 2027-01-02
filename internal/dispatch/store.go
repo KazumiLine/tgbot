@@ -1390,10 +1390,13 @@ func (r *Registry) RequestCancel(taskID, reason string) (*Task, error) {
 // Mandate revalidation (authz.go): a mandated task is re-checked
 // before it may run again. This legacy entry point has no current
 // admission input, so it enforces the policy half (accept_mode=off
-// blocks) and records that revocation/downgrade were not checked;
-// callers that know the source's current standing should use
-// ResumeWithAdmission. A task with no mandate (legacy) resumes as
-// before, with the compatibility pass recorded in task_events.
+// blocks every resume) and records that revocation/downgrade were
+// not checked; callers that know the source's current standing
+// should use ResumeWithAdmission. A standard legacy task with no
+// mandate gets a conservative inferred mandate backfilled; a
+// privileged (full_access/cursor) legacy task is blocked here —
+// only ResumeWithAdmission under an operator-explicit admission
+// may resume it, and no mandate is ever recorded for it.
 // A blocked resume changes nothing: no attempts are granted and
 // the status is untouched.
 func (r *Registry) Resume(taskID string, extraAttempts int) (*Task, error) {
@@ -1456,10 +1459,15 @@ type Recovery struct {
 // Recover scans for work left by a previous process: expired running
 // leases become claimable, poison tasks (attempts exhausted) and overdue
 // waiting tasks park in paused, and unprocessed inbox/outbox rows are
-// returned for replay. It never deletes anything.
+// returned for replay. It never deletes anything. It also backfills
+// conservative inferred mandates for resumable legacy tasks that have
+// none (authz.go BackfillLegacyMandates; privileged legacy tasks are
+// skipped, never backfilled) — best-effort, since resume-time
+// revalidation is the enforcement point.
 func (r *Registry) Recover() (*Recovery, error) {
 	now := r.nowStr()
 	rec := &Recovery{}
+	_, _, _ = r.BackfillLegacyMandates()
 	// Poison / overdue parking first so the lists below are post-scan.
 	// Legacy waiting rows with no wake_at park after the default
 	// waiting deadline too (audit L2: never wait forever).

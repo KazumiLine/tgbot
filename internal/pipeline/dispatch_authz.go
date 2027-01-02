@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"tgagent/internal/core"
 	"tgagent/internal/dispatch"
+	"tgagent/internal/scheduler"
 	"tgagent/internal/store"
 )
 
@@ -167,6 +169,74 @@ func (s *Service) attachMandateAndSubscription(reg *dispatch.Registry, mgr *disp
 	return nil
 }
 
+// gateRoutineRun is the acceptance gate for a routine body firing
+// (routine/proactive/heartbeat/goal), the counterpart of the
+// inferred-dispatch gate in dispatchTaskTool: a routine is standing
+// operator configuration, not a direct human ask, so it runs at
+// inferred strength and observe/off must be able to hold it without
+// disabling it. Every firing path funnels through RunRoutine —
+// timer tick, event-condition match, webhook POST, manual trigger —
+// so gating here covers all of them:
+//
+//   - schedule/event/manual: SourceSchedule, allowlisted (the
+//     routine exists, is enabled, and fired).
+//   - webhook: SourceWebhook, verified+allowlisted (the handler
+//     verified the shared secret before Trigger; an unverified
+//     webhook never reaches RunRoutine).
+//
+// The dedupe key carries the routine id and the trigger slot (the
+// scheduled NextRunAt for timer firings; the firing minute for
+// event/webhook/manual, which have no slot), so repeated ticks of
+// the same slot record one decision. GateAcceptance appends the
+// accept_mode, so observe→auto within a slot still records fresh.
+//
+// Returns proceed=false (with a recorded decision + audit/log) when
+// policy observe/off holds the firing: the caller returns nil, no
+// model runs, the routine stays enabled and its next slot fires as
+// scheduled, and a goal routine is not judged achieved. A gate
+// error fails closed. Dispatcher disabled: always proceed, no
+// decision recorded (pre-gate behavior unchanged).
+func (s *Service) gateRoutineRun(r scheduler.Routine) (bool, error) {
+	if !s.dispatcherEnabled() {
+		return true, nil
+	}
+	reg := s.dispatchRegistry()
+	if reg == nil {
+		return false, fmt.Errorf("routine %s gate: dispatch registry unavailable (fail closed)", r.ID)
+	}
+	trigger := r.TriggerType
+	if trigger == "" {
+		trigger = "schedule"
+	}
+	adm := dispatch.AdmissionInput{Source: dispatch.SourceSchedule, InAllowlist: true}
+	if r.TriggerType == "webhook" {
+		adm.Source = dispatch.SourceWebhook
+		adm.Verified = true
+	}
+	slot := time.Now().UTC().Truncate(time.Minute).Format(time.RFC3339)
+	if trigger == "schedule" && r.NextRunAt != "" {
+		slot = r.NextRunAt
+	}
+	detail := fmt.Sprintf("routine %q kind=%s trigger=%s id=%s slot=%s",
+		r.Name, r.Kind, trigger, r.ID, slot)
+	gate, err := reg.GateAcceptance(adm, r.AccountID, r.ChatID,
+		"routine:"+r.AccountID+":"+r.ID+":"+slot, detail)
+	if err != nil {
+		return false, fmt.Errorf("routine %s acceptance gate failed (fail closed): %w", r.ID, err)
+	}
+	if gate.Proceed {
+		return true, nil
+	}
+	if s.Store != nil {
+		s.Store.Audit(r.AccountID, "routine", "routine_gate_blocked", r.ID,
+			gate.Decision.Reason+" | "+detail, "")
+		s.Store.LogChat("info", r.AccountID, r.ChatID,
+			fmt.Sprintf("routine %q (%s) held by acceptance gate: %s; not executed, routine stays enabled",
+				r.Name, r.Kind, gate.Decision.Reason))
+	}
+	return false, nil
+}
+
 func (s *Service) rollbackDispatchTask(reg *dispatch.Registry, mgr *dispatch.Manager, taskID, reason string) {
 	if mgr != nil {
 		_, _ = mgr.CancelTask(taskID, reason)
@@ -175,24 +245,98 @@ func (s *Service) rollbackDispatchTask(reg *dispatch.Registry, mgr *dispatch.Man
 	_, _ = reg.RequestCancel(taskID, reason)
 }
 
+// steerIntent reports whether a follow-up message explicitly
+// declares itself a steer/correction for the subscribed task, by a
+// leading marker after an optional @mention:
+//
+//   - 「補充：」「修正：」「更正：」「追加：」「steer:」「/steer 」
+//     (marker + separator + non-empty content; the separator is
+//     required so 「補充說明一下」 stays ordinary chat)
+//   - 「改成…」「改為…」 (verb prefix + non-empty content)
+//
+// Anything else is ordinary chat and must not be consumed, however
+// relevant it looks: relevance judgment belongs to the foreground.
+func steerIntent(text string) bool {
+	t := strings.TrimSpace(text)
+	for strings.HasPrefix(t, "@") {
+		i := strings.IndexAny(t, " \t")
+		if i < 0 {
+			return false
+		}
+		t = strings.TrimSpace(t[i+1:])
+	}
+	if t == "" {
+		return false
+	}
+	for _, p := range []string{"改成", "改為"} {
+		if strings.HasPrefix(t, p) && strings.TrimSpace(t[len(p):]) != "" {
+			return true
+		}
+	}
+	low := strings.ToLower(t)
+	for _, p := range []string{"補充", "修正", "更正", "追加", "steer", "/steer"} {
+		if !strings.HasPrefix(low, p) {
+			continue
+		}
+		rest := t[len(p):]
+		if rest == "" {
+			continue
+		}
+		// Separator required: colon/comma (full or half width) or
+		// whitespace. 「steering…」/「補充說明」 have none.
+		switch r := []rune(rest)[0]; r {
+		case '：', ':', '，', ',', ' ', '\t':
+			if strings.TrimSpace(strings.TrimLeft(rest, "：:，, \t")) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// replyToTaskMessage reports whether msg replies to an assistant
+// message that names this task (stale/progress notices carry the
+// task id). A generic reply to the assistant is addressing, not
+// task intent; only a reply to a message about this task counts as
+// explicit steer intent for a running/queued task.
+func (s *Service) replyToTaskMessage(msg core.IncomingMessage, task *dispatch.Task) bool {
+	if msg.ReplyToID <= 0 || s.Memory == nil {
+		return false
+	}
+	ref, err := s.Memory.FindByTGMsgID(msg.AccountID, msg.ChatID, msg.ReplyToID)
+	return err == nil && ref != nil && ref.Role == "assistant" &&
+		strings.Contains(ref.Content, task.ID)
+}
+
 // routeFollowUpMessage is the follow-up routing hook at the message
 // 入口 (003 §4–6), deliberately narrow so normal chat is never
-// hijacked by a subscription:
+// hijacked by a subscription. Consumption requires ALL of: the
+// sender owns the subscription (RouteFollowUp; non-owner and
+// context-only never gain steer authority), the task belongs to
+// this account (subscriptions are chat-keyed, so a same-chat-id
+// message under another account must not steer it), and the
+// message is addressed (private chat or @/reply-to-assistant —
+// ambient group talk never steers). On top of that:
 //
-//   - owner follow-up to a waiting_input/waiting_approval task,
-//     addressed (private chat or @/reply-to-assistant): delivered as
-//     the task's steer/answer and consumed — this is the
-//     「直接回覆這則訊息即可」 path, deterministically, instead of
-//     relying on the foreground model to call task_steer.
-//   - context-only subscription: the text attaches to the task brief
-//     as context_history (no authority, does not wake the task) and
-//     the message continues to the foreground untouched.
-//   - handback (out-of-scope phrase, non-owner, terminal task) and
-//     owner follow-ups to running/queued tasks: not consumed; the
-//     foreground re-routes as a fresh request under normal admission
-//     (running-task steer still goes through task_steer/PreRoute).
+//   - waiting_input/waiting_approval task: any addressed owner
+//     follow-up is the answer — delivered as steer and consumed,
+//     the 「直接回覆這則訊息即可」 path.
+//   - running/queued task: consumed only with explicit steer
+//     intent (steerIntent marker, or a reply to an assistant
+//     message naming this task). Delivered as a steer event: a
+//     running executor drains it mid-run, a queued task's next
+//     attempt reads it from the inbox/brief. Ordinary owner chat
+//     while a task runs is NOT consumed.
+//   - context-only subscription: attaches as context_history (no
+//     authority, does not wake the task), never consumed — even
+//     with a steer marker.
+//   - handback (out-of-scope phrase — checked before owner routing,
+//     so 「補充：這是新任務」 still hands back), non-owner, paused or
+//     terminal task: not consumed; the foreground re-routes as a
+//     fresh request under normal admission.
 //
-// Returns consumed=true only for the waiting-task answer path.
+// The steer event carries a dedupe key from the Telegram message
+// identity, so a redelivered/edited message cannot steer twice.
 func (s *Service) routeFollowUpMessage(msg core.IncomingMessage) bool {
 	if !s.dispatcherEnabled() || strings.TrimSpace(msg.Text) == "" || msg.IsButtonCallback {
 		return false
@@ -208,27 +352,43 @@ func (s *Service) routeFollowUpMessage(msg core.IncomingMessage) bool {
 	switch route.Action {
 	case dispatch.FollowUpActionRoute:
 		task, gerr := reg.GetTask(route.TaskID)
-		if gerr != nil || !task.Status.Waiting() {
-			return false // running/queued: foreground decides (no hijack)
-		}
-		if task.AccountID != msg.AccountID {
+		if gerr != nil {
 			return false
 		}
-		if msg.ChatType != "private" && !s.addressesBot(msg) {
-			return false // ambient group talk is not an answer
+		if task.AccountID != msg.AccountID {
+			return false // cross-account: chat-keyed subscription must not steer
 		}
-		s.appendBriefSteer(task, msg.Text)
+		if msg.ChatType != "private" && !s.addressesBot(msg) {
+			return false // ambient group talk is not an answer/steer
+		}
+		kind := ""
+		switch {
+		case task.Status.Waiting():
+			kind = "answer to waiting task"
+		case task.Status == dispatch.StatusRunning || task.Status == dispatch.StatusQueued:
+			if !steerIntent(msg.Text) && !s.replyToTaskMessage(msg, task) {
+				return false // ordinary chat while a task runs: no hijack
+			}
+			kind = "steer to " + string(task.Status) + " task"
+		default:
+			return false // paused/terminal: foreground decides
+		}
 		mgr := s.dispatchManager()
 		if mgr == nil {
 			return false
 		}
-		if _, serr := mgr.SignalTask(task.ID, dispatch.EventSteer, "",
-			map[string]any{"text": msg.Text}); serr != nil {
+		dedupe := ""
+		if msg.MsgID > 0 {
+			dedupe = fmt.Sprintf("followup-steer:%s:%d:%d", msg.AccountID, msg.ChatID, msg.MsgID)
+		}
+		if _, serr := mgr.SignalTask(task.ID, dispatch.EventSteer, dedupe,
+			map[string]any{"text": msg.Text, "via": "followup", "sender_id": msg.SenderID}); serr != nil {
 			return false
 		}
+		s.appendBriefSteer(task, msg.Text)
 		if s.Store != nil {
 			s.Store.LogChat("info", msg.AccountID, msg.ChatID,
-				fmt.Sprintf("follow-up routed as answer to waiting task %s (%s)", task.ID, route.Reason))
+				fmt.Sprintf("follow-up routed as %s %s (%s)", kind, task.ID, route.Reason))
 		}
 		return true
 	case dispatch.FollowUpActionContextOnly:

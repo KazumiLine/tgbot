@@ -885,7 +885,22 @@ func (s *Service) judgeReplyContext(m core.IncomingMessage) string {
 // Heartbeat is the operator's own checklist, so it may act
 // (FullAccess=true) but every action is audit-marked
 // initiator=heartbeat. Routine/goal may act with FullAccess.
+//
+// Acceptance gate: when the dispatcher is enabled the routine body
+// itself passes GateAcceptance at inferred strength before any
+// model runs (gateRoutineRun) — timer, event, webhook and manual
+// firings all enter here. Under policy observe/off the firing is
+// recorded as a decision and held: return nil, no model spend, the
+// routine is not disabled, its next slot fires as scheduled, and a
+// goal is not judged achieved. Dispatcher disabled: unchanged.
 func (s *Service) RunRoutine(ctx context.Context, r scheduler.Routine) error {
+	proceed, err := s.gateRoutineRun(r)
+	if err != nil {
+		return err
+	}
+	if !proceed {
+		return nil
+	}
 	acct, err := s.LoadAccount(r.AccountID)
 	if err != nil {
 		return err

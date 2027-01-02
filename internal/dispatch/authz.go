@@ -502,6 +502,48 @@ func (r *Registry) SetPolicy(mode AcceptMode, note string) (Policy, error) {
 	return p, nil
 }
 
+// ListPolicies returns policy versions newest first (read-only; for
+// the operator policy view). limit<=0 means 50, capped at 500. The
+// implicit default v0 is not a row and is not included — callers
+// combine this with CurrentPolicy, whose Version==0 marks the
+// default. An unknown stored mode is reported as off, same
+// fail-closed rule as CurrentPolicy.
+func (r *Registry) ListPolicies(limit int) ([]Policy, error) {
+	if err := r.ensureAuthzSchema(); err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	rows, err := r.db.Query(`SELECT version,accept_mode,updated_at,note
+		FROM dispatch_policies ORDER BY version DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Policy{}
+	for rows.Next() {
+		var p Policy
+		var mode string
+		if err := rows.Scan(&p.Version, &mode, &p.UpdatedAt, &p.Note); err != nil {
+			return nil, err
+		}
+		p.AcceptMode = AcceptMode(mode)
+		if !ValidAcceptMode(p.AcceptMode) {
+			p.AcceptMode = AcceptOff
+			p.Note = strings.TrimSpace(p.Note + " [unknown accept_mode in DB, treated as off]")
+		}
+		out = append(out, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // CreateMandate records the immutable mandate for an existing task.
 // PolicyVersion 0 means "current policy". A second mandate for the
 // same task is rejected (ErrMandateExists) even if identical:
@@ -581,12 +623,20 @@ func (r *Registry) GetMandate(taskID string) (*Mandate, error) {
 type Revalidation struct {
 	Allowed bool
 	Reason  string
-	// Legacy: the task has no mandate (pre-authz task). Allowed for
-	// compatibility; callers should record that it was legacy.
-	Legacy  bool
-	Mandate *Mandate
-	Policy  Policy
-	Current AdmissionResult
+	// Legacy: the task had no mandate (pre-authz task) when this
+	// revalidation started. Legacy is no longer a compatibility
+	// pass: a standard-scope legacy task gets a conservative
+	// inferred mandate backfilled and is then revalidated like any
+	// mandated task; a privileged (full_access/cursor) legacy task
+	// is never backfilled and resumes only on an operator-explicit
+	// admission (see BackfillLegacyMandate).
+	Legacy bool
+	// Backfilled: this revalidation created the task's mandate via
+	// legacy backfill (inferred strength, standard/read_only scope).
+	Backfilled bool
+	Mandate    *Mandate
+	Policy     Policy
+	Current    AdmissionResult
 }
 
 // RevalidateMandate re-checks a task's mandate against the current
@@ -601,22 +651,41 @@ type Revalidation struct {
 // explicit+full_access and current standing no longer provides it.
 // Observe mode does not block resume of already-mandated work
 // (observe gates new acceptance, it is not a revocation).
-// A task with no mandate is legacy: allowed, flagged Legacy.
+//
+// A task with no mandate is legacy (pre-authz). It is not waved
+// through: standard/read-only legacy work gets a conservative
+// inferred mandate backfilled on the spot and is revalidated
+// against it (so revocation and policy=off now reach legacy tasks
+// too); privileged legacy work (full_access/cursor) is never
+// backfilled — backfilling it at explicit strength would launder
+// an unrecorded authorization into a recorded one — and resumes
+// only when current is an operator-explicit admission, with no
+// mandate recorded, so every such resume needs the operator again.
 func (r *Registry) RevalidateMandate(taskID string, current AdmissionInput) (*Revalidation, error) {
 	policy, err := r.CurrentPolicy()
 	if err != nil {
 		return nil, err
 	}
 	mandate, err := r.GetMandate(taskID)
+	legacy, backfilled := false, false
 	if errors.Is(err, ErrNoMandate) {
-		return &Revalidation{Allowed: true, Legacy: true, Policy: policy,
-			Reason: "no mandate (legacy task): resume allowed for compatibility"}, nil
-	}
-	if err != nil {
+		task, gerr := r.GetTask(taskID)
+		if gerr != nil {
+			return nil, gerr
+		}
+		if _, privileged := legacyTaskScope(task); privileged {
+			return r.revalidateLegacyPrivileged(task, policy, current), nil
+		}
+		m, created, berr := r.BackfillLegacyMandate(taskID)
+		if berr != nil {
+			return nil, berr
+		}
+		mandate, legacy, backfilled = m, true, created
+	} else if err != nil {
 		return nil, err
 	}
-	rv := &Revalidation{Mandate: mandate, Policy: policy,
-		Current: EvaluateAdmission(current)}
+	rv := &Revalidation{Mandate: mandate, Policy: policy, Legacy: legacy,
+		Backfilled: backfilled, Current: EvaluateAdmission(current)}
 	switch {
 	case policy.AcceptMode == AcceptOff:
 		rv.Reason = fmt.Sprintf("policy v%d accept_mode=off: resume blocked", policy.Version)
@@ -633,26 +702,184 @@ func (r *Registry) RevalidateMandate(taskID string, current AdmissionInput) (*Re
 		rv.Allowed = true
 		rv.Reason = fmt.Sprintf("mandate revalidated under policy v%d (granted v%d, %s/%s)",
 			policy.Version, mandate.PolicyVersion, mandate.Strength, mandate.Scope)
+		if legacy {
+			rv.Reason += "; legacy task backfilled with a conservative inferred mandate"
+		}
+	}
+	if legacy && !rv.Allowed {
+		rv.Reason += " (legacy task: backfilled inferred mandate applied, no compatibility pass)"
 	}
 	return rv, nil
 }
 
-// revalidateForResume is Resume's gate. With a current admission
-// input it runs full revalidation; without one (legacy Resume
-// callers that cannot supply current standing) it still enforces
-// the policy half — accept_mode=off blocks mandated resumes — and
-// records that only the policy half was checked. Legacy tasks with
-// no mandate pass and the pass is recorded in task_events.
-func (r *Registry) revalidateForResume(taskID string, current *AdmissionInput) error {
-	mandate, err := r.GetMandate(taskID)
-	if errors.Is(err, ErrNoMandate) {
-		r.logEvent(taskID, "", "", "authz_resume",
-			"legacy task without mandate: resume allowed (compatibility)")
-		return nil
+// ---------------------------------------------------------------------------
+// Legacy tasks without a mandate
+// ---------------------------------------------------------------------------
+
+// legacyTaskScope derives the scope a legacy (pre-authz, no mandate)
+// task would need, from its own row. privileged=true for
+// full_access/cursor work: that scope may only ever be carried by
+// an explicit mandate recorded at dispatch time, so a legacy task
+// needing it can never be backfilled — it would launder an
+// unrecorded authorization into a recorded explicit one.
+func legacyTaskScope(t *Task) (scope Scope, privileged bool) {
+	switch {
+	case t.Kind == KindCursor:
+		return ScopeCursor, true
+	case t.FullAccess || t.Brief.FullAccess:
+		return ScopeFullAccess, true
+	case t.ReadOnly || t.Brief.ReadOnly:
+		return ScopeReadOnly, false
+	default:
+		return ScopeStandard, false
+	}
+}
+
+// legacyMandateFor builds the conservative mandate backfilled for a
+// non-privileged legacy task: strength is always inferred (the
+// task's existence proves it passed the pre-authz gates, not that a
+// human explicitly asked), scope is read_only/standard from the
+// task row, and source is inferred from the initiator as an audit
+// label. ok=false for privileged tasks (never backfilled).
+func legacyMandateFor(t *Task) (Mandate, bool) {
+	scope, privileged := legacyTaskScope(t)
+	if privileged {
+		return Mandate{}, false
+	}
+	source := SourceAcceptedChat
+	switch t.Initiator {
+	case "routine", "heartbeat", "proactive", "goal":
+		source = SourceSchedule
+	case "subagent", "handoff", "dispatch":
+		source = SourceSubagent
+	}
+	return Mandate{TaskID: t.ID, Strength: StrengthInferred,
+		Source: source, Scope: scope}, true
+}
+
+// BackfillLegacyMandate records the conservative inferred mandate
+// for a legacy task that has none. Returns the mandate and whether
+// this call created it. A privileged legacy task returns
+// (nil, false, nil): it stays unmandated forever and each resume
+// needs an operator-explicit admission (revalidateLegacyPrivileged).
+// A task that already has a mandate returns it unchanged.
+func (r *Registry) BackfillLegacyMandate(taskID string) (*Mandate, bool, error) {
+	if m, err := r.GetMandate(taskID); err == nil {
+		return m, false, nil
+	} else if !errors.Is(err, ErrNoMandate) {
+		return nil, false, err
+	}
+	task, err := r.GetTask(taskID)
+	if err != nil {
+		return nil, false, err
+	}
+	m, ok := legacyMandateFor(task)
+	if !ok {
+		return nil, false, nil
+	}
+	created, err := r.CreateMandate(m)
+	if errors.Is(err, ErrMandateExists) {
+		// Lost a race with dispatch-time attach or another resume:
+		// the recorded mandate wins, whatever it says.
+		existing, gerr := r.GetMandate(taskID)
+		return existing, false, gerr
 	}
 	if err != nil {
-		return err
+		return nil, false, err
 	}
+	r.logEvent(taskID, "", "", "authz_legacy_backfill",
+		fmt.Sprintf("legacy task without mandate backfilled: %s/%s/%s under policy v%d (conservative inferred; revocation and policy=off now apply)",
+			created.Strength, created.Source, created.Scope, created.PolicyVersion))
+	return created, true, nil
+}
+
+// BackfillLegacyMandates sweeps resumable legacy tasks (paused /
+// waiting / failed) and backfills their conservative mandates, so
+// the mandate is on record before any resume is attempted.
+// Queued/running tasks are left alone: a just-dispatched task may
+// be between CreateTask and its dispatch-time mandate attach, and
+// backfilling it at inferred strength would make that attach fail
+// and cancel legitimate explicit work. Privileged legacy tasks are
+// counted and skipped (never backfilled). Best-effort by design:
+// resume-time revalidation is the enforcement point.
+func (r *Registry) BackfillLegacyMandates() (backfilled, privileged int, err error) {
+	if err := r.ensureAuthzSchema(); err != nil {
+		return 0, 0, err
+	}
+	rows, err := r.db.Query(`SELECT t.id FROM agent_tasks t
+		LEFT JOIN dispatch_mandates m ON m.task_id=t.id
+		WHERE m.task_id IS NULL
+		AND t.status IN ('paused','waiting_input','waiting_approval','failed')`)
+	if err != nil {
+		return 0, 0, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if serr := rows.Scan(&id); serr != nil {
+			rows.Close()
+			return backfilled, privileged, serr
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return backfilled, privileged, err
+	}
+	for _, id := range ids {
+		m, created, berr := r.BackfillLegacyMandate(id)
+		if berr != nil {
+			return backfilled, privileged, berr
+		}
+		switch {
+		case created:
+			backfilled++
+		case m == nil:
+			privileged++
+		}
+	}
+	return backfilled, privileged, nil
+}
+
+// revalidateLegacyPrivileged is the resume verdict for a legacy
+// full_access/cursor task. No mandate is ever recorded for it: the
+// resume is allowed only under a current operator-explicit
+// admission (operator private message; an explicit accepted-chat
+// admission cannot be distinguished from a member's, so it does not
+// qualify), and policy=off blocks even that. Every resume of such
+// a task needs the operator again — there is no standing
+// authorization to inherit.
+func (r *Registry) revalidateLegacyPrivileged(task *Task, policy Policy, current AdmissionInput) *Revalidation {
+	scope, _ := legacyTaskScope(task)
+	rv := &Revalidation{Legacy: true, Policy: policy, Current: EvaluateAdmission(current)}
+	switch {
+	case policy.AcceptMode == AcceptOff:
+		rv.Reason = fmt.Sprintf("policy v%d accept_mode=off: legacy %s resume blocked", policy.Version, scope)
+	case current.Source != SourceOperatorDM || rv.Current.Strength != StrengthExplicit:
+		rv.Reason = fmt.Sprintf("legacy %s task has no mandate and is never backfilled: resume requires an operator-explicit admission (operator private message), got %s/%s",
+			scope, current.Source, rv.Current.Strength)
+	default:
+		if ok, reason := AuthorizeScope(rv.Current.Strength, scope, current.FullAccess); !ok {
+			rv.Reason = "legacy privileged resume scope not authorized: " + reason
+			break
+		}
+		rv.Allowed = true
+		rv.Reason = fmt.Sprintf("legacy %s task resumed on operator-explicit admission; no mandate recorded (next resume needs the operator again)", scope)
+	}
+	return rv
+}
+
+// revalidateForResume is Resume's gate. With a current admission
+// input it runs full revalidation (including legacy backfill /
+// privileged-legacy operator-explicit rule). Without one (legacy
+// Resume callers that cannot supply current standing) it still
+// enforces the policy half — accept_mode=off blocks every resume,
+// mandated or legacy — backfills a standard legacy task's
+// conservative mandate, and blocks a privileged legacy task
+// outright: with no admission input there is no evidence of an
+// operator-explicit ask, and that is the only thing that may
+// resume unmandated full_access/cursor work.
+func (r *Registry) revalidateForResume(taskID string, current *AdmissionInput) error {
 	if current != nil {
 		rv, rerr := r.RevalidateMandate(taskID, *current)
 		if rerr != nil {
@@ -668,15 +895,37 @@ func (r *Registry) revalidateForResume(taskID string, current *AdmissionInput) e
 	if err != nil {
 		return err
 	}
+	mandate, err := r.GetMandate(taskID)
+	legacyNote := ""
+	if errors.Is(err, ErrNoMandate) {
+		task, gerr := r.GetTask(taskID)
+		if gerr != nil {
+			return gerr
+		}
+		if scope, privileged := legacyTaskScope(task); privileged {
+			reason := fmt.Sprintf("legacy %s task has no mandate and is never backfilled: resume without a current admission cannot prove an operator-explicit ask (policy v%d mode=%s); use ResumeWithAdmission from an operator private message",
+				scope, policy.Version, policy.AcceptMode)
+			r.logEvent(taskID, "", "", "authz_resume", reason)
+			return fmt.Errorf("%w: %s", ErrResumeBlocked, reason)
+		}
+		m, _, berr := r.BackfillLegacyMandate(taskID)
+		if berr != nil {
+			return berr
+		}
+		mandate = m
+		legacyNote = "; legacy task backfilled with a conservative inferred mandate"
+	} else if err != nil {
+		return err
+	}
 	if policy.AcceptMode == AcceptOff {
-		reason := fmt.Sprintf("policy v%d accept_mode=off: mandated resume blocked (mandate granted v%d)",
-			policy.Version, mandate.PolicyVersion)
+		reason := fmt.Sprintf("policy v%d accept_mode=off: resume blocked (mandate granted v%d)%s",
+			policy.Version, mandate.PolicyVersion, legacyNote)
 		r.logEvent(taskID, "", "", "authz_resume", reason)
 		return fmt.Errorf("%w: %s", ErrResumeBlocked, reason)
 	}
 	r.logEvent(taskID, "", "", "authz_resume",
-		fmt.Sprintf("mandate present, no current admission supplied: policy-only revalidation passed (policy v%d mode=%s); revocation/downgrade not checked",
-			policy.Version, policy.AcceptMode))
+		fmt.Sprintf("no current admission supplied: policy-only revalidation passed (policy v%d mode=%s); revocation/downgrade not checked%s",
+			policy.Version, policy.AcceptMode, legacyNote))
 	return nil
 }
 

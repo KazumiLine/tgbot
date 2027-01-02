@@ -232,11 +232,18 @@ func TestResumeRevalidationBlocksRevoked(t *testing.T) {
 	if _, err := reg.ResumeWithAdmission(task.ID, 0, op); !errors.Is(err, ErrResumeBlocked) {
 		t.Fatalf("policy off operator Resume err=%v", err)
 	}
-	// Legacy task without mandate: compatibility pass, recorded.
+	// Legacy task without mandate: no compatibility pass any more.
+	// Policy=off blocks its resume too, and the attempt backfills a
+	// conservative inferred mandate so revocation/policy apply from
+	// then on (see authz_legacy_test.go for the full matrix).
 	legacy, _, _ := reg.CreateTask(mkTask("resume-legacy"))
 	_, _ = reg.Transition(legacy.ID, StatusPaused, TransitionOpts{})
-	if got, err := reg.Resume(legacy.ID, 0); err != nil || got.Status != StatusQueued {
-		t.Fatalf("legacy resume must pass for compatibility: %+v err=%v", got, err)
+	if _, err := reg.Resume(legacy.ID, 0); !errors.Is(err, ErrResumeBlocked) {
+		t.Fatalf("policy off legacy Resume err=%v want ErrResumeBlocked", err)
+	}
+	if m, err := reg.GetMandate(legacy.ID); err != nil ||
+		m.Strength != StrengthInferred || m.Scope != ScopeStandard {
+		t.Fatalf("legacy backfilled mandate=%+v err=%v want inferred/standard", m, err)
 	}
 	// Observe does not block resume of already-mandated work.
 	if _, err := reg.SetPolicy(AcceptObserve, "watch"); err != nil {
@@ -245,9 +252,12 @@ func TestResumeRevalidationBlocksRevoked(t *testing.T) {
 	if got, err := reg.ResumeWithAdmission(task.ID, 0, valid); err != nil || got.Status != StatusQueued {
 		t.Fatalf("observe resume: %+v err=%v", got, err)
 	}
+	if got, err := reg.Resume(legacy.ID, 0); err != nil || got.Status != StatusQueued {
+		t.Fatalf("legacy resume under observe: %+v err=%v", got, err)
+	}
 	// Revalidation verdict shape for legacy.
 	rv, err := reg.RevalidateMandate(legacy.ID, valid)
-	if err != nil || !rv.Allowed || !rv.Legacy {
+	if err != nil || !rv.Allowed {
 		t.Fatalf("legacy revalidation=%+v err=%v", rv, err)
 	}
 }
@@ -487,5 +497,45 @@ func TestAckCap(t *testing.T) {
 	if route := PreRoute("背景查一下這個"); route.Mode != RouteDispatch ||
 		len([]rune(route.Ack)) > AckMaxRunes || route.Ack == "" {
 		t.Fatalf("PreRoute ack=%q mode=%s", route.Ack, route.Mode)
+	}
+}
+
+// ListPolicies: newest first, limit honored, implicit default v0
+// excluded, unknown stored mode fails closed to off.
+func TestListPolicies(t *testing.T) {
+	reg := testRegistry(t)
+	if got, err := reg.ListPolicies(0); err != nil || len(got) != 0 {
+		t.Fatalf("empty history: %v err=%v", got, err)
+	}
+	if _, err := reg.SetPolicy(AcceptObserve, "rollout"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.SetPolicy(AcceptObserve, "re-confirm"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.SetPolicy(AcceptOff, "freeze"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.ListPolicies(0)
+	if err != nil || len(got) != 3 {
+		t.Fatalf("history len=%d err=%v", len(got), err)
+	}
+	if got[0].Version != 3 || got[0].AcceptMode != AcceptOff ||
+		got[1].Version != 2 || got[2].Version != 1 ||
+		got[2].Note != "rollout" {
+		t.Fatalf("history order/content: %+v", got)
+	}
+	if got, err := reg.ListPolicies(2); err != nil || len(got) != 2 || got[1].Version != 2 {
+		t.Fatalf("limited history: %+v err=%v", got, err)
+	}
+	// Corrupt row: reported as off, never auto.
+	if _, err := reg.db.Exec(`INSERT INTO dispatch_policies(version,accept_mode,updated_at,note)
+		VALUES(4,'bogus','2027-01-01T00:00:00Z','corrupt')`); err != nil {
+		t.Fatal(err)
+	}
+	got, err = reg.ListPolicies(1)
+	if err != nil || len(got) != 1 || got[0].AcceptMode != AcceptOff ||
+		!strings.Contains(got[0].Note, "treated as off") {
+		t.Fatalf("corrupt mode must fail closed: %+v err=%v", got, err)
 	}
 }
