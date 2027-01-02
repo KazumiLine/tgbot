@@ -252,3 +252,32 @@ func TestSplitBubblesBareCodeKeepsIndentation(t *testing.T) {
 		t.Fatalf("indented english prose should stay casual bubbles: %q", got)
 	}
 }
+
+func TestSplitBubblesBareCodeUnindentedAndMixed(t *testing.T) {
+	// Unindented multi-line code: no indentation to protect, but
+	// splitting into per-line bubbles still destroys the artifact
+	// as a copyable unit.
+	flat := "x = 1\ny = x + 1\nprint(y)"
+	if got := SplitBubbles(flat); len(got) != 1 || got[0] != flat {
+		t.Fatalf("unindented bare code should stay one bubble: %q", got)
+	}
+	// Explanation mixed with bare code stays together verbatim.
+	mixed := "這樣寫：\ndef f(x):\n    if x > 0:\n        return x\n    return -x\n這樣就好"
+	if got := SplitBubbles(mixed); len(got) != 1 || got[0] != mixed {
+		t.Fatalf("mixed explanation+code should stay one bubble verbatim: %q", got)
+	}
+	mixedFlat := "這樣寫：\nx = 1\nprint(x)"
+	if got := SplitBubbles(mixedFlat); len(got) != 1 || got[0] != mixedFlat {
+		t.Fatalf("mixed explanation+flat code: %q", got)
+	}
+	// Short nested function (<=8 lines, no fence).
+	nested := "def outer(xs):\n    total = 0\n    for x in xs:\n        if x > 0:\n            total += x\n    return total"
+	if got := SplitBubbles(nested); len(got) != 1 || got[0] != nested {
+		t.Fatalf("nested bare code: %q", got)
+	}
+	// Casual chat with an equals sign is not code.
+	chat := "價格 = 100 元\n明天再買好了"
+	if got := SplitBubbles(chat); len(got) != 2 {
+		t.Fatalf("casual equals chat should still split: %q", got)
+	}
+}

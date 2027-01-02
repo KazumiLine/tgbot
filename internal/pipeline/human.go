@@ -177,10 +177,13 @@ var listLineRe = regexp.MustCompile(`^\s*(?:[-*•]|\d+[.)、]|#|>|\||` + "```" 
 // Bare (unfenced) code detection: a short snippet such as a Python
 // function has no code fence and may be <= 8 lines, so the list/long
 // checks below miss it and per-line trimming would eat its indentation.
-// A snippet counts as bare code only when it has at least one indented
+// A snippet counts as bare code when it has at least one indented
 // line (the thing trimming would destroy) AND at least one strong code
 // line (def/func/class/import header, assignment/call, or a line ending
 // in ':'/'{'/';' with code symbols), so indented prose stays casual.
+// Unindented code (x = 1 / print(x)) has no indentation to protect
+// but per-line bubbles still destroy it as a copyable artifact, so
+// a majority of strong code lines also counts.
 var (
 	bareCodeHeaderRe = regexp.MustCompile(`^(def|func|function|class|import|from|package|public|private|protected|static|async|fn|impl|struct|interface|enum)\b`)
 	bareCodeAssignRe = regexp.MustCompile(`^[A-Za-z_$][\w$.]*(\(|\s*(:=|\+=|-=|\*=|/=|=))`)
@@ -188,12 +191,13 @@ var (
 )
 
 func looksLikeBareCode(text string) bool {
-	indented, strong := 0, 0
+	indented, strong, nonEmpty := 0, 0, 0
 	for _, l := range strings.Split(text, "\n") {
 		trimmed := strings.TrimSpace(l)
 		if trimmed == "" {
 			continue
 		}
+		nonEmpty++
 		if l[0] == ' ' || l[0] == '\t' {
 			indented++
 		}
@@ -206,7 +210,8 @@ func looksLikeBareCode(text string) bool {
 			strong++
 		}
 	}
-	return indented >= 1 && strong >= 1
+	return (indented >= 1 && strong >= 1) ||
+		(strong >= 2 && strong*2 >= nonEmpty)
 }
 
 // looksStructured reports whether text is a report/list/code rather
