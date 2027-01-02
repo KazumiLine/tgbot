@@ -218,6 +218,18 @@ func (r *RemoteBrowser) ListVisibleInputs(ctx context.Context) (RemoteInputList,
 	}
 	if list.ViewportW <= 0 || list.ViewportH <= 0 {
 		list.ViewportW, list.ViewportH = r.viewportSize()
+	} else {
+		// Keep the viewport reported on screencast frames in step with the live
+		// CSS layout viewport. SetMode records it once, but a later navigation can
+		// change it (e.g. about:blank lays out at 980px in mobile emulation, while
+		// a page with <meta viewport width=device-width> lays out at the device
+		// width). A stale value makes the Mini App map taps to the wrong spot.
+		r.mu.Lock()
+		emulated := r.emulated
+		r.mu.Unlock()
+		if emulated {
+			r.setViewportSize(list.ViewportW, list.ViewportH)
+		}
 	}
 	return list, nil
 }

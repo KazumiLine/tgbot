@@ -364,7 +364,7 @@ func TestMiniAppBrowserSetModeAndSafariUI(t *testing.T) {
 			t.Errorf("miniapp browser HTML missing %q", want)
 		}
 	}
-	if strings.Contains(body, "nx * viewportW") == false {
+	if !strings.Contains(body, "nx * vw") || !strings.Contains(body, "const vw = overlayVP.w || viewportW;") {
 		t.Errorf("coordinate mapping should use live viewportW")
 	}
 

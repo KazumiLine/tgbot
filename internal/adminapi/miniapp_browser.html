@@ -540,9 +540,13 @@
   function mapCoords(clientX, clientY) {
     const rect = screen.getBoundingClientRect();
     if (!rect.width || !rect.height) return null;
+    // Input scans report the live CSS layout viewport. Prefer it over the
+    // viewport carried by frames, which can lag behind after navigation.
+    const vw = overlayVP.w || viewportW;
+    const vh = overlayVP.h || viewportH;
     const nx = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
     const ny = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
-    return { x: Math.round(nx * viewportW), y: Math.round(ny * viewportH), scaleX: viewportW / rect.width, scaleY: viewportH / rect.height };
+    return { x: Math.round(nx * vw), y: Math.round(ny * vh), scaleX: vw / rect.width, scaleY: vh / rect.height };
   }
 
   function showRipple(x, y) {
@@ -1410,6 +1414,7 @@
       preferredMode = next;
       manualMode = true;
       awaitingMode = next;
+      overlayVP = { w: 0, h: 0 }; // layout viewport changes with the mode; wait for a fresh scan
       clearOverlayInputs();
       setModeSwitching(true);
       updateModeButton(next);

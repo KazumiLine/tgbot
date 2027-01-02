@@ -486,6 +486,18 @@ func (r *RemoteBrowser) SetMode(ctx context.Context, mode string, width, height 
 	return st, err
 }
 
+// syncViewportIfEmulated refreshes the recorded CSS viewport from the live page
+// while a viewer emulates a device, so coordinate mapping follows navigations
+// between pages with different layout widths. Desktop sessions are untouched.
+func (r *RemoteBrowser) syncViewportIfEmulated(bctx context.Context) {
+	r.mu.Lock()
+	emulated := r.emulated
+	r.mu.Unlock()
+	if emulated {
+		r.syncLiveViewport(bctx)
+	}
+}
+
 func (r *RemoteBrowser) syncLiveViewport(bctx context.Context) {
 	vctx, cancel := context.WithTimeout(bctx, 5*time.Second)
 	defer cancel()
@@ -1043,6 +1055,7 @@ func (r *RemoteBrowser) Navigate(ctx context.Context, rawURL string) (RemoteStat
 	if err := chromedp.Do(nctx, chromedp.Navigate(u)); err != nil {
 		return RemoteState{}, err
 	}
+	r.syncViewportIfEmulated(bctx)
 	st, err := r.refreshState(bctx)
 	if err == nil {
 		saveBrowserLastURL(r.dir, st.URL)
@@ -1059,6 +1072,7 @@ func (r *RemoteBrowser) Back(ctx context.Context) (RemoteState, error) {
 	nctx, cancel := context.WithTimeout(bctx, 20*time.Second)
 	defer cancel()
 	_ = chromedp.Do(nctx, chromedp.NavigateBack())
+	r.syncViewportIfEmulated(bctx)
 	st, err := r.refreshState(bctx)
 	if err == nil {
 		saveBrowserLastURL(r.dir, st.URL)
@@ -1075,6 +1089,7 @@ func (r *RemoteBrowser) Forward(ctx context.Context) (RemoteState, error) {
 	nctx, cancel := context.WithTimeout(bctx, 20*time.Second)
 	defer cancel()
 	_ = chromedp.Do(nctx, chromedp.NavigateForward())
+	r.syncViewportIfEmulated(bctx)
 	st, err := r.refreshState(bctx)
 	if err == nil {
 		saveBrowserLastURL(r.dir, st.URL)
@@ -1093,5 +1108,6 @@ func (r *RemoteBrowser) Reload(ctx context.Context) (RemoteState, error) {
 	if err := chromedp.Do(nctx, chromedp.Reload()); err != nil {
 		return RemoteState{}, err
 	}
+	r.syncViewportIfEmulated(bctx)
 	return r.refreshState(bctx)
 }
