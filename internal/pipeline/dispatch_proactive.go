@@ -190,11 +190,14 @@ func (s *Service) proactivePass(now time.Time) *ProactiveResult {
 			if acct, aerr := s.LoadAccount(item.AccountID); aerr == nil {
 				dailyBudget = acct.DailyTokenBudget
 			}
+			patrolAdm := dispatch.AdmissionInput{Source: dispatch.SourcePatrol, InAllowlist: true}
 			guarded, gerr := dispatch.GuardDispatch(dispatch.GuardInput{
 				Brief: brief, ParentDepth: 0, ParentReadOnly: true,
 				DailyRemaining: s.dailyBudgetRemaining(item.AccountID),
 				DailyBudget:    dailyBudget,
 				DailyUsedToday: reg.AccountDailyTokenUsed(item.AccountID, ""),
+				Admission:      &patrolAdm,
+				TaskKind:       dispatch.KindSubagent,
 			})
 			if gerr != nil {
 				reg.ReleasePatrol(reservation)
@@ -223,6 +226,20 @@ func (s *Service) proactivePass(now time.Time) *ProactiveResult {
 			stored, created, cerr := reg.CreateTask(task)
 			if cerr != nil {
 				continue
+			}
+			if created {
+				// Mandate (patrol/inferred/read-only) + context-only
+				// subscription before claim; failure cancels the
+				// patrol task instead of running it unmandated.
+				// Acceptance was already gated in ReservePatrol
+				// (GateAcceptance: observe records, creates nothing).
+				if merr := s.attachMandateAndSubscription(reg, mgr, stored, patrolAdm,
+					dispatch.StrengthInferred, dispatch.ScopeReadOnly); merr != nil {
+					if s.Store != nil {
+						s.Store.Log("warn", "proactive patrol mandate: "+merr.Error())
+					}
+					continue
+				}
 			}
 			reg.MarkWatchRun(item.ID, stored.ID, now)
 			if created || stored.Status == dispatch.StatusQueued {

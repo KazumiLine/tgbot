@@ -118,9 +118,14 @@ type ToolContext struct {
 	// the message it replied to (for Cursor attachment forwarding and follow-up routing).
 	TriggerMsgID int
 	ReplyToID    int
-	MediaPath    string
-	MediaMIME    string
-	BatchMsgIDs  []int
+	// Mentioned marks a trigger message that directly addressed the
+	// agent (@mention or inline-button press). Admission
+	// classification (dispatch authz) reads it as the addressing
+	// fact; synthetic/background runs leave it false.
+	Mentioned   bool
+	MediaPath   string
+	MediaMIME   string
+	BatchMsgIDs []int
 	// TaskID is the durable dispatch task owning this run (empty for
 	// foreground/direct runs). Audit rows and memory proposals are
 	// stamped with it; initiator=subagent runs always carry one.

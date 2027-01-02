@@ -346,6 +346,16 @@ func (s *Service) OnMessage(msg core.IncomingMessage) {
 		s.advanceWatermark(msg.AccountID, msg.ChatID, msg.MsgID)
 		return
 	}
+	// Follow-up routing (003 §4–6): an addressed owner reply to a
+	// waiting task is delivered as its answer and consumed;
+	// context-only subscriptions attach context without consuming;
+	// handback/running-task follow-ups fall through to the
+	// foreground as fresh requests. See routeFollowUpMessage.
+	if s.routeFollowUpMessage(msg) {
+		s.markConsumed(msg)
+		s.advanceWatermark(msg.AccountID, msg.ChatID, msg.MsgID)
+		return
+	}
 	// Phase 2: user interaction ends quiet-hours deferral — flush any
 	// held background-task reports as one digest (async, never blocks
 	// or hijacks the current turn).
@@ -1113,6 +1123,7 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		UserText:      s.cursorUserText(msg, opts),
 		TriggerMsgID:  msg.MsgID,
 		ReplyToID:     msg.ReplyToID,
+		Mentioned:     msg.Mentioned || msg.IsButtonCallback,
 		MediaPath:     msg.MediaPath,
 		MediaMIME:     msg.MediaMIME,
 		BatchMsgIDs:   batchMsgIDs,

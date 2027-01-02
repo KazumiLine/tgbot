@@ -65,8 +65,15 @@ func TestAuditH1CursorDispatchRequiresFullAccess(t *testing.T) {
 	}}
 	svc, _ := setupDispatchSvc(t, fr)
 	ctx := context.Background()
+	// Admission wiring: member dispatch requires an accepted chat
+	// (production invariant from OnMessage); -100 is accepted but
+	// not full-access.
+	if _, err := svc.Store.DB().Exec(`INSERT INTO chat_policies(account_id,chat_id,accepted,full_access,selective,rules,lookback_count,created_at)
+		VALUES('a1',-100,1,0,0,'',0,'2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
 	member := core.ToolContext{AccountID: "a1", ChatID: -100, ChatType: "group",
-		SenderID: 42, Initiator: "member", FullAccess: false}
+		SenderID: 42, Initiator: "member", FullAccess: false, Mentioned: true}
 	brief := dispatch.Brief{OutputFormat: "摘要", Goal: "改程式", DoneCriteria: "done",
 		Extra: map[string]any{"workspace": t.TempDir(), "prompt": "改程式"}}
 	if _, err := svc.dispatchTaskTool(ctx, member, brief, "cursor", 0); err == nil ||

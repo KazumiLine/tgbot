@@ -44,6 +44,10 @@ func TestBackgroundSubagentConcurrencyCapAndDelivery(t *testing.T) {
 	var parentReceived []string
 	allDelivered := make(chan struct{})
 	var deliveredCount int
+	// Subagent runs hold their slot until all 4 spawns returned, so
+	// running/queued statuses are deterministic regardless of
+	// per-spawn persistence cost (task+mandate+subscription).
+	release := make(chan struct{})
 
 	fr := &steeringFakeRunner{}
 	fr.onRun = func(ctx context.Context, call int, history []*agent.Message) (*agent.Result, error) {
@@ -53,7 +57,12 @@ func TestBackgroundSubagentConcurrencyCapAndDelivery(t *testing.T) {
 			sb.WriteString("\n")
 		}
 		lastText := sb.String()
-		if strings.Contains(lastText, "Background subagent task") {
+		// Legacy in-memory subagents get "Background subagent task";
+		// dispatcher tasks get the context pack ("[任務簡報]").
+		// Without the pack marker the fake returns instantly and the
+		// queued/running status assertion races task completion.
+		if strings.Contains(lastText, "Background subagent task") ||
+			strings.Contains(lastText, "[任務簡報]") {
 			c := curSub.Add(1)
 			for {
 				prev := maxSub.Load()
@@ -61,7 +70,10 @@ func TestBackgroundSubagentConcurrencyCapAndDelivery(t *testing.T) {
 					break
 				}
 			}
-			time.Sleep(25 * time.Millisecond)
+			select {
+			case <-release:
+			case <-time.After(10 * time.Second):
+			}
 			curSub.Add(-1)
 			return &agent.Result{Text: "sub-result-ok"}, nil
 		}
@@ -91,6 +103,12 @@ func TestBackgroundSubagentConcurrencyCapAndDelivery(t *testing.T) {
 		MaxSubagentsPerAccount: 2,
 	}
 	defer svc.ShutdownSubagents()
+	// No merge window: each completion delivers as a lone handoff
+	// waking the parent. (Batched completions become a digest
+	// bubble via the bridge, which this test does not wire, so
+	// delivered_at would never mark — batching is covered by the
+	// report tests, not here.)
+	_ = svc.Store.SetSetting("dispatch_merge_window_seconds", "0")
 
 	tc := core.ToolContext{AccountID: "a1", ChatID: 100, ChatType: "private", SenderID: 100, SenderName: "Boss", FullAccess: true}
 	var statuses []string
@@ -113,17 +131,43 @@ func TestBackgroundSubagentConcurrencyCapAndDelivery(t *testing.T) {
 	}
 	// First 2 running, next 2 queued.
 	if statuses[0] != "running" || statuses[1] != "running" || statuses[2] != "queued" || statuses[3] != "queued" {
+		close(release)
 		t.Fatalf("unexpected statuses=%v", statuses)
 	}
+	close(release)
 
 	svc.WaitSubagents()
 	if maxSub.Load() > 2 {
 		t.Fatalf("concurrency cap 2 exceeded: max concurrent=%d", maxSub.Load())
 	}
 
-	select {
-	case <-allDelivered:
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for parent chat to receive subagent completion")
+	// Delivery shape depends on completion batching: a lone
+	// completion wakes the parent model; several in one merge
+	// window become a deterministic digest bubble (zero model
+	// calls). Either counts as delivered — assert delivered_at
+	// on every task instead of one specific shape.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		select {
+		case <-allDelivered:
+			return
+		default:
+		}
+		if reg := svc.dispatchRegistry(); reg != nil {
+			tasks, _ := reg.ListTasks("a1", 100, 10)
+			delivered := len(tasks) == 4
+			for _, task := range tasks {
+				if task.DeliveredAt == "" {
+					delivered = false
+				}
+			}
+			if delivered {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for parent chat to receive subagent completion")
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
