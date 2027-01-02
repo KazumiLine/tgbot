@@ -52,15 +52,15 @@ type TGConfig struct {
 }
 
 type Server struct {
-	Store     *store.Store
-	Secrets   *secrets.Box
-	DataDir   string
-	AdminUser string
-	AdminPass string // env-provided initial password (may be empty)
-	TG        TGManager
-	Wallet    *wallet.Service
-	Scheduler *scheduler.Service
-	Memory    *memory.Service
+	Store            *store.Store
+	Secrets          *secrets.Box
+	DataDir          string
+	AdminUser        string
+	AdminPass        string // env-provided initial password (may be empty)
+	TG               TGManager
+	Wallet           *wallet.Service
+	Scheduler        *scheduler.Service
+	Memory           *memory.Service
 	Vault            *vault.Service
 	Jobs             *jobs.Hub
 	LettaBlocks      *letta.BlockStore
@@ -68,7 +68,7 @@ type Server struct {
 	LettaToolRules   *letta.ToolRuleStore
 	LettaSleepTime   *letta.SleepTimeStore
 	TriggerSleepTime func(ctx context.Context, accountID string, chatID int64) error
-	Static    http.Handler
+	Static           http.Handler
 
 	RemoteBrowser RemoteBrowserController
 	Now           func() time.Time // optional clock override for tests
@@ -182,6 +182,10 @@ func (s *Server) Handler() http.Handler {
 	// Dispatch overview （調度總覽）: read-only registry view + cancel
 	// via RequestCancel. Steer/answer need the pipeline Manager and
 	// stay on the Telegram task_* tools.
+	// Accept policy switch (operator-only via admin auth): current
+	// mode + version history, POST appends a new version + audit.
+	mux.HandleFunc("GET /api/dispatch/policy", s.auth(s.dispatchPolicyGet))
+	mux.HandleFunc("POST /api/dispatch/policy", s.auth(s.dispatchPolicySet))
 	mux.HandleFunc("GET /api/dispatch/overview", s.auth(s.dispatchOverview))
 	mux.HandleFunc("GET /api/dispatch/tasks/{id}", s.auth(s.dispatchTaskDetail))
 	mux.HandleFunc("POST /api/dispatch/tasks/{id}/cancel", s.auth(s.dispatchTaskCancel))

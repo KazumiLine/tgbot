@@ -4,9 +4,10 @@ package adminapi
 // task registry (agent_tasks / task_steps / inbox / outbox), the
 // daily token ledger and the unified proactive accounting bucket,
 // plus task cancel through the registry's existing RequestCancel
-// path. Steer/answer signals are NOT exposed here: they need the
-// pipeline Manager to wake the runner, which the admin backend does
-// not hold; those stay on the Telegram task_* tools.
+// path and the operator accept-policy switch (GET/POST
+// /api/dispatch/policy). Steer/answer signals are NOT exposed here:
+// they need the pipeline Manager to wake the runner, which the admin
+// backend does not hold; those stay on the Telegram task_* tools.
 
 import (
 	"database/sql"
@@ -417,7 +418,79 @@ func (s *Server) dispatchOverview(w http.ResponseWriter, r *http.Request) {
 	}
 	out["attention"] = attention
 	summary["attention_count"] = len(attention)
+	out["policy_attention"] = s.dispatchPolicyAttention(accountID)
 	writeJSON(w, 200, out)
+}
+
+// dispatchPolicyAttention surfaces the non-task attention classes
+// (design 006 §2): observe would-accept decisions awaiting operator
+// confirmation, the current policy (mode changes affect acceptance
+// and mandated resume), and pending memory proposals (conflicts
+// stay pending for operator review). Counts + latest observe items;
+// zero values on untouched installs.
+func (s *Server) dispatchPolicyAttention(accountID string) map[string]any {
+	out := map[string]any{
+		"observe_would_accept_count": 0,
+		"observe_recent":             []any{},
+		"memory_pending_count":       0,
+	}
+	db := s.Store.DB()
+	if s.dispatchTableExists("dispatch_decisions") {
+		q := `SELECT COUNT(*) FROM dispatch_decisions
+			WHERE accept_mode='observe' AND would_accept=1`
+		var args []any
+		if accountID != "" {
+			q += ` AND account_id=?`
+			args = append(args, accountID)
+		}
+		var n int
+		if err := db.QueryRow(q, args...).Scan(&n); err == nil {
+			out["observe_would_accept_count"] = n
+		}
+		rq := `SELECT id,account_id,source,strength,detail,reason,created_at
+			FROM dispatch_decisions
+			WHERE accept_mode='observe' AND would_accept=1`
+		if accountID != "" {
+			rq += ` AND account_id=?`
+		}
+		rq += ` ORDER BY id DESC LIMIT 10`
+		if rows, err := db.Query(rq, args...); err == nil {
+			recent := []any{}
+			for rows.Next() {
+				var id int64
+				var acct, source, strength, detail, reason, created string
+				if rows.Scan(&id, &acct, &source, &strength, &detail, &reason, &created) == nil {
+					recent = append(recent, map[string]any{
+						"id": id, "account_id": acct, "source": source,
+						"strength": strength, "detail": detail,
+						"reason": reason, "created_at": created,
+					})
+				}
+			}
+			rows.Close()
+			out["observe_recent"] = recent
+		}
+	}
+	if s.dispatchTableExists("memories") {
+		q := `SELECT COUNT(*) FROM memories WHERE status='pending'`
+		var args []any
+		if accountID != "" {
+			q += ` AND account_id=?`
+			args = append(args, accountID)
+		}
+		var n int
+		if err := db.QueryRow(q, args...).Scan(&n); err == nil {
+			out["memory_pending_count"] = n
+		}
+	}
+	if reg, err := dispatch.NewRegistry(db); err == nil {
+		if pol, err := reg.CurrentPolicy(); err == nil {
+			out["policy"] = map[string]any{
+				"version": pol.Version, "accept_mode": string(pol.AcceptMode),
+			}
+		}
+	}
+	return out
 }
 
 // dispatchAccountBudgets renders, per account, the configured daily
@@ -582,5 +655,130 @@ func (s *Server) dispatchTaskCancel(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{
 		"ok": true, "task_id": t.ID, "status": string(t.Status),
 		"cancel_requested": t.CancelRequested,
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Accept policy (operator switch): GET/POST /api/dispatch/policy
+// ---------------------------------------------------------------------------
+
+// dispatchPolicyView is one policy version as shown to the operator.
+// IsDefault marks the implicit v0 (no policy row ever written):
+// auto, because proactive work is already opt-in behind
+// dispatch_proactive_enabled (see dispatch.DefaultPolicy).
+type dispatchPolicyView struct {
+	Version    int64  `json:"version"`
+	AcceptMode string `json:"accept_mode"`
+	UpdatedAt  string `json:"updated_at,omitempty"`
+	Note       string `json:"note,omitempty"`
+	IsDefault  bool   `json:"is_default"`
+}
+
+func policyView(p dispatch.Policy) dispatchPolicyView {
+	return dispatchPolicyView{
+		Version: p.Version, AcceptMode: string(p.AcceptMode),
+		UpdatedAt: p.UpdatedAt, Note: p.Note, IsDefault: p.Version == 0,
+	}
+}
+
+func policyViews(ps []dispatch.Policy) []dispatchPolicyView {
+	out := make([]dispatchPolicyView, 0, len(ps))
+	for _, p := range ps {
+		out = append(out, policyView(p))
+	}
+	return out
+}
+
+// GET /api/dispatch/policy?limit=
+// Current policy plus version history (newest first, stored rows
+// only). When no policy was ever set, current is the default v0
+// (auto, is_default=true) and history is empty.
+func (s *Server) dispatchPolicyGet(w http.ResponseWriter, r *http.Request) {
+	reg, err := dispatch.NewRegistry(s.Store.DB())
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	cur, err := reg.CurrentPolicy()
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	history, err := reg.ListPolicies(limitParam(r, 50))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"current": policyView(cur),
+		"history": policyViews(history),
+	})
+}
+
+// POST /api/dispatch/policy {accept_mode, note}
+// Operator-only via the existing admin auth (s.auth). Every accepted
+// POST appends a new policy version — including re-selecting the
+// current mode, so the note and the operator's re-confirmation land
+// in history (mode_changed=false then); versions are append-only and
+// resume revalidation keys on the mode, so a same-mode bump changes
+// no behavior. The switch is audited as tool=dispatch_policy_set,
+// initiator=operator, with old→new version/mode in args and result.
+func (s *Server) dispatchPolicySet(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		AcceptMode string `json:"accept_mode"`
+		Note       string `json:"note"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	mode := dispatch.AcceptMode(strings.TrimSpace(in.AcceptMode))
+	if !dispatch.ValidAcceptMode(mode) {
+		writeJSON(w, 400, map[string]any{
+			"error": "invalid accept_mode: must be off, observe or auto",
+		})
+		return
+	}
+	note := strings.TrimSpace(in.Note)
+	reg, err := dispatch.NewRegistry(s.Store.DB())
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	prev, err := reg.CurrentPolicy()
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	next, err := reg.SetPolicy(mode, note)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	account := strings.TrimSpace(s.AdminUser)
+	if account == "" {
+		account = "admin"
+	}
+	argsJSON, _ := json.Marshal(map[string]any{
+		"accept_mode": string(mode), "note": note,
+		"from_version": prev.Version, "from_mode": string(prev.AcceptMode),
+	})
+	resultJSON, _ := json.Marshal(map[string]any{
+		"from_version": prev.Version, "from_mode": string(prev.AcceptMode),
+		"to_version": next.Version, "to_mode": string(next.AcceptMode),
+		"mode_changed": prev.AcceptMode != next.AcceptMode, "note": next.Note,
+	})
+	s.Store.Audit(account, "operator", "dispatch_policy_set",
+		string(argsJSON), string(resultJSON), "")
+	history, err := reg.ListPolicies(limitParam(r, 50))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"ok":           true,
+		"mode_changed": prev.AcceptMode != next.AcceptMode,
+		"previous":     policyView(prev),
+		"current":      policyView(next),
+		"history":      policyViews(history),
 	})
 }

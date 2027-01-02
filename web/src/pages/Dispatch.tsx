@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, asArray, errMsg } from '../api';
-import { Badge, Empty, ErrorBox, Loading, PageHead, confirmDelete, fmtNum, fmtTime } from '../ui';
+import { Badge, Empty, ErrorBox, Loading, OkBox, PageHead, confirmDelete, fmtNum, fmtTime } from '../ui';
 
-// 調度總覽：durable task registry 的唯讀視圖（取消除外）。
-// 資料來自 GET /api/dispatch/overview；watchlist 走既有 API。
+// 調度總覽：durable task registry 的唯讀視圖（取消與 Policy 切換除外）。
+// 資料來自 GET /api/dispatch/overview；watchlist / policy 走既有 API。
 
 interface Attention {
   rank: number;
@@ -92,6 +92,12 @@ interface Overview {
   };
   tasks: DispatchTask[];
   attention: DispatchTask[];
+  policy_attention?: {
+    observe_would_accept_count: number;
+    observe_recent: { id: number; detail?: string; created_at: string }[];
+    memory_pending_count: number;
+    policy?: { version: number; accept_mode: string };
+  };
 }
 
 interface WatchItem {
@@ -105,6 +111,19 @@ interface WatchItem {
   last_run_at?: string;
   last_task_id?: string;
   created_at: string;
+}
+
+interface PolicyVersion {
+  version: number;
+  accept_mode: string;
+  updated_at?: string;
+  note?: string;
+  is_default: boolean;
+}
+
+interface PolicyState {
+  current: PolicyVersion;
+  history: PolicyVersion[];
 }
 
 interface TaskDetail {
@@ -311,6 +330,188 @@ function TaskDetailView({ detail, task }: { detail: TaskDetail | null; task: Dis
   );
 }
 
+// 接受政策 Policy：主動 / inferred 工作的 auto-accept 模式。
+// off 不接受且擋 mandated resume；observe 只記錄 would-accept 不執行；
+// auto 正常接受執行。操作者直接派工（explicit）不受此政策影響。
+const POLICY_MODES: { mode: string; label: string; tone: 'ok' | 'warn' | 'err'; desc: string }[] = [
+  {
+    mode: 'off',
+    label: 'Off 停止接受',
+    tone: 'err',
+    desc: '不接受主動 / inferred 工作，且擋下已授權（mandated）任務的 resume。操作者直接派工不受影響。',
+  },
+  {
+    mode: 'observe',
+    label: 'Observe 只觀察',
+    tone: 'warn',
+    desc: '只記錄 would-accept 決策、不執行主動 / inferred 工作；已授權任務的 resume 不受擋。適合先看會接受什麼再開啟。',
+  },
+  {
+    mode: 'auto',
+    label: 'Auto 正常接受',
+    tone: 'ok',
+    desc: '正常接受並執行主動 / inferred 工作（仍受預算、taint、付款等既有守門約束）。',
+  },
+];
+
+function policyModeLabel(mode: string): string {
+  return POLICY_MODES.find((m) => m.mode === mode)?.label ?? mode;
+}
+
+function policyModeTone(mode: string): 'ok' | 'warn' | 'err' | 'muted' {
+  return POLICY_MODES.find((m) => m.mode === mode)?.tone ?? 'muted';
+}
+
+function PolicySection() {
+  const [data, setData] = useState<PolicyState | null>(null);
+  const [selected, setSelected] = useState('');
+  const [note, setNote] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [okMsg, setOkMsg] = useState('');
+
+  const load = useCallback(async (silent = false) => {
+    try {
+      const st = await api.get<PolicyState>('/api/dispatch/policy?limit=50');
+      setData({ current: st.current, history: asArray(st.history) });
+      setSelected((prev) => prev || st.current.accept_mode);
+      if (!silent) setError('');
+    } catch (e) {
+      if (!silent) setError(errMsg(e));
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+    const id = window.setInterval(() => void load(true), 15000);
+    return () => window.clearInterval(id);
+  }, [load]);
+
+  const cur = data?.current;
+  const sameMode = !!cur && selected === cur.accept_mode;
+
+  const apply = async () => {
+    if (!cur || !selected || busy) return;
+    const target = POLICY_MODES.find((m) => m.mode === selected);
+    const warnings: Record<string, string> = {
+      off: '切到 off 後，主動 / inferred 工作將不再被接受，已授權任務的 resume 也會被擋下（操作者直接派工不受影響）。',
+      observe: '切到 observe 後，主動 / inferred 工作只會記錄 would-accept、不會執行。',
+      auto: '切到 auto 後，主動 / inferred 工作將恢復正常接受與執行。',
+    };
+    const sameNote = sameMode ? '目前已是此模式；仍會建立新版本，把這次確認與備註寫入歷史。' : '';
+    if (
+      !window.confirm(
+        `確定要把接受政策從 ${policyModeLabel(cur.accept_mode)}（v${cur.version}）切換到 ${target?.label ?? selected} 嗎？\n` +
+          `${warnings[selected] ?? ''}${sameNote}\n已在執行的工作不會被中斷，於下一次接受 / resume 重新驗證時生效。`,
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    setError('');
+    setOkMsg('');
+    try {
+      const res = await api.post<PolicyState & { previous: PolicyVersion; mode_changed: boolean }>(
+        '/api/dispatch/policy',
+        { accept_mode: selected, note: note.trim() },
+      );
+      setData({ current: res.current, history: asArray(res.history) });
+      setNote('');
+      setOkMsg(
+        `已切換：v${res.previous.version} ${res.previous.accept_mode} → v${res.current.version} ${res.current.accept_mode}` +
+          (res.mode_changed ? '' : '（模式未變，新版本已記錄）'),
+      );
+    } catch (e) {
+      setError(errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="card dispatch-policy">
+      <div className="dispatch-attention-head">
+        <h3>接受政策 Policy</h3>
+        {cur ? (
+          <span className="dispatch-policy-current">
+            目前 <Badge tone={policyModeTone(cur.accept_mode)}>{policyModeLabel(cur.accept_mode)}</Badge>{' '}
+            <span className="mono">v{cur.version}</span>
+            {cur.is_default && <Badge tone="muted">預設（尚未設定）</Badge>}
+            {cur.updated_at && <span className="small muted"> · {fmtTime(cur.updated_at)}</span>}
+          </span>
+        ) : (
+          <span className="small muted">載入中…</span>
+        )}
+      </div>
+      <p className="small muted" style={{ marginTop: 0 }}>
+        控制主動巡檢與 inferred 工作的自動接受模式；每次切換都建立新版本並寫入 audit，mandate 會記錄授權當下的版本。
+        {cur?.is_default &&
+          '目前是預設 v0（auto）：從未設定過政策時即為 auto，因為主動工作本身已由 dispatch_proactive_enabled 開關 opt-in。'}
+        {cur && !cur.is_default && cur.note ? `目前版本備註：${cur.note}` : ''}
+      </p>
+      <ErrorBox message={error} />
+      <OkBox message={okMsg} />
+      <div className="dispatch-policy-modes" role="group" aria-label="接受政策模式">
+        {POLICY_MODES.map((m) => (
+          <button
+            key={m.mode}
+            type="button"
+            aria-pressed={selected === m.mode}
+            className={`dispatch-policy-mode${selected === m.mode ? ' selected' : ''}`}
+            onClick={() => setSelected(m.mode)}
+          >
+            <span className="dispatch-policy-mode-head">
+              <strong>{m.label}</strong>
+              {cur?.accept_mode === m.mode && <Badge tone={m.tone}>目前</Badge>}
+            </span>
+            <span className="small muted">{m.desc}</span>
+          </button>
+        ))}
+      </div>
+      <div className="dispatch-policy-apply">
+        <input
+          type="text"
+          value={note}
+          maxLength={500}
+          placeholder="切換備註（選填，會寫入版本歷史與 audit）"
+          aria-label="切換備註"
+          onChange={(e) => setNote(e.target.value)}
+        />
+        <button
+          className={`btn${selected === 'off' ? ' btn-danger' : ' btn-primary'}`}
+          disabled={!cur || !selected || busy}
+          onClick={() => void apply()}
+        >
+          {busy
+            ? '切換中…'
+            : sameMode
+              ? `重新確認 ${selected}（建立新版本）`
+              : `切換到 ${selected || '…'}`}
+        </button>
+      </div>
+      <h4 className="dispatch-policy-history-title">版本歷史</h4>
+      {!data ? (
+        <p className="muted small">載入中…</p>
+      ) : data.history.length === 0 ? (
+        <p className="muted small">
+          尚無版本紀錄：目前使用預設 v0 auto。第一次切換後會從 v1 開始記錄。
+        </p>
+      ) : (
+        <div className="dispatch-policy-history">
+          {data.history.map((p) => (
+            <div key={p.version} className="dispatch-policy-row">
+              <span className="mono">v{p.version}</span>
+              <Badge tone={policyModeTone(p.accept_mode)}>{p.accept_mode}</Badge>
+              <span className="small muted">{fmtTime(p.updated_at)}</span>
+              {p.note && <span className="small dispatch-policy-note">{p.note}</span>}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function DispatchPage() {
   const [data, setData] = useState<Overview | null>(null);
   const [watchlist, setWatchlist] = useState<WatchItem[]>([]);
@@ -438,7 +639,7 @@ export default function DispatchPage() {
     <div>
       <PageHead
         title="調度總覽"
-        desc="前台調度與背景 subagent 的即時狀態：任務樹、預算、等待原因與回報投遞。唯讀為主，取消除外；steer / 回覆審批請走 Telegram。"
+        desc="前台調度與背景 subagent 的即時狀態：任務樹、預算、等待原因與回報投遞。唯讀為主，取消與 Policy 切換除外；steer / 回覆審批請走 Telegram。"
         actions={
           <button className="btn btn-sm" onClick={() => void reload()}>
             重新整理
@@ -454,6 +655,19 @@ export default function DispatchPage() {
             {STAGE_ORDER.map((st) => `${STAGE_LABELS[st]} ${stageCounts[st] ?? 0}`).join(' · ')}
           </span>
         </div>
+        {data?.policy_attention &&
+          (data.policy_attention.observe_would_accept_count > 0 ||
+            data.policy_attention.memory_pending_count > 0) && (
+            <p className="small" style={{ margin: '0 0 8px' }}>
+              {data.policy_attention.observe_would_accept_count > 0 &&
+                `Observe 待確認 would-accept ${data.policy_attention.observe_would_accept_count} 件（切 auto 後才會執行）`}
+              {data.policy_attention.observe_would_accept_count > 0 &&
+                data.policy_attention.memory_pending_count > 0 &&
+                ' · '}
+              {data.policy_attention.memory_pending_count > 0 &&
+                `記憶提案待審 ${data.policy_attention.memory_pending_count} 件`}
+            </p>
+          )}
         {attention.length === 0 ? (
           <p className="muted small" style={{ margin: 0 }}>
             目前沒有需要你處理的事：沒有等核准 / 等回覆、未送達的失敗、預算暫停或逾時停滯的任務。
@@ -518,6 +732,8 @@ export default function DispatchPage() {
           依優先序排列：等你核准 → 等你回覆 → 失敗需處理 → 預算暫停 → 逾時 / 停滯 → 其他；回覆與審批請走 Telegram。
         </p>
       </div>
+
+      <PolicySection />
 
       <div className="grid-stats">
         <div className="stat">
