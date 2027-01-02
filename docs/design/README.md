@@ -1,6 +1,6 @@
 # tgbot 設計文件（docs/design）
 
-> 狀態：2027-01-02 補齊；同日 authz 核心（admission/policy/mandate/revalidation/observe/subscription/attention）實作並接線 pipeline，差異清單 #4–#9、#11–#14、#21 翻已實作。形狀借 dsh-superagent-prototype 的編號文件紀律（概念借用，MIT；比較見 `continuous-task-reliability/DSH_VS_TGBOT.md`，不在本 repo），內容以 tgbot 現有實作為準：Telegram 真人帳號、長期記憶、錢包、Cursor 派工、free-relay 免費模型。既有文件不取代：`docs/architecture.md`（定案與模組）、`docs/dispatcher-design.md`（調度 Phase 1–3 細節與審計後修訂）、`docs/dispatcher-audit.md`（83 條審計與複審）、`docs/adr/0001`–`0006`（決策紀錄）、`GLOSSARY.md`（術語唯一定義處）。
+> 狀態：2027-01-02 補齊；同日 authz 核心（admission/policy/mandate/revalidation/observe/subscription/attention）實作並接線 pipeline，差異清單 #4–#9、#11–#14、#21、#25–#28 翻已實作。形狀借 dsh-superagent-prototype 的編號文件紀律（概念借用，MIT；比較見 `continuous-task-reliability/DSH_VS_TGBOT.md`，不在本 repo），內容以 tgbot 現有實作為準：Telegram 真人帳號、長期記憶、錢包、Cursor 派工、free-relay 免費模型。既有文件不取代：`docs/architecture.md`（定案與模組）、`docs/dispatcher-design.md`（調度 Phase 1–3 細節與審計後修訂）、`docs/dispatcher-audit.md`（83 條審計與複審）、`docs/adr/0001`–`0006`（決策紀錄）、`GLOSSARY.md`（術語唯一定義處）。
 
 ## 索引
 
@@ -48,6 +48,10 @@
 | 22 | 開關唯讀顯示、布林解析統一、flag 中途切換不需重啟 | 已實作 | `GET /api/settings` 的 `dispatch_settings`；審計 M16/M17；007 |
 | 23 | Rejected concepts 逐項取捨帳本 | 本次補 | 008 |
 | 24 | Docs 結構測試（編號文件/索引/術語/rejected 非空） | 本次補 | `docs_test.go（根目錄）` |
+| 25 | Policy 切換 operator 入口（admin API＋後台＋版本歷史＋audit） | 已實作 | `GET/POST /api/dispatch/policy`（`internal/adminapi/dispatch.go`）、`web/src/pages/Dispatch.tsx` PolicySection、`ListPolicies`；同 mode 重切仍建新版本 |
+| 26 | routine 本體走 GateAcceptance（timer/event/webhook/manual） | 已實作 | `gateRoutineRun`（`internal/pipeline/dispatch_authz.go`）接 `RunRoutine`；observe/off 記 decision 不執行、不停用 routine，one-shot 觸發被消耗不重排 |
+| 27 | running/queued follow-up 明示 steer 自動投遞 | 已實作（窄版） | owner＋addressed＋明示標記（補充：/修正：/改成…/steer:）或回覆帶 task id 的助理訊息才消費；一般聊天/ambient/非 owner/handback 不劫持（003 §4） |
+| 28 | 舊任務無 mandate 收斂 | 已實作 | standard/read_only 補建 inferred mandate（永不升級 explicit）；full_access/cursor legacy 不補建、僅 operator 私聊 explicit 可 resume；policy off 擋 legacy（002 §5） |
 
 ## 文件紀律
 

@@ -21,7 +21,7 @@
 | lease_expired/stale_running/queued_stuck/deadline_* | progress/lease/排隊/deadline 超窗 | 查看/steer/取消 |
 | paused_needs_decision/undelivered_result | 非預算 paused、done 未投遞 | 知情/處置 |
 
-未實作（不宣稱）：Policy 變更受影響、observe 待確認、記憶衝突提案三類 attention 尚未進佇列（observe decision 在 `dispatch_decisions` 可查，002 §6）；後台首頁徽章與「無待處理」空狀態屬 UI 呈現，API 已給 `attention_count`。已投遞且無需動作的完成任務不進 attention（那是 digest 的事，003 §3）。
+非任務三類已進 overview `policy_attention`：observe would-accept 待確認（計數＋最近 10 件）、目前 Policy 版本/mode、記憶提案待審計數，後台「需要你處理」區塊顯示計數。後台首頁徽章與「無待處理」空狀態屬 UI 呈現，API 已給 `attention_count`。已投遞且無需動作的完成任務不進 attention（那是 digest 的事，003 §3）。
 
 ## 3. Stage 表（已實作）
 

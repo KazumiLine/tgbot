@@ -31,7 +31,7 @@ Ticket 建立時訂閱其 Thread（chat）的後續訊息（`dispatch_subscripti
 
 - owner 對 **waiting_input/waiting_approval** 任務的 addressed 回覆（私訊或 @/reply 助理）→ 作為 steer/answer 投遞並消費（「直接回覆這則訊息即可」的確定性路徑，不靠前台模型呼叫 `task_steer`）。
 - context-only → 文字附進 brief `context_history`（上限 20 則、每則 500 runes，執行器以「無授權上下文」呈現），不喚醒任務、不消費訊息，前台照常處理。
-- owner 對 running/queued 任務的後續訊息**不**自動投遞（正常聊天不被訂閱劫持）；steer 仍走 `task_steer`/明示 task_id 的 `PreRoute`。這是與全量 fan-out 的刻意差異。
+- owner 對 running/queued 任務的後續訊息僅在明示 steer 意圖時自動投遞：addressed（私聊或 @/reply-to-assistant）＋前綴標記（補充：/修正：/更正：/追加：/steer:/改成…，標記後須有分隔符與內容）或回覆帶該 task id 的助理訊息；一般聊天、ambient 群聊、非 owner、context-only、handback 片語、跨 account 一律不消費（防訂閱劫持，攻擊測試覆蓋）。投遞走 SignalTask(EventSteer)＋dedupe 防重送。
 - terminal/不存在任務的 subscription 不路由（handback，§6）；同 chat 多 Ticket 依 ownership 判定，不廣播。
 
 ## 5. Follow-up ownership（已實作）

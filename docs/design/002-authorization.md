@@ -43,7 +43,7 @@ Strength 的權限含義（已寫入 Mandate，`AuthorizeScope` 判定）：
 | inferred | 是（受限） | read-only/預設最小集；寫入需審批升級 | 否 | 只提案、不自動核准 |
 | ignore | 否 | — | — | 不寫（訊息不落長期記憶） |
 
-現況對映（已實作）：`EvaluateAdmission`（`internal/dispatch/authz.go`）是唯一判定函數，pipeline `admissionForDispatch`（`internal/pipeline/dispatch_authz.go`）以既有事實分類——operator 私訊 `SourceOperatorDM`、accepted chat 成員/群組 operator `SourceAcceptedChat`、非 accepted 群組他人 `SourceGroupOther`、bot `SourceBot`、routine 觸發 `SourceSchedule`、巡檢 `SourcePatrol`、巢狀派工 `SourceSubagent`——allowlist 取 chat policy accepted（tgbot 名單是 chat 層級，無 per-sender 名單）、addressing 取私訊/@/按鈕/reply 助理訊息、fullAccess 取 chat policy（或 operator 私訊）。`GuardDispatch` 帶 `Admission` 執行 ignore 拒絕與 inferred 上限；inferred 派工不繼承 full_access（窄化 standard），cursor 拒絕。routine 本體仍走 scheduler 路徑直接執行（非 dispatch 建立點），其 `dispatch_task` 子派工走 admission＋acceptance gate。
+現況對映（已實作）：`EvaluateAdmission`（`internal/dispatch/authz.go`）是唯一判定函數，pipeline `admissionForDispatch`（`internal/pipeline/dispatch_authz.go`）以既有事實分類——operator 私訊 `SourceOperatorDM`、accepted chat 成員/群組 operator `SourceAcceptedChat`、非 accepted 群組他人 `SourceGroupOther`、bot `SourceBot`、routine 觸發 `SourceSchedule`、巡檢 `SourcePatrol`、巢狀派工 `SourceSubagent`——allowlist 取 chat policy accepted（tgbot 名單是 chat 層級，無 per-sender 名單）、addressing 取私訊/@/按鈕/reply 助理訊息、fullAccess 取 chat policy（或 operator 私訊）。`GuardDispatch` 帶 `Admission` 執行 ignore 拒絕與 inferred 上限；inferred 派工不繼承 full_access（窄化 standard），cursor 拒絕。routine 本體已走 acceptance gate（`gateRoutineRun` 接 `RunRoutine`，timer/event/webhook/manual 全涵蓋，webhook 為 verified inferred）；observe/off 記 decision 不執行、不停用 routine，one-shot 觸發被消耗不重排。
 
 ## 3. Policy 與版本（已實作）
 
@@ -54,7 +54,7 @@ Strength 的權限含義（已寫入 Mandate，`AuthorizeScope` 判定）：
 ## 4. Mandate 不可變（已實作）
 
 - **Mandate**＝Ticket 建立當下凍結的授權記錄（`dispatch_mandates`，`CreateMandate`/`GetMandate`）：task、Policy 版本、strength、source、scope（read_only/standard/full_access/cursor；payment 永不 mandate 授權，走既有 operator 私訊確認）。DB trigger 禁 update/delete；第二次寫入拒絕（`ErrMandateExists`），授權歷史不改寫。steer 改需求只 append 事件＋`brief_version` 遞增，不改 Mandate；擴權需新派工（新 Mandate），subagent 不能自行擴張（巢狀派工封頂 inferred/standard）。
-- 接線：`dispatchTaskTool`（含 cursor/run_subagent）與巡檢派工在 CreateTask 成功後、claim 前寫 Mandate＋Subscription（003 §4）；寫入失敗取消任務回滾並回報錯誤，不留無 mandate 的可執行任務。冪等重試（created=false）保留原 Mandate 狀態；authz 前的舊任務無 Mandate，resume 相容放行並記錄 legacy（§5）。
+- 接線：`dispatchTaskTool`（含 cursor/run_subagent）與巡檢派工在 CreateTask 成功後、claim 前寫 Mandate＋Subscription（003 §4）；寫入失敗取消任務回滾並回報錯誤，不留無 mandate 的可執行任務。冪等重試（created=false）保留原 Mandate 狀態；authz 前的舊任務無 Mandate，resume 時收斂（§5）：standard/read_only 補建 inferred mandate，full_access/cursor 不補建。
 - 預算/allowlist/deadline 等執行參數仍在 `agent_tasks` 欄位與 brief，不進 Mandate 本體；`task_resume` 追加預算在 revalidation 通過後才寫入，擋下時不留副作用。
 
 ## 5. Resume revalidation（已實作）
@@ -65,7 +65,7 @@ Ticket resume 前重新驗證 Mandate 對**現行**授權是否仍成立（`Reva
 2. 現行 admission=ignore（chat 移出 accepted、bot 不在名單等撤權）→ 擋下。
 3. 現行 strength 低於 Mandate strength（降級，如 explicit 任務被 ambient/inferred 呼叫端 resume）→ 擋下；operator 私訊 resume 恆 explicit，可接手。
 4. Mandate scope 需 explicit＋full_access 而現行站位不提供 → 擋下（不默默降級續跑、不默默用舊權限跑完）。
-5. 無 Mandate 的舊任務：相容放行，task_events 記錄 legacy。無現行 admission 的舊呼叫端（`Resume`）只驗 Policy 半邊並記錄未驗撤權/降級。
+5. 無 Mandate 的舊任務（已收斂）：standard/read_only 首次 resume（或 Recover sweep，僅 paused/waiting/failed）補建保守 inferred mandate，補建後撤權與 policy off 完全生效；full_access/cursor legacy 永不補建（防洗白），僅 operator 私聊 explicit＋full_access standing 可 resume 且每次都要明示，policy off 連 operator 也擋。已 queued 的 legacy 被 claim 不經 resume、policy off 不擋 claim（與 mandated 任務相同語意：policy 在 acceptance/resume 點生效）。
 
 lease 過期 reclaim 續跑仍只驗 lease fencing（進行中 attempt 的續作，不是新授權）；revalidation 點是 resume。
 
@@ -77,7 +77,7 @@ lease 過期 reclaim 續跑仍只驗 lease fencing（進行中 attempt 的續作
 - **observe**：照常 Eval 並記錄 would-accept Decision，不建可執行 Ticket、不派工；operator 看紀錄確認判準後切 auto。observe 不擋已授權任務 resume。
 - **auto**：真的執行（預設值；proactive 巡檢另有 `dispatch_proactive_enabled` opt-in 預設關，不雙重 gate）。
 
-接線點：巡檢在 `ReservePatrol` 走 gate（observe 不耗 slot/cap，切 auto 同 slot 可跑）；inferred 派工（routine/ambient/bot/巢狀 subagent）在 `dispatchTaskTool` 走 gate。explicit 人類派工永不走 gate——直接明示不是 auto-acceptance，observe/off 不得吃掉它。新增主動機制仍不得直接上 auto 預設；安全機制（taint-lite）相反：預設開、關閉需明示（007）。
+operator 入口：後台調度總覽 Policy 區塊（`GET/POST /api/dispatch/policy`，admin auth＋audit `dispatch_policy_set`，版本歷史可查，同 mode 重切仍建新版本）。接線點：巡檢在 `ReservePatrol` 走 gate、routine 本體在 `gateRoutineRun` 走 gate（observe 不耗 slot/cap，切 auto 同 slot 可跑）；inferred 派工（routine/ambient/bot/巢狀 subagent）在 `dispatchTaskTool` 走 gate。explicit 人類派工永不走 gate——直接明示不是 auto-acceptance，observe/off 不得吃掉它。新增主動機制仍不得直接上 auto 預設；安全機制（taint-lite）相反：預設開、關閉需明示（007）。
 
 ## 7. 審批與 grant（已實作，邊界見 005）
 
