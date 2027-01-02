@@ -447,6 +447,7 @@ func TestKill9Recovery(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "tasks.db")
 	counterPath := filepath.Join(dir, "step1.count")
+	readyPath := filepath.Join(dir, "step1.ready")
 
 	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
@@ -469,14 +470,18 @@ func TestKill9Recovery(t *testing.T) {
 		"DISPATCH_KILL9_DB="+dbPath,
 		"DISPATCH_KILL9_TASK="+task.ID,
 		"DISPATCH_KILL9_COUNTER="+counterPath,
+		"DISPATCH_KILL9_READY="+readyPath,
 	)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	// Wait for the child to checkpoint step 1, then kill -9 it.
+	// Wait for the child to checkpoint step 1, then kill -9 it. The ready
+	// file is written only after CheckpointStep returns; waiting on the
+	// counter (written before the checkpoint) races the kill against the
+	// checkpoint's DB writes.
 	deadline := time.Now().Add(30 * time.Second)
 	for {
-		if _, err := os.Stat(counterPath); err == nil {
+		if _, err := os.Stat(readyPath); err == nil {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -571,6 +576,7 @@ func runKill9Child() {
 	dbPath := os.Getenv("DISPATCH_KILL9_DB")
 	taskID := os.Getenv("DISPATCH_KILL9_TASK")
 	counterPath := os.Getenv("DISPATCH_KILL9_COUNTER")
+	readyPath := os.Getenv("DISPATCH_KILL9_READY")
 	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		os.Exit(2)
@@ -591,5 +597,7 @@ func runKill9Child() {
 	}); err != nil {
 		os.Exit(2)
 	}
+	// Signal only after the checkpoint is durable.
+	_ = os.WriteFile(readyPath, []byte("1"), 0o644)
 	time.Sleep(5 * time.Minute)
 }

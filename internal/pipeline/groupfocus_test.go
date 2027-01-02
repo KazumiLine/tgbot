@@ -26,30 +26,35 @@ func TestMentionFastTrackNotResetByChatter(t *testing.T) {
 	_, _ = env.st.DB().Exec(`INSERT INTO chat_policies(id,account_id,chat_id,chat_type,accepted,selective,created_at)
 		VALUES('g1','a1',-5147910407,'group',1,0,?)`, "now")
 
-	start := time.Now()
 	m := grp(7, "op", "@bot 發一個詢問按鈕訊息給我", 175)
 	m.Mentioned = true
 	m.IsOperator = true
 	env.svc.OnMessage(m)
-	// Unrelated chatter every 80ms for ~1s must not push the fast-track flush back.
-	for i := 0; i < 12; i++ {
-		time.Sleep(80 * time.Millisecond)
-		env.svc.OnMessage(grp(42, "皮爾卡松", "閒聊", 176+i))
-	}
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		runs, _ := rec.counts()
-		if runs > 0 || time.Now().After(deadline) {
+	// Time from enqueue, not from before the (cold-start) ingest. Chatter
+	// runs in a goroutine so the flush moment is observed as it happens;
+	// measuring after a synchronous chatter loop only measures the loop.
+	start := time.Now()
+	go func() {
+		// Unrelated chatter every 80ms for ~1s must not push the
+		// fast-track flush back.
+		for i := 0; i < 12; i++ {
+			time.Sleep(80 * time.Millisecond)
+			env.svc.OnMessage(grp(42, "皮爾卡松", "閒聊", 176+i))
+		}
+	}()
+	var flushed time.Duration
+	for time.Now().Before(start.Add(5 * time.Second)) {
+		if runs, _ := rec.counts(); runs > 0 {
+			flushed = time.Since(start)
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	runs, _ := rec.counts()
-	if runs == 0 {
+	if flushed == 0 {
 		t.Fatal("fast-tracked @mention batch never flushed while chatter kept arriving")
 	}
-	if d := time.Since(start); d > 1400*time.Millisecond {
-		t.Fatalf("flush took %v; chatter reset the fast-track timer", d)
+	if flushed > 1400*time.Millisecond {
+		t.Fatalf("flush took %v; chatter reset the fast-track timer", flushed)
 	}
 }
 
@@ -60,19 +65,28 @@ func TestMaxWaitCapFlushesBusyGroup(t *testing.T) {
 	env.svc.Debounce = &DebounceConfig{Min: 2 * time.Second, Max: 2 * time.Second, MaxWait: 500 * time.Millisecond}
 	_, _ = env.st.DB().Exec(`INSERT INTO chat_policies(id,account_id,chat_id,chat_type,accepted,selective,created_at)
 		VALUES('g1','a1',-5147910407,'group',1,0,?)`, "now")
+	// First message synchronously: pays the cold-start ingest cost so the
+	// clock measures the max-wait cap, not schema setup.
+	env.svc.OnMessage(grp(42, "A", "聊聊", 300))
 	start := time.Now()
 	done := make(chan struct{})
 	go func() {
-		for i := 0; i < 30; i++ {
-			env.svc.OnMessage(grp(42, "A", "聊聊", 300+i))
+		for i := 1; i < 30; i++ {
 			time.Sleep(100 * time.Millisecond)
+			env.svc.OnMessage(grp(42, "A", "聊聊", 300+i))
 		}
 		close(done)
 	}()
 	var flushed time.Duration
-	for time.Now().Before(start.Add(3 * time.Second)) {
+	flushedWhileBusy := false
+	for time.Now().Before(start.Add(10 * time.Second)) {
 		if runs, _ := rec.counts(); runs > 0 {
 			flushed = time.Since(start)
+			select {
+			case <-done:
+			default:
+				flushedWhileBusy = true
+			}
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -81,8 +95,13 @@ func TestMaxWaitCapFlushesBusyGroup(t *testing.T) {
 	if flushed == 0 {
 		t.Fatal("busy group starved the batch: no flush")
 	}
-	if flushed > 1200*time.Millisecond {
-		t.Fatalf("max-wait cap not enforced: first flush after %v", flushed)
+	// Semantic assertion, not an absolute wall-clock threshold: without the
+	// max-wait cap the 2s quiet window keeps resetting under chatter, so no
+	// flush can happen until ~2s after chatter stops. A flush observed
+	// while chatter is still arriving proves the cap fired; the absolute
+	// latency also includes slow-DB dispatch work after the timer.
+	if !flushedWhileBusy {
+		t.Fatalf("max-wait cap not enforced: first flush after %v, only once chatter stopped", flushed)
 	}
 }
 

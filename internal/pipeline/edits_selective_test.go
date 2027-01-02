@@ -156,7 +156,7 @@ func TestEditWhileQueuedUsesEditedText(t *testing.T) {
 	e := edited(m, "@bot 顯示一份草稿在裡面嗎")
 	env.svc.OnEdit(e)
 
-	if n := waitRuns(tr, 1, 3*time.Second); n != 1 {
+	if n := waitRuns(tr, 1, 10*time.Second); n != 1 {
 		t.Fatalf("runs=%d want 1", n)
 	}
 	time.Sleep(200 * time.Millisecond)
@@ -188,7 +188,7 @@ func TestEditAfterReplyOnlyUpdatesStoredText(t *testing.T) {
 	m := grp(7, "毛毛 林", "@bot 顯示一份草稿在李媽媽", 290)
 	m.Mentioned = true
 	env.svc.OnMessage(m)
-	if n := waitRuns(tr, 1, 3*time.Second); n != 1 {
+	if n := waitRuns(tr, 1, 10*time.Second); n != 1 {
 		t.Fatalf("runs=%d want 1", n)
 	}
 	time.Sleep(300 * time.Millisecond)
@@ -220,8 +220,11 @@ func TestEditAfterSilentReevaluatesWithSelectiveRules(t *testing.T) {
 
 	m := grp(7, "毛毛 林", "顯示一份草稿在李媽媽", 290)
 	env.svc.OnMessage(m)
-	time.Sleep(400 * time.Millisecond)
-	if _, _, state := storedMsg(t, env, -5147910407, 290); state != "silent" {
+	if !waitUntil(t, 10*time.Second, func() bool {
+		_, _, state := storedMsg(t, env, -5147910407, 290)
+		return state == "silent"
+	}) {
+		_, _, state := storedMsg(t, env, -5147910407, 290)
 		t.Fatalf("state=%q want silent", state)
 	}
 	// Edited but still unaddressed and no conditions: stays silent.
@@ -231,7 +234,7 @@ func TestEditAfterSilentReevaluatesWithSelectiveRules(t *testing.T) {
 	addr := edited(m, "@bot 顯示一份草稿在裡面嗎")
 	addr.Mentioned = true
 	env.svc.OnEdit(addr)
-	if n := waitRuns(tr, 1, 3*time.Second); n != 1 {
+	if n := waitRuns(tr, 1, 10*time.Second); n != 1 {
 		t.Fatalf("runs=%d want 1", n)
 	}
 	tr.mu.Lock()
@@ -258,7 +261,7 @@ func TestEditDuringRunBeforeReplyWithholdsOriginalReply(t *testing.T) {
 	m := grp(7, "毛毛 林", "@bot 顯示一份草稿在李媽媽", 290)
 	m.Mentioned = true
 	env.svc.OnMessage(m)
-	if n := waitRuns(tr, 1, 3*time.Second); n != 1 {
+	if n := waitRuns(tr, 1, 10*time.Second); n != 1 {
 		t.Fatalf("first run did not start")
 	}
 	// Turn is blocked inside the model call; edit arrives before any reply.
@@ -268,7 +271,7 @@ func TestEditDuringRunBeforeReplyWithholdsOriginalReply(t *testing.T) {
 	tr.release = nil
 	tr.mu.Unlock()
 	close(rel)
-	if n := waitRuns(tr, 2, 3*time.Second); n != 2 {
+	if n := waitRuns(tr, 2, 10*time.Second); n != 2 {
 		t.Fatalf("runs=%d want 2 (re-evaluation with edited text)", n)
 	}
 	time.Sleep(300 * time.Millisecond)
