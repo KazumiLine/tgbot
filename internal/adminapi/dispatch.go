@@ -56,11 +56,15 @@ type dispatchTaskView struct {
 	DeliveredAt      string `json:"delivered_at,omitempty"`
 	DeliveryMode     string `json:"delivery_mode,omitempty"`
 	OutboxPending    int    `json:"outbox_pending"`
-	ErrorClass       string `json:"error_class,omitempty"`
-	CreatedAt        string `json:"created_at"`
-	StartedAt        string `json:"started_at,omitempty"`
-	FinishedAt       string `json:"finished_at,omitempty"`
-	UpdatedAt        string `json:"updated_at,omitempty"`
+	// Stage is the waiting-on bucket and Attention the needs-human
+	// verdict, both derived deterministically by dispatch.AssessAttention.
+	Stage      string              `json:"stage"`
+	Attention  *dispatch.Attention `json:"attention,omitempty"`
+	ErrorClass string              `json:"error_class,omitempty"`
+	CreatedAt  string              `json:"created_at"`
+	StartedAt  string              `json:"started_at,omitempty"`
+	FinishedAt string              `json:"finished_at,omitempty"`
+	UpdatedAt  string              `json:"updated_at,omitempty"`
 }
 
 const dispatchTaskCols = `id,parent_task_id,job_id,account_id,chat_id,chat_type,sender_name,
@@ -69,7 +73,7 @@ const dispatchTaskCols = `id,parent_task_id,job_id,account_id,chat_id,chat_type,
 	lease_until,attempts,max_attempts,cancel_requested,wake_at,deadline_at,delivered_at,
 	delivery_mode,error_class,created_at,started_at,finished_at,updated_at`
 
-func scanDispatchTask(rows interface{ Scan(...any) error }) (*dispatchTaskView, error) {
+func scanDispatchTask(rows interface{ Scan(...any) error }, now time.Time) (*dispatchTaskView, error) {
 	var v dispatchTaskView
 	var readOnly, fullAccess, cancelReq int
 	err := rows.Scan(&v.ID, &v.ParentTaskID, &v.JobID, &v.AccountID, &v.ChatID, &v.ChatType,
@@ -85,11 +89,38 @@ func scanDispatchTask(rows interface{ Scan(...any) error }) (*dispatchTaskView, 
 	v.FullAccess = fullAccess != 0
 	v.CancelRequested = cancelReq != 0
 	if v.LeaseUntil != "" {
-		if t, perr := time.Parse(time.RFC3339, v.LeaseUntil); perr == nil && t.After(time.Now()) {
+		if t, perr := time.Parse(time.RFC3339, v.LeaseUntil); perr == nil && t.After(now) {
 			v.LeaseActive = true
 		}
 	}
+	v.annotate(now)
 	return &v, nil
+}
+
+// annotate derives stage + attention from the row as of now.
+func (v *dispatchTaskView) annotate(now time.Time) {
+	stage, att := dispatch.AssessAttention(&dispatch.Task{
+		ID: v.ID, Status: dispatch.Status(v.Status), ErrorClass: v.ErrorClass,
+		TokenBudget: v.TokenBudget, TokenUsed: v.TokenUsed,
+		IterBudget: v.IterBudget, IterUsed: v.IterUsed,
+		ProgressAt: v.ProgressAt, LeaseUntil: v.LeaseUntil,
+		WakeAt: v.WakeAt, DeadlineAt: v.DeadlineAt, DeliveredAt: v.DeliveredAt,
+		CreatedAt: v.CreatedAt, StartedAt: v.StartedAt,
+		FinishedAt: v.FinishedAt, UpdatedAt: v.UpdatedAt,
+	}, now)
+	v.Stage = string(stage)
+	v.Attention = att
+}
+
+// enrich fills waiting_reason + pending-outbox count for one view.
+func (s *Server) enrichDispatchTask(v *dispatchTaskView) {
+	if v.Status == "waiting_input" || v.Status == "waiting_approval" {
+		v.WaitingReason = s.waitingReason(v.ID)
+	}
+	if s.dispatchTableExists("outbox") {
+		_ = s.Store.DB().QueryRow(`SELECT COUNT(*) FROM outbox WHERE task_id=? AND status='pending'`,
+			v.ID).Scan(&v.OutboxPending)
+	}
 }
 
 func (s *Server) dispatchTableExists(name string) bool {
@@ -136,7 +167,11 @@ var dispatchStatuses = []string{
 // GET /api/dispatch/overview?limit=&account_id=&status=
 // One payload for the 調度總覽 page: summary counts, today's token
 // ledger + per-account budget/reserve, proactive bucket, read-only
-// switch states, and the task list (active first, then newest).
+// switch states, the task list (active first, then newest), and the
+// attention list (needs-human first; see dispatch.AssessAttention).
+// Every task carries its derived stage; attention ignores the
+// status filter and task limit so urgent work is never truncated
+// away (account filter still applies).
 func (s *Server) dispatchOverview(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	if s.Now != nil {
@@ -146,21 +181,28 @@ func (s *Server) dispatchOverview(w http.ResponseWriter, r *http.Request) {
 	accountID := strings.TrimSpace(r.URL.Query().Get("account_id"))
 	statusFilter := strings.TrimSpace(r.URL.Query().Get("status"))
 
+	stageCounts := map[string]int{}
+	for _, st := range dispatch.Stages {
+		stageCounts[string(st)] = 0
+	}
 	out := map[string]any{
 		"generated_at": now.UTC().Format(time.RFC3339),
 		"settings":     s.dispatchSettingsView(),
 		"tasks":        []any{},
+		"attention":    []any{},
 	}
 	summary := map[string]any{
-		"status_counts":  map[string]int{},
-		"total":          0,
-		"today":          today,
-		"ledger_tokens":  int64(0),
-		"ledger_by_cat":  map[string]int64{},
-		"accounts":       []any{},
-		"proactive":      map[string]any{"today_count": 0, "daily_cap": 0},
-		"outbox_pending": 0,
-		"inbox_pending":  0,
+		"status_counts":   map[string]int{},
+		"total":           0,
+		"today":           today,
+		"ledger_tokens":   int64(0),
+		"ledger_by_cat":   map[string]int64{},
+		"accounts":        []any{},
+		"proactive":       map[string]any{"today_count": 0, "daily_cap": 0},
+		"outbox_pending":  0,
+		"inbox_pending":   0,
+		"stage_counts":    stageCounts,
+		"attention_count": 0,
 	}
 	out["summary"] = summary
 	if !s.dispatchTableExists("agent_tasks") {
@@ -195,6 +237,38 @@ func (s *Server) dispatchOverview(w http.ResponseWriter, r *http.Request) {
 		rows.Close()
 		summary["status_counts"] = counts
 		summary["total"] = total
+	}
+
+	// Stage counts over every task (account filter only): same
+	// derivation as dispatch.StageOf, in SQL so the page header
+	// never depends on the truncated task list.
+	sq := `SELECT CASE
+		WHEN status='waiting_approval' THEN 'waiting_approval'
+		WHEN status='waiting_input' THEN 'waiting_input'
+		WHEN status='paused' AND (error_class='budget'
+			OR (token_budget>0 AND token_used>=token_budget)
+			OR (iter_budget>0 AND iter_used>=iter_budget)) THEN 'waiting_budget'
+		WHEN status='paused' THEN 'waiting_input'
+		WHEN status='running' THEN 'running'
+		WHEN status='queued' THEN 'queued'
+		WHEN status IN ('done','failed','cancelled') THEN 'finished'
+		ELSE 'unknown' END AS stage, COUNT(*) FROM agent_tasks`
+	var sargs []any
+	if accountID != "" {
+		sq += ` WHERE account_id=?`
+		sargs = append(sargs, accountID)
+	}
+	sq += ` GROUP BY stage`
+	if rows, err := db.Query(sq, sargs...); err == nil {
+		for rows.Next() {
+			var st string
+			var n int
+			if rows.Scan(&st, &n) == nil {
+				stageCounts[st] = n
+			}
+		}
+		rows.Close()
+		summary["stage_counts"] = stageCounts
 	}
 
 	// Today's token ledger.
@@ -285,7 +359,7 @@ func (s *Server) dispatchOverview(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	tasks := []*dispatchTaskView{}
 	for rows.Next() {
-		v, err := scanDispatchTask(rows)
+		v, err := scanDispatchTask(rows, now)
 		if err != nil {
 			writeErr(w, err)
 			return
@@ -297,15 +371,52 @@ func (s *Server) dispatchOverview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, v := range tasks {
-		if v.Status == "waiting_input" || v.Status == "waiting_approval" {
-			v.WaitingReason = s.waitingReason(v.ID)
-		}
-		if s.dispatchTableExists("outbox") {
-			_ = db.QueryRow(`SELECT COUNT(*) FROM outbox WHERE task_id=? AND status='pending'`,
-				v.ID).Scan(&v.OutboxPending)
-		}
+		s.enrichDispatchTask(v)
 	}
 	out["tasks"] = tasks
+
+	// Attention list: candidates are every possibly-needs-human row
+	// (delivered terminal work can never re-enter), oldest first
+	// within the urgent statuses so the cap keeps the longest
+	// waiting; AssessAttention + SortAttention decide the rest.
+	aq := `SELECT ` + dispatchTaskCols + ` FROM agent_tasks WHERE
+		(status IN ('waiting_approval','waiting_input','paused','running','queued')
+		 OR (status IN ('failed','done') AND delivered_at=''))`
+	var aargs []any
+	if accountID != "" {
+		aq += ` AND account_id=?`
+		aargs = append(aargs, accountID)
+	}
+	aq += ` ORDER BY CASE status
+		WHEN 'waiting_approval' THEN 0 WHEN 'waiting_input' THEN 1
+		WHEN 'failed' THEN 2 WHEN 'paused' THEN 3
+		WHEN 'running' THEN 4 WHEN 'queued' THEN 5 ELSE 6 END,
+		created_at ASC LIMIT 500`
+	attention := []*dispatchTaskView{}
+	if arows, aerr := db.Query(aq, aargs...); aerr == nil {
+		items := []dispatch.AttentionItem{}
+		byID := map[string]*dispatchTaskView{}
+		for arows.Next() {
+			v, serr := scanDispatchTask(arows, now)
+			if serr != nil || v.Attention == nil {
+				continue
+			}
+			byID[v.ID] = v
+			items = append(items, dispatch.AttentionItem{
+				Task:  &dispatch.Task{ID: v.ID, CreatedAt: v.CreatedAt},
+				Stage: dispatch.Stage(v.Stage), Attention: v.Attention,
+			})
+		}
+		arows.Close()
+		dispatch.SortAttention(items)
+		for _, it := range items {
+			v := byID[it.Task.ID]
+			s.enrichDispatchTask(v)
+			attention = append(attention, v)
+		}
+	}
+	out["attention"] = attention
+	summary["attention_count"] = len(attention)
 	writeJSON(w, 200, out)
 }
 
@@ -377,9 +488,13 @@ func (s *Server) dispatchTaskDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	db := s.Store.DB()
+	now := time.Now()
+	if s.Now != nil {
+		now = s.Now()
+	}
 	id := r.PathValue("id")
 	row := db.QueryRow(`SELECT `+dispatchTaskCols+` FROM agent_tasks WHERE id=?`, id)
-	v, err := scanDispatchTask(row)
+	v, err := scanDispatchTask(row, now)
 	if err == sql.ErrNoRows {
 		writeJSON(w, 404, map[string]any{"error": "task not found"})
 		return

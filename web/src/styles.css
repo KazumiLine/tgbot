@@ -374,3 +374,13 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
   .dispatch-node { margin-left: 0 !important; }
   .dispatch-budget-track { flex-basis: 100%; }
 }
+.dispatch-attention-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px 14px; flex-wrap: wrap; margin-bottom: 10px; }
+.dispatch-attention-head h3 { margin: 0; }
+.dispatch-attention-list { display: flex; flex-direction: column; gap: 10px; }
+.dispatch-attention-item { cursor: default; border-left: 3px solid var(--warn); }
+.dispatch-attention-title { font-weight: 600; font-size: 13.5px; margin-bottom: 4px; word-break: break-word; }
+.dispatch-attention-reason { font-size: 13px; color: #fcd34d; margin-bottom: 8px; word-break: break-word; }
+@media (max-width: 860px) {
+  .dispatch-attention-head { flex-direction: column; gap: 2px; }
+  .dispatch-attention-item .job-item-meta { flex-wrap: wrap; gap: 2px 10px; }
+}

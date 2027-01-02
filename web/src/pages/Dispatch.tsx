@@ -5,6 +5,14 @@ import { Badge, Empty, ErrorBox, Loading, PageHead, confirmDelete, fmtNum, fmtTi
 // 調度總覽：durable task registry 的唯讀視圖（取消除外）。
 // 資料來自 GET /api/dispatch/overview；watchlist 走既有 API。
 
+interface Attention {
+  rank: number;
+  reason_code: string;
+  reason: string;
+  since?: string;
+  overdue?: boolean;
+}
+
 interface DispatchTask {
   id: string;
   parent_task_id?: string;
@@ -39,6 +47,8 @@ interface DispatchTask {
   delivered_at?: string;
   delivery_mode?: string;
   outbox_pending: number;
+  stage: string;
+  attention?: Attention;
   error_class?: string;
   created_at: string;
   started_at?: string;
@@ -77,8 +87,11 @@ interface Overview {
     proactive: { today_count: number; daily_cap: number };
     outbox_pending: number;
     inbox_pending: number;
+    stage_counts: Record<string, number>;
+    attention_count: number;
   };
   tasks: DispatchTask[];
+  attention: DispatchTask[];
 }
 
 interface WatchItem {
@@ -118,6 +131,53 @@ const STATUS_LABELS: Record<string, string> = {
   failed: '失敗',
   cancelled: '已取消',
 };
+
+// Stage：依等待對象推導（後端 dispatch.StageOf，程式確定性推導）。
+const STAGE_ORDER = ['waiting_approval', 'waiting_input', 'waiting_budget', 'running', 'queued', 'finished'];
+const STAGE_LABELS: Record<string, string> = {
+  waiting_approval: '等你核准',
+  waiting_input: '等你回覆',
+  waiting_budget: '等預算',
+  running: '執行中',
+  queued: '排隊',
+  finished: '已結束',
+};
+
+function stageTone(stage: string): 'ok' | 'warn' | 'err' | 'muted' | 'info' {
+  switch (stage) {
+    case 'waiting_approval':
+    case 'waiting_input':
+    case 'waiting_budget':
+      return 'warn';
+    case 'running':
+      return 'info';
+    case 'finished':
+      return 'ok';
+    default:
+      return 'muted';
+  }
+}
+
+function StageBadge({ stage }: { stage: string }) {
+  if (!stage) return null;
+  return <Badge tone={stageTone(stage)}>{STAGE_LABELS[stage] ?? stage}</Badge>;
+}
+
+// 已等待多久（since 在未來 = 任務期限，改顯示期限）。
+function fmtSince(since: string | undefined, generatedAt: string | undefined): string {
+  if (!since) return '';
+  const t = new Date(since).getTime();
+  const now = generatedAt ? new Date(generatedAt).getTime() : Date.now();
+  if (Number.isNaN(t) || Number.isNaN(now)) return '';
+  const diffMs = now - t;
+  if (diffMs < 0) return `期限 ${fmtTime(since)}`;
+  const mins = Math.floor(diffMs / 60000);
+  if (mins < 1) return '剛剛';
+  if (mins < 60) return `已等 ${mins} 分鐘`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `已等 ${hours} 小時${mins % 60 ? ` ${mins % 60} 分` : ''}`;
+  return `已等 ${Math.floor(hours / 24)} 天 ${hours % 24} 小時`;
+}
 
 const KIND_LABELS: Record<string, string> = {
   subagent: 'Subagent',
@@ -181,6 +241,76 @@ const SWITCH_LABELS: [string, string][] = [
   ['dispatch_stale_steer_first', 'Stale 先 steer'],
 ];
 
+function TaskDetailView({ detail, task }: { detail: TaskDetail | null; task: DispatchTask }) {
+  return (
+    <div className="dispatch-detail">
+      {!detail ? (
+        <Loading text="載入詳情…" />
+      ) : (
+        <>
+          {detail.goal && (
+            <p className="pre-wrap">
+              <strong>目標：</strong>
+              {detail.goal}
+            </p>
+          )}
+          {detail.done_criteria && (
+            <p className="pre-wrap">
+              <strong>完成標準：</strong>
+              {detail.done_criteria}
+            </p>
+          )}
+          {detail.result_summary && (
+            <p className="pre-wrap">
+              <strong>結果：</strong>
+              {detail.result_summary}
+            </p>
+          )}
+          {detail.error_text && (
+            <p className="pre-wrap">
+              <strong>錯誤：</strong>
+              {detail.error_text}
+            </p>
+          )}
+          <p className="small muted">
+            工具 allowlist：{(detail.tool_allowlist ?? []).join(', ') || '—'}
+            {task.wake_at ? ` · wake_at ${fmtTime(task.wake_at)}` : ''}
+            {task.deadline_at ? ` · deadline ${fmtTime(task.deadline_at)}` : ''}
+            {task.progress_at ? ` · 最後進度 ${fmtTime(task.progress_at)}` : ''}
+            {task.finished_at ? ` · 結束 ${fmtTime(task.finished_at)}` : ''}
+          </p>
+          {detail.steps.length > 0 && (
+            <div className="step-timeline">
+              {detail.steps.map((st, i) => (
+                <div key={i} className={`step-row${st.error_text ? ' is-error' : ''}`}>
+                  <div className="step-head">
+                    <span className="step-tool">{st.step_name}</span>
+                    <span className="small muted">
+                      {st.token_used ? `${fmtNum(st.token_used)} tokens · ` : ''}
+                      {fmtTime(st.created_at)}
+                    </span>
+                  </div>
+                  {(st.output_summary || st.error_text) && (
+                    <div className="step-summary pre-wrap">{st.error_text || st.output_summary}</div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+          {detail.events.length > 0 && (
+            <p className="small muted" style={{ marginTop: 8 }}>
+              狀態軌跡：
+              {detail.events
+                .map((e) => `${STATUS_LABELS[e.to_status] ?? e.to_status}`)
+                .join(' → ')}
+            </p>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
 export default function DispatchPage() {
   const [data, setData] = useState<Overview | null>(null);
   const [watchlist, setWatchlist] = useState<WatchItem[]>([]);
@@ -189,6 +319,8 @@ export default function DispatchPage() {
   const [filter, setFilter] = useState('');
   const [expanded, setExpanded] = useState<string>('');
   const [detail, setDetail] = useState<TaskDetail | null>(null);
+  const [attExpanded, setAttExpanded] = useState<string>('');
+  const [attDetail, setAttDetail] = useState<TaskDetail | null>(null);
   const [busy, setBusy] = useState('');
   const timer = useRef<number | null>(null);
 
@@ -217,16 +349,21 @@ export default function DispatchPage() {
     };
   }, [reload]);
 
-  const toggleDetail = async (id: string) => {
-    if (expanded === id) {
-      setExpanded('');
-      setDetail(null);
+  const toggleDetail = async (
+    id: string,
+    open: string,
+    setOpen: (v: string) => void,
+    setDet: (v: TaskDetail | null) => void,
+  ) => {
+    if (open === id) {
+      setOpen('');
+      setDet(null);
       return;
     }
-    setExpanded(id);
-    setDetail(null);
+    setOpen(id);
+    setDet(null);
     try {
-      setDetail(await api.get<TaskDetail>(`/api/dispatch/tasks/${encodeURIComponent(id)}`));
+      setDet(await api.get<TaskDetail>(`/api/dispatch/tasks/${encodeURIComponent(id)}`));
     } catch (e) {
       setError(errMsg(e));
     }
@@ -294,6 +431,8 @@ export default function DispatchPage() {
   const s = data?.summary;
   const counts = s?.status_counts ?? {};
   const waiting = (counts.waiting_input ?? 0) + (counts.waiting_approval ?? 0);
+  const attention = data?.attention ?? [];
+  const stageCounts = s?.stage_counts ?? {};
 
   return (
     <div>
@@ -307,6 +446,78 @@ export default function DispatchPage() {
         }
       />
       <ErrorBox message={error} />
+
+      <div className="card dispatch-attention">
+        <div className="dispatch-attention-head">
+          <h3>需要你處理（{attention.length}）</h3>
+          <span className="small muted">
+            {STAGE_ORDER.map((st) => `${STAGE_LABELS[st]} ${stageCounts[st] ?? 0}`).join(' · ')}
+          </span>
+        </div>
+        {attention.length === 0 ? (
+          <p className="muted small" style={{ margin: 0 }}>
+            目前沒有需要你處理的事：沒有等核准 / 等回覆、未送達的失敗、預算暫停或逾時停滯的任務。
+          </p>
+        ) : (
+          <div className="dispatch-attention-list">
+            {attention.map((t) => {
+              const terminal = ['done', 'failed', 'cancelled'].includes(t.status);
+              return (
+                <div key={t.id} className={`job-item dispatch-attention-item${attExpanded === t.id ? ' active' : ''}`}>
+                  <div className="job-item-head">
+                    <div className="job-item-status">
+                      <StageBadge stage={t.stage} />
+                      {t.stage !== t.status && (
+                        <Badge tone={statusTone(t.status)}>{STATUS_LABELS[t.status] ?? t.status}</Badge>
+                      )}
+                      <Badge tone={t.kind === 'cursor' ? 'warn' : 'muted'}>{KIND_LABELS[t.kind] ?? t.kind}</Badge>
+                      {t.attention?.overdue && <Badge tone="err">已逾時</Badge>}
+                      {t.outbox_pending > 0 && <Badge tone="warn">待投遞 {t.outbox_pending}</Badge>}
+                    </div>
+                    <span className="small muted">{fmtSince(t.attention?.since, data?.generated_at)}</span>
+                  </div>
+                  <div className="dispatch-attention-title" title={t.title}>
+                    {t.title || '(無標題)'}
+                  </div>
+                  {t.attention && <div className="dispatch-attention-reason">{t.attention.reason}</div>}
+                  {t.waiting_reason && <div className="dispatch-waiting">{t.waiting_reason}</div>}
+                  {t.stage === 'waiting_budget' && (
+                    <BudgetBar used={t.token_used} budget={t.token_budget} label="token" />
+                  )}
+                  <div className="job-item-meta">
+                    <span className="mono">{t.id}</span>
+                    <span>
+                      {t.attention?.since ? `自 ${fmtTime(t.attention.since)}` : fmtTime(t.created_at)}
+                      {t.sender_name ? ` · ${t.sender_name}` : ''}
+                    </span>
+                  </div>
+                  <div className="job-item-actions">
+                    <button
+                      className="btn btn-sm btn-ghost"
+                      onClick={() => void toggleDetail(t.id, attExpanded, setAttExpanded, setAttDetail)}
+                    >
+                      {attExpanded === t.id ? '收起' : '詳情'}
+                    </button>
+                    {!terminal && (
+                      <button
+                        className="btn btn-sm btn-danger"
+                        disabled={busy === t.id || t.cancel_requested}
+                        onClick={() => void cancelTask(t)}
+                      >
+                        取消
+                      </button>
+                    )}
+                  </div>
+                  {attExpanded === t.id && <TaskDetailView detail={attDetail} task={t} />}
+                </div>
+              );
+            })}
+          </div>
+        )}
+        <p className="small muted" style={{ marginTop: 10, marginBottom: 0 }}>
+          依優先序排列：等你核准 → 等你回覆 → 失敗需處理 → 預算暫停 → 逾時 / 停滯 → 其他；回覆與審批請走 Telegram。
+        </p>
+      </div>
 
       <div className="grid-stats">
         <div className="stat">
@@ -389,7 +600,10 @@ export default function DispatchPage() {
                   <div className="job-item-head">
                     <div className="job-item-status">
                       {t.status === 'running' && <span className="pulse-dot" />}
-                      <Badge tone={statusTone(t.status)}>{STATUS_LABELS[t.status] ?? t.status}</Badge>
+                      {t.stage !== t.status && (
+                        <Badge tone={statusTone(t.status)}>{STATUS_LABELS[t.status] ?? t.status}</Badge>
+                      )}
+                      <StageBadge stage={t.stage} />
                       <Badge tone={t.kind === 'cursor' ? 'warn' : 'muted'}>{KIND_LABELS[t.kind] ?? t.kind}</Badge>
                       {t.initiator && <Badge>{INITIATOR_LABELS[t.initiator] ?? t.initiator}</Badge>}
                       {t.read_only && <Badge>唯讀</Badge>}
@@ -419,7 +633,7 @@ export default function DispatchPage() {
                     </span>
                   </div>
                   <div className="job-item-actions">
-                    <button className="btn btn-sm btn-ghost" onClick={() => void toggleDetail(t.id)}>
+                    <button className="btn btn-sm btn-ghost" onClick={() => void toggleDetail(t.id, expanded, setExpanded, setDetail)}>
                       {expanded === t.id ? '收起' : '詳情'}
                     </button>
                     {!terminal && (
@@ -432,73 +646,7 @@ export default function DispatchPage() {
                       </button>
                     )}
                   </div>
-                  {expanded === t.id && (
-                    <div className="dispatch-detail">
-                      {!detail ? (
-                        <Loading text="載入詳情…" />
-                      ) : (
-                        <>
-                          {detail.goal && (
-                            <p className="pre-wrap">
-                              <strong>目標：</strong>
-                              {detail.goal}
-                            </p>
-                          )}
-                          {detail.done_criteria && (
-                            <p className="pre-wrap">
-                              <strong>完成標準：</strong>
-                              {detail.done_criteria}
-                            </p>
-                          )}
-                          {detail.result_summary && (
-                            <p className="pre-wrap">
-                              <strong>結果：</strong>
-                              {detail.result_summary}
-                            </p>
-                          )}
-                          {detail.error_text && (
-                            <p className="pre-wrap">
-                              <strong>錯誤：</strong>
-                              {detail.error_text}
-                            </p>
-                          )}
-                          <p className="small muted">
-                            工具 allowlist：{(detail.tool_allowlist ?? []).join(', ') || '—'}
-                            {t.wake_at ? ` · wake_at ${fmtTime(t.wake_at)}` : ''}
-                            {t.deadline_at ? ` · deadline ${fmtTime(t.deadline_at)}` : ''}
-                            {t.progress_at ? ` · 最後進度 ${fmtTime(t.progress_at)}` : ''}
-                            {t.finished_at ? ` · 結束 ${fmtTime(t.finished_at)}` : ''}
-                          </p>
-                          {detail.steps.length > 0 && (
-                            <div className="step-timeline">
-                              {detail.steps.map((st, i) => (
-                                <div key={i} className={`step-row${st.error_text ? ' is-error' : ''}`}>
-                                  <div className="step-head">
-                                    <span className="step-tool">{st.step_name}</span>
-                                    <span className="small muted">
-                                      {st.token_used ? `${fmtNum(st.token_used)} tokens · ` : ''}
-                                      {fmtTime(st.created_at)}
-                                    </span>
-                                  </div>
-                                  {(st.output_summary || st.error_text) && (
-                                    <div className="step-summary pre-wrap">{st.error_text || st.output_summary}</div>
-                                  )}
-                                </div>
-                              ))}
-                            </div>
-                          )}
-                          {detail.events.length > 0 && (
-                            <p className="small muted" style={{ marginTop: 8 }}>
-                              狀態軌跡：
-                              {detail.events
-                                .map((e) => `${STATUS_LABELS[e.to_status] ?? e.to_status}`)
-                                .join(' → ')}
-                            </p>
-                          )}
-                        </>
-                      )}
-                    </div>
-                  )}
+                  {expanded === t.id && <TaskDetailView detail={detail} task={t} />}
                 </div>
               </div>
             );
