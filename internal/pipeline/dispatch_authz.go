@@ -58,7 +58,10 @@ func (s *Service) admissionForDispatch(tc core.ToolContext) dispatch.AdmissionIn
 		}
 	}
 	adm := dispatch.AdmissionInput{
-		Addressing: tc.ChatType == "private" || tc.Mentioned || s.repliesToAssistant(tc),
+		Addressing: tc.ChatType == "private" || tc.Mentioned || s.repliesToAssistant(tc) ||
+			// Group relaxation: the addressee judgment selected this
+			// triggering message, or the configured operator sent it.
+			(isGroupChat(tc.ChatType) && (tc.JudgmentSelected || operator)),
 		FullAccess: pol.FullAccess || (operator && tc.ChatType == "private"),
 	}
 	switch {

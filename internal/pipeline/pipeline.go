@@ -633,6 +633,7 @@ func (s *Service) processSession(msgs []core.IncomingMessage, pol chatPolicy, se
 	}
 	var sel *ContextSelectionResult
 	var candidates []memory.Entry
+	judgmentSelected := false
 
 	// Determine whether to run the unified single-call context selection & relevance decision.
 	needSelectiveJudge := pol.Selective && !directlyAddressed
@@ -668,6 +669,8 @@ func (s *Service) processSession(msgs []core.IncomingMessage, pol chatPolicy, se
 			}
 			if aj.Target != nil {
 				target = *aj.Target
+				// The mandate follows this one selected message.
+				judgmentSelected = true
 			}
 			// Passed calibrated gate: if LookbackCount > 0, still select context & mode.
 			if pol.LookbackCount > 0 {
@@ -774,6 +777,7 @@ func (s *Service) processSession(msgs []core.IncomingMessage, pol chatPolicy, se
 		toolCategories = sel.ToolCategories
 	}
 	_, _ = s.runAgent(ctx, acct, profile, target, pol, runOptions{
+		judgmentSelected:    judgmentSelected && isGroupChat(target.ChatType),
 		initiator:           initiator,
 		fullAccess:          pol.FullAccess || target.IsOperator,
 		batch:               msgs,
@@ -982,6 +986,9 @@ type runOptions struct {
 	// non-empty the tool selector narrows by category deterministically
 	// instead of its own model call.
 	toolCategories []string
+	// judgmentSelected: the addressee judgment picked this turn's
+	// target message (see core.ToolContext.JudgmentSelected).
+	judgmentSelected bool
 	checkpointLLM  func(iter int, content string, toolCalls []string, promptTokens, completionTokens int)
 	// onToolComplete fires after every tool call of this run
 	// (dispatch executor stamps task progress from it, audit M1).
@@ -1138,8 +1145,9 @@ func (s *Service) runAgent(ctx context.Context, acct *Account, profile *agent.Pr
 		UserText:      s.cursorUserText(msg, opts),
 		TriggerMsgID:  msg.MsgID,
 		ReplyToID:     msg.ReplyToID,
-		Mentioned:     msg.Mentioned || msg.IsButtonCallback,
-		MediaPath:     msg.MediaPath,
+		Mentioned:        msg.Mentioned || msg.IsButtonCallback,
+		JudgmentSelected: opts.judgmentSelected,
+		MediaPath:        msg.MediaPath,
 		MediaMIME:     msg.MediaMIME,
 		BatchMsgIDs:   batchMsgIDs,
 		TaskID:        opts.taskID,

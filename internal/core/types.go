@@ -122,7 +122,13 @@ type ToolContext struct {
 	// agent (@mention or inline-button press). Admission
 	// classification (dispatch authz) reads it as the addressing
 	// fact; synthetic/background runs leave it false.
-	Mentioned   bool
+	Mentioned bool
+	// JudgmentSelected marks a group turn whose triggering message
+	// (the turn target) was selected by the per-message addressee
+	// judgment: to_bot, or an in-scope open_question nobody is
+	// already handling. Admission classification treats it as an
+	// explicit mandate for that message only.
+	JudgmentSelected bool
 	MediaPath   string
 	MediaMIME   string
 	BatchMsgIDs []int
